@@ -1,0 +1,10 @@
+/bin/
+/dist/
+*.test
+*.out
+.env
+.env.*
+!.env.example
+/vendor/
+data/
+.DS_Store
