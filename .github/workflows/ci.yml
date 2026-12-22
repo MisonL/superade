@@ -6,11 +6,49 @@ on:
 jobs:
   build:
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_DB: superade_test
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d superade_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      SUPERADE_TEST_DATABASE_URL: postgres://postgres@localhost:5432/superade_test?sslmode=disable
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
           go-version: "1.24"
-      - run: go vet ./...
-      - run: go build ./...
-      - run: go test ./...
+      - name: Install sqlc
+        run: go install github.com/sqlc-dev/sqlc/cmd/sqlc@v1.30.0
+      - name: sqlc vet and generated code up to date
+        run: |
+          sqlc vet
+          sqlc diff
+      - name: Format check
+        run: |
+          unformatted="$(gofmt -l .)"
+          if [ -n "$unformatted" ]; then
+            echo "gofmt needed:"
+            echo "$unformatted"
+            exit 1
+          fi
+      - name: Vet and build
+        run: |
+          go vet ./...
+          go build ./...
+      - name: Test (includes PostgreSQL 17 migration round-trip)
+        run: go test ./...
+      - name: CLI migration round-trip (up -> down -> up)
+        run: |
+          go run ./cmd/cli migrate -url "$SUPERADE_TEST_DATABASE_URL" up
+          go run ./cmd/cli migrate -url "$SUPERADE_TEST_DATABASE_URL" down
+          go run ./cmd/cli migrate -url "$SUPERADE_TEST_DATABASE_URL" up

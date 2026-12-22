@@ -2,10 +2,10 @@ package main
 
 import (
 	"context"
-	"database/sql"
 	"flag"
 	"fmt"
 	"os"
+	"time"
 
 	"github.com/superade/superade/internal/store"
 	"github.com/superade/superade/migrations"
@@ -41,12 +41,14 @@ func main() {
 			if *url == "" {
 				fatal(fmt.Errorf("SUPERADE_DATABASE_URL or -url required"))
 			}
-			db, err := sql.Open("postgres", *url) // driver 由 MISON-4 以 pgx 注册；无 driver 时此处清晰报错
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+			defer cancel()
+			pool, err := store.Open(ctx, *url)
 			if err != nil {
 				fatal(err)
 			}
-			defer db.Close()
-			if err := store.Migrate(context.Background(), db, migrations.Dir(), ".", sub == "up"); err != nil {
+			defer pool.Close()
+			if err := store.Migrate(ctx, pool, migrations.Dir(), ".", sub == "up"); err != nil {
 				fatal(err)
 			}
 			fmt.Println("migrate", sub, "ok")

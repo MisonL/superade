@@ -10,12 +10,25 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
+
 	"github.com/superade/superade/internal/config"
+	"github.com/superade/superade/internal/store"
 )
 
-func newRouter() *http.ServeMux {
+func newRouter(db *pgxpool.Pool) *http.ServeMux {
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
+		if db == nil {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("ok"))
+			return
+		}
+		if err := store.Health(r.Context(), db); err != nil {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte("database unavailable"))
+			return
+		}
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("ok"))
 	})
@@ -33,7 +46,20 @@ func main() {
 		log.Printf("config: %v (running limited health server)", err)
 		cfg = config.Config{HTTPAddr: envOr("SUPERADE_HTTP_ADDR", ":8080")}
 	}
-	srv := &http.Server{Addr: cfg.HTTPAddr, Handler: newRouter(), ReadHeaderTimeout: 5 * time.Second}
+
+	var db *pgxpool.Pool
+	if cfg.DatabaseURL != "" {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		db, err = store.Open(ctx, cfg.DatabaseURL)
+		cancel()
+		if err != nil {
+			log.Fatalf("server: database: %v", err)
+		}
+		defer db.Close()
+		log.Printf("database connected")
+	}
+
+	srv := &http.Server{Addr: cfg.HTTPAddr, Handler: newRouter(db), ReadHeaderTimeout: 5 * time.Second}
 	go func() {
 		log.Printf("server listening on %s", cfg.HTTPAddr)
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
