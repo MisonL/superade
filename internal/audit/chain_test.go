@@ -1,6 +1,7 @@
 package audit
 
 import (
+	"bytes"
 	"encoding/json"
 	"testing"
 )
@@ -61,4 +62,24 @@ func tailHash(t *testing.T, key []byte, events []Event) string {
 		_ = h
 	}
 	return string(c.PrevHash)
+}
+
+// TestHashBindsPrevHash 保证链真的"串"起来了：同一事件在不同前驱下必须哈希不同。
+// 少了这一条，能写库的人可以把整段事件搬到另一条链上伪造历史，校验照样通过。
+func TestHashBindsPrevHash(t *testing.T) {
+	key := []byte("chainkey")
+	e := ev(2, "merge", "a")
+	hashWith := func(prev []byte) []byte {
+		c := &Chain{Key: key, PrevHash: prev, PrevSeq: 1}
+		h, err := c.Hash(e)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return h
+	}
+	a := hashWith(make([]byte, HashSize))
+	b := hashWith(bytes.Repeat([]byte{0xAB}, HashSize))
+	if bytes.Equal(a, b) {
+		t.Fatal("事件哈希必须把 prev_hash 算进去")
+	}
 }
