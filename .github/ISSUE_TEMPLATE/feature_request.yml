@@ -1,0 +1,18 @@
+name: 功能请求
+description: 新能力或改进建议
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: 要解决什么问题
+      description: 哪个场景让你需要这个能力；不做什么
+    validations: { required: true }
+  - type: textarea
+    id: proposal
+    attributes:
+      label: 建议方案与替代方案
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: 怎么算验收通过
