@@ -1,0 +1,43 @@
+# 发布工作流：推 v* tag 触发（tag 是版本号唯一真相源，见 docs/versioning.md）。
+# 产物与本地 `make dist` 同布局：
+#   dist/superade_<tag>_{darwin,linux}_{amd64,arm64}.tar.gz
+#   dist/superade_<tag>_checksums.txt
+# 挂到草稿 Release 上，由人核对后点发布（release 是人工门，不在 CI 里自动公开）。
+name: release
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # VERSION 来自 git describe，需要完整 tag 历史
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Verify tag has a CHANGELOG section
+        run: |
+          tag="${GITHUB_REF_NAME#v}"
+          grep -qE "^## \[${tag}\]" CHANGELOG.md || {
+            echo "CHANGELOG.md 缺少 ## [${tag}] 段，拒绝发布"; exit 1; }
+      - name: Build dist for 4 platforms with checksums
+        run: make dist VERSION="${GITHUB_REF_NAME}"
+      - name: Smoke-test the linux/amd64 artifact
+        run: |
+          ver="${GITHUB_REF_NAME}"
+          tar -xzf "dist/superade_${ver}_linux_amd64.tar.gz" -C /tmp
+          "/tmp/superade_${ver}_linux_amd64/superade" version
+          "/tmp/superade_${ver}_linux_amd64/superade" version -json | grep -q "\"version\": \"${ver}\""
+          cd dist && sha256sum -c "superade_${ver}_checksums.txt"
+      - name: Create draft GitHub Release with artifacts
+        uses: softprops/action-gh-release@v2
+        with:
+          draft: true
+          generate_release_notes: true
+          files: |
+            dist/*.tar.gz
+            dist/*_checksums.txt
