@@ -1,67 +1,126 @@
 # SuperADE
 
-面向超级个人用户与国内企业团队的 AI 数字员工研发协作环境。纯开源、AGPL-3.0、无商业化。
-后端 / daemon / CLI 全部使用 Go；Web 端 TypeScript + React + Next；桌面端 MyGo；移动端后置。
+面向超级个人用户与国内企业团队的 AI 数字员工研发协作环境。纯开源（AGPL-3.0）、无商业化：
+不设席位与配额门控，默认全解锁。后端 / daemon / CLI 全部 Go，单二进制交叉编译；Web 端
+TypeScript + React + Next；桌面端 MyGo。
 
-## 状态
-Phase 1 进行中。已落地：核心领域模型、授权入口、事件脊柱（HMAC 审计链）、Harness 适配接口、
-内嵌数据库迁移与迁移执行器；持久层接通 pgx 连接池，查询由 sqlc 从 `db/queries/` 生成
-（DDL 见 `migrations/`，45 张表）。M4-B 起，issue / run 的领域服务与状态机已真正落库并对外提供 REST。
+[![ci](https://github.com/MisonL/superade/actions/workflows/ci.yml/badge.svg)](https://github.com/MisonL/superade/actions/workflows/ci.yml)
+[![go](https://img.shields.io/badge/go-1.26-00ADD8?logo=go&logoColor=white)](go.mod)
+[![license](https://img.shields.io/badge/license-AGPL--3.0-blue)](LICENSE)
+[![release](https://img.shields.io/github/v/release/MisonL/superade?display_name=tag&include_prereleases)](https://github.com/MisonL/superade/releases)
 
-## 领域 API（M4-B）
-`/api/v1` 下的 workspace / project / issue / comment / run 读写，规则一律在服务端强制（SPEC-P1-03）：
+## 这是什么
 
-- **run 状态机**：14 个状态与迁移边是 `internal/domain` 的单一真相源；越级、跳步、终态回写都返回 409
-  `illegal_transition`。进 `review` 必须带证据，且证据不可自证（`ci_mode=ci` 时无可信 CI 结果即
-  `evidence_unverified`，无流水线的仓库降级为 `verified_by=daemon`）。被证据门挡下的 run 会落到
-  `blocked` 并释放租约，同时仍返回 409 —— 拒绝是结果，不是空转。
-- **人的专属动作**：`review` / `merge` / `done` 只有 user 能做，agent 与 system 走授权门即被拒。
-- **租约与 fencing**：占用态的 agent 写入必须带 `lease_epoch`（TTL 45s，`/runs/{id}/lease/renew` 续租），
-  旧代次一律 409 `fenced`；过期租约由 `POST /api/v1/runs/recover-expired` 按状态机回收
-  （`claimed|preparing -> queued`、`working|interrupted -> orphaned`、`cancelling -> cancelled`）。
-- **审计脊柱**：每次写都在同一事务里追加事件（`hash = HMAC-SHA256(chain_key, prev_hash || 事件 JSON)`，
-  payload 先过 `jsonb::text` 规范化，保证写侧与读回侧字节一致），并以 workspace 的 `chain_head` 行锁
-  串行化 —— 它同时保证 `issue.number` 不发号重复。
-- **评论触发**：意图（`assign`/`steer`/`block`/`wake`/`notify`/`pass_on`…）在服务端映射成动作，
-  结果落 `trigger_outcome`（`queued`/`coalesced`/`deferred`/`blocked`/`steered`/`passed_on`），与评论同事务。
+SuperADE 把「人、AI 数字员工、代码库」放进同一个协作域：issue 经评论触发分配给 agent，
+agent 在租约（lease）保护下执行 run，状态机、证据核验、审计链全部由服务端强制，人的
+`review` / `merge` / `done` 动作只有 human 能做。
 
-身份与作用域沿用 M4-C：`Authorization: Bearer <JWT>` + `X-Workspace-ID`，判定统一走 `authz.RBAC`
-（`done`/`merge`/`review`/`delete` 在矩阵里就是 user-only）；成功体 `{"data":...}`，错误体
-`{"error":{code,message,details}}`。空间的创建/列举仍走 identity 路由（它会同时写 membership），
-领域侧只保留 `PATCH`/`DELETE /workspaces/{id}`，避免出现"建了空间却没人是成员"。
-issue 状态目录惰性补齐，因此不管空间是谁建的都能直接建需求。
+当前状态：Phase 1 进行中。已落地 —— 46 张表的持久层（PostgreSQL 17 + sqlc）、身份与 RBAC、
+`/api/v1` 的 workspace / project / issue / comment / run 领域 API、14 态 run 状态机落库与
+租约 fencing、HMAC 审计事件脊柱、评论触发映射、keystore 三把密钥、首启 CLI 漏斗。
 
-server 需要 keystore 的三把密钥（`SUPERADE_KEY_FILE` 或 `SUPERADE_KEY_JWT/CHAIN/DATA`）：配了数据库
-却缺 `chain` 密钥时拒绝启动，而不是用一把公开默认密钥把审计链做成摆设。
+真实构建输出（示例为打 tag 后的发布构建；本地裸构建会显示 commit 与 `-dirty`）：
 
-    SUPERADE_DATABASE_URL=... SUPERADE_KEY_FILE=./data/master.key make run-server
-    scripts/first-run.sh   # 首启引导：建 owner 与个人空间
+```console
+$ make build && ./bin/superade version
+superade v0.1.0 commit=abc1234 built=2026-12-23T08:00:00Z go1.26.0 linux/amd64
 
-集成测试（迁移往返 + 状态机/租约/审计链落库 + REST 契约）需要 PostgreSQL 17：
+$ ./bin/superade version -json
+{
+  "version": "0.1.0",
+  "commit": "abc1234",
+  "date": "2026-12-23T08:00:00Z",
+  "go_version": "go1.26.0",
+  "platform": "linux/amd64",
+  "dirty": false
+}
+```
 
-    SUPERADE_TEST_DATABASE_URL='postgres://postgres@localhost:5432/superade_test?sslmode=disable' make test-db
+## 快速开始
 
-## 构建与测试
-    make build       # 编译 server / daemon / cli
-    make test        # 单元测试；未设置 SUPERADE_TEST_DATABASE_URL 时跳过 PG 迁移往返测试
-    make vet
-    make sqlc        # sqlc generate + vet（需 sqlc v1.30.0，生成代码入库）
-    make sqlc-check  # 校验生成代码未漂移（CI 同款）
+前置：Go（版本见 `go.mod`，当前 1.26）、PostgreSQL 17（或 Docker）。
 
-`internal/store/sqlc/` 由 sqlc 从 `migrations/` 的 DDL 与 `db/queries/` 生成，勿手改。
+```console
+# 1. 起一个本地 PostgreSQL 17（演示用 trust 认证，仅限本机）
+docker run --rm -d --name superade-pg -p 5432:5432 \
+  -e POSTGRES_HOST_AUTH_METHOD=trust -e POSTGRES_DB=superade_test postgres:17
 
-数据库迁移与 PostgreSQL 17 往返验证：
+# 2. 构建
+make build
 
-    SUPERADE_TEST_DATABASE_URL='postgres://postgres@localhost:5432/superade_test?sslmode=disable' make test-db
-    make migrate-up / make migrate-down   # 需 SUPERADE_DATABASE_URL
+# 3. 迁移（迁移按序整文件执行、无版本表，-url 必须指向空库）
+./bin/superade migrate -url 'postgres://postgres@localhost:5432/superade_test?sslmode=disable' up
 
-本地无 PostgreSQL 时可用容器（演示用 trust 认证，无密码）：
-`docker run --rm -d -p 5432:5432 -e POSTGRES_HOST_AUTH_METHOD=trust -e POSTGRES_DB=superade_test postgres:17`。
+# 4. 生成三把密钥（jwt / chain / data，各 32 字节、base64 编码）并起服务
+export SUPERADE_KEY_JWT="$(openssl rand -base64 32)"
+export SUPERADE_KEY_CHAIN="$(openssl rand -base64 32)"
+export SUPERADE_KEY_DATA="$(openssl rand -base64 32)"
+SUPERADE_DATABASE_URL='postgres://postgres@localhost:5432/superade_test?sslmode=disable' make run-server
 
-## 设计文档
-架构决策记录（ADR）与 Phase 1 实施规格见 Multica 工作区文档库：
-- SPEC-P1-01 需求 PRD / SPEC-P1-02 数据模型 / SPEC-P1-03 接口·状态机·适配器 / SPEC-P1-04 决策锁定+建表 DDL+后端骨架
-- ADR-001..018
+# 5. 首启引导：建 owner 与个人空间，再登录
+./bin/superade init --server http://127.0.0.1:8080 --email owner@example.com \
+  --password 'choose-a-passphrase' --workspace demo --workspace-name 演示空间
+./bin/superade login --server http://127.0.0.1:8080 --email owner@example.com --password 'choose-a-passphrase'
+```
+
+完整自动走一遍首启漏斗（自己起 server、init、login、校验 `auth/me` 与重复 bootstrap 409）：
+
+```console
+SUPERADE_DATABASE_URL='postgres://postgres@localhost:5432/superade_test?sslmode=disable' \
+  SUPERADE_KEY_JWT="$(openssl rand -base64 32)" \
+  SUPERADE_KEY_CHAIN="$(openssl rand -base64 32)" \
+  SUPERADE_KEY_DATA="$(openssl rand -base64 32)" \
+  bash scripts/first-run.sh
+```
+
+## 常用命令
+
+```console
+make build        # 编译 server / daemon / superade 到 bin/（注入版本信息）
+make test         # 单元测试；未设置 SUPERADE_TEST_DATABASE_URL 时跳过 PG 测试
+make test-db      # 含 PostgreSQL 17 迁移往返与落库契约测试
+make vet          # go vet ./...
+make sqlc-check   # 校验 sqlc 生成代码未漂移（CI 同款）
+make dist         # 四平台交叉编译 + sha256 校验和 -> dist/
+make clean        # 清掉 bin/ dist/
+```
+
+本地完整门禁（与 CI 一致）：`gofmt -l .` 为空、`sqlc vet && sqlc diff`、`go vet ./...`、
+`go build ./...`、`go test ./...`（需 `SUPERADE_TEST_DATABASE_URL`）。详见 [CONTRIBUTING.md](CONTRIBUTING.md)。
+
+## 项目结构
+
+| 路径 | 说明 |
+| --- | --- |
+| `cmd/server` | HTTP/WebSocket 服务端（REST `/api/v1`、健康检查） |
+| `cmd/daemon` | 跑在用户机器上的执行器：领取 run、执行 agent、上报证据 |
+| `cmd/cli` | `superade` 命令行：version / init / login / migrate |
+| `internal/domain` | 纯领域规则：run 状态机（14 态 + 守卫）、触发意图映射，不依赖 DB/HTTP |
+| `internal/service` | 用例编排：同事务落业务写 + 审计事件 + 租约 |
+| `internal/audit` | 审计事件脊柱：`HMAC-SHA256(chain_key, prev_hash ‖ 事件)` 链 |
+| `internal/authz` | 授权矩阵 `RBAC`：`done/merge/review` 仅 human |
+| `internal/identity` | 登录 / 邀请 / 成员 / agent token（JWT） |
+| `internal/keystore` | `jwt` / `chain` / `data` 三把密钥的加载与信封加密 |
+| `internal/handler` | 传输层：路由、JWT、workspace 作用域、审计、错误信封 |
+| `internal/store` + `internal/store/sqlc` | pgx 连接池与 sqlc 生成查询（勿手改生成代码） |
+| `internal/version` | 版本信息单一来源（ldflags 注入 + 构建信息回退） |
+| `migrations/` | 内嵌 DDL 与迁移执行器（`0001_init` … `0003_issue_run_domain`） |
+| `db/queries/` | sqlc 查询源文件 |
+| `docs/` | [架构](docs/architecture.md) · [版本号体系](docs/versioning.md) · [发版流程](docs/release-process.md) |
+| `scripts/` | 首启漏斗 `first-run.sh` 等脚本 |
+
+依赖方向严格单向：`cmd/* → internal/handler → internal/service → internal/domain`，
+基础设施（store / identity / audit）只由 service 调用。详见 [docs/architecture.md](docs/architecture.md)。
+
+## 文档索引
+
+- [CHANGELOG.md](CHANGELOG.md)：所有对外可见变更（Keep a Changelog）
+- [docs/architecture.md](docs/architecture.md)：分层、目录职责、一次写请求的路径
+- [docs/versioning.md](docs/versioning.md)：版本号口径（git tag 为唯一真相源）
+- [docs/release-process.md](docs/release-process.md)：发版步骤与回滚约定
+- [CONTRIBUTING.md](CONTRIBUTING.md)：本地开发、提交与 PR 规则
+- [SECURITY.md](SECURITY.md)：漏洞私下报告方式与威胁模型边界
 
 ## 许可
-AGPL-3.0。详见 LICENSE。
+
+[AGPL-3.0](LICENSE)。无商业化，无付费墙。

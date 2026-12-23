@@ -21,6 +21,7 @@ import (
 	"github.com/superade/superade/internal/keystore"
 	"github.com/superade/superade/internal/service"
 	"github.com/superade/superade/internal/store"
+	"github.com/superade/superade/internal/version"
 )
 
 // newRouter 组装健康探针与业务 API。db 为空时只服务探针（没配数据库也能做
@@ -104,7 +105,9 @@ func mountAPI(mux *http.ServeMux, db *pgxpool.Pool, keys *keystore.Store) error 
 	return nil
 }
 
+// 启动即打印版本：自托管排障时第一件事就是确认线上跑的是哪个构建。
 func main() {
+	log.Printf("superade-server %s", version.Get().String())
 	cfg, err := config.Load()
 	if err != nil {
 		// 无数据库时仍可跑健康探针；有库必须有 keystore，见 newRouter。

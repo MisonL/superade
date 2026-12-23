@@ -1,0 +1,38 @@
+# 架构说明
+
+SuperADE 是 Go 单体：一个二进制 `superade-server` 提供 REST + WebSocket，`superade-daemon`
+跑在用户/公司机器上执行 run，`superade` 是 CLI。依赖方向严格单向：
+
+```
+cmd/*            → internal/handler → internal/service → internal/domain
+                                   → internal/audit   → internal/store/sqlc → PostgreSQL
+                                   → internal/identity / authz / tenancy / keystore / crypto
+```
+
+| 目录 | 职责 |
+| --- | --- |
+| `internal/domain` | 纯领域模型与规则：run 状态机（14 态迁移边 + 守卫）、触发意图映射。不依赖数据库/HTTP |
+| `internal/service` | 用例编排：同一事务内落业务写 + 审计事件 + 租约操作；状态机只能经由这里写库 |
+| `internal/audit` | 审计事件脊柱：`Appender` 在事务内锁 `chain_head` 追加 `HMAC-SHA256(chain_key, prev_hash‖事件)` 链 |
+| `internal/authz` | 授权矩阵 `RBAC`：一份 `verb → 角色/actor 类型` 表，`done/merge/review` 仅 human |
+| `internal/identity` | 登录/邀请/成员/agent token（JWT），密钥来自 `internal/keystore` |
+| `internal/tenancy` | 请求级 workspace 作用域注入与校验 |
+| `internal/handler` | 传输层：路由、JWT 解析、作用域、授权收口、错误信封 `{"error":{code,message,details}}` |
+| `internal/store` | 连接池打开、迁移执行器（嵌入 `migrations/`），`sqlc/` 为生成的查询代码，勿手改 |
+| `internal/harness` | 执行 harness 适配接缝（Claude Code 等，M4-D 接入） |
+
+## 一次写请求的路径
+
+1. `handler.<Route>` → JWT 解析（`Require`）→ 作用域选定（`X-Workspace-ID` 或唯一成员关系）
+   → `authz.RBAC.Decide` 授权。
+2. `service.*`：`wsTx` 先 `SELECT … FOR UPDATE` 锁该 workspace 的 `chain_head`（同时串行化同一空间的
+   写入，`issue.number` 发号不会撞），再做业务写。
+3. 同一事务里 `audit.Appender.Append` 追加审计事件；提交即"业务变更与审计留痕"原子成立。
+4. 状态机迁移唯一入口是 `service` 里的 transition 函数：先判边（`illegal_transition`），
+   占用态再校验 `lease_epoch`（`fenced`），进 `review` 再过证据核验（`evidence_unverified`）。
+
+## 数据库
+
+- PostgreSQL 17；DDL 在 `migrations/NNNN_*.up.sql`（附 `.down.sql`）。已编号：`0001_init`、
+  `0002_identity`、`0003_issue_run_domain`。新增迁移顺延编号，不回改已发布的。
+- 查询由 `sqlc` 从 `db/queries/*.sql` 生成到 `internal/store/sqlc`；修改后跑 `make sqlc` 并提交生成物。

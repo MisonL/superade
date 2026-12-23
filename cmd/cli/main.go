@@ -13,11 +13,29 @@ import (
 	"time"
 
 	"github.com/superade/superade/internal/store"
+	"github.com/superade/superade/internal/version"
 	"github.com/superade/superade/migrations"
 )
 
 func usage() {
 	fmt.Fprintln(os.Stderr, "usage: superade <version|init|login|migrate up|down|ls> [flags]")
+}
+
+// printVersion 输出构建版本；-json 供脚本与 agent 解析（stdout 即机器可读，AGENTS 要求）。
+func printVersion(args []string) {
+	fs := flag.NewFlagSet("version", flag.ExitOnError)
+	asJSON := fs.Bool("json", false, "以 JSON 输出")
+	_ = fs.Parse(args)
+	info := version.Get()
+	if *asJSON {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		if err := enc.Encode(info); err != nil {
+			fatal(err)
+		}
+		return
+	}
+	fmt.Println(info.String())
 }
 
 func main() {
@@ -27,7 +45,7 @@ func main() {
 	}
 	switch os.Args[1] {
 	case "version":
-		fmt.Println("superade dev (P1a skeleton)")
+		printVersion(os.Args[2:])
 	case "init":
 		authFlags("init", os.Args[2:], true)
 	case "login":

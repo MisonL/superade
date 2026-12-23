@@ -1,0 +1,16 @@
+# GitGuardian 误报排除。
+# 依据：2026-12-23 告警，commit 6a6394c 的 scripts/first-run.sh 里一次性演示口令
+# "first-run-Pass-42"（GitGuardian 判为 Generic Password）。该字面量是给本地 docker
+# 起的临时库做首启引导用的演示口令，不连任何真实环境；main 上已改为运行时随机生成。
+# 本仓库的测试夹具同样是公开的本地演示口令（*Passphrase*/*-pass*），无真实凭据。
+version: 2
+secret:
+  ignored-matches:
+    - name: first-run demo password (scripts/first-run.sh, local docker only)
+      match: first-run-Pass-42
+    - name: local demo passphrases in tests (bootstrap fixtures)
+      paths:
+        - internal/identity/identity_test.go
+        - internal/handler/e2e_pg_test.go
+        - scripts/first-run.sh
+      regex: (?i)(str0ng-passphrase-\d|fr-\$|first-run-Pass|late-passphrase)
