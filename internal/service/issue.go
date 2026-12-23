@@ -1,0 +1,399 @@
+package service
+
+import (
+	"context"
+	"errors"
+	"strings"
+
+	"github.com/jackc/pgx/v5"
+
+	"github.com/superade/superade/internal/authz"
+	"github.com/superade/superade/internal/domain"
+	"github.com/superade/superade/internal/ids"
+	"github.com/superade/superade/internal/store/sqlc"
+)
+
+// CreateIssueInput 是建需求入参。Status 为空时取 "todo"。
+type CreateIssueInput struct {
+	ProjectID   string
+	Title       string
+	Description string
+	Status      string
+	Priority    string
+	Acceptance  string
+	CIMode      string
+	Assignee    AssigneeInput
+	Source      string
+}
+
+// AssigneeInput 是指派入参；Type 为空或 "none" 表示不指派。
+type AssigneeInput struct {
+	Type string
+	ID   string
+}
+
+// CreateIssue 建需求：分配 workspace 内递增 number、校验状态与指派对象、写审计（同事务）。
+func (s *Service) CreateIssue(ctx context.Context, sub authz.Subject, in CreateIssueInput) (sqlc.Issue, error) {
+	wsID, err := s.requireScope(sub)
+	if err != nil {
+		return sqlc.Issue{}, err
+	}
+	if err := s.authorize(ctx, sub, "create", "issue", ""); err != nil {
+		return sqlc.Issue{}, err
+	}
+	title := strings.TrimSpace(in.Title)
+	if title == "" {
+		return sqlc.Issue{}, errInvalid("title_required", "标题不能为空")
+	}
+	status := strings.TrimSpace(in.Status)
+	if status == "" {
+		status = "todo"
+	}
+	ciMode := strings.TrimSpace(in.CIMode)
+	if ciMode == "" {
+		ciMode = "ci"
+	}
+	if ciMode != "ci" && ciMode != "none" {
+		return sqlc.Issue{}, errInvalid("invalid_ci_mode", "ci_mode 只能是 ci|none")
+	}
+	source := strings.TrimSpace(in.Source)
+	if source == "" {
+		source = "manual"
+	}
+
+	var out sqlc.Issue
+	err = s.wsTx(ctx, wsID, func(tx pgx.Tx, q *sqlc.Queries) error {
+		if err := checkIssueStatus(ctx, q, wsID, status, sub); err != nil {
+			return err
+		}
+		if in.ProjectID != "" {
+			if _, err := q.GetProject(ctx, sqlc.GetProjectParams{WorkspaceID: wsID, ID: in.ProjectID}); err != nil {
+				if errors.Is(err, pgx.ErrNoRows) {
+					return errNotFound("project", in.ProjectID)
+				}
+				return newError(httpStatusInternal, "get_project", err.Error())
+			}
+		}
+		assigneeType, assigneeID, err := resolveAssignee(ctx, q, wsID, in.Assignee, sub)
+		if err != nil {
+			return err
+		}
+		number, err := q.NextIssueNumber(ctx, wsID)
+		if err != nil {
+			return newError(httpStatusInternal, "issue_number", "分配 issue number 失败: "+err.Error())
+		}
+		iss, err := q.CreateIssue(ctx, sqlc.CreateIssueParams{
+			ID: ids.New(), WorkspaceID: wsID, Number: int64(number), Title: title,
+			Description: in.Description, Status: status,
+			AssigneeType: assigneeType, AssigneeID: assigneeID,
+			ProjectID: optStr(in.ProjectID), Priority: optStr(in.Priority),
+			Acceptance: in.Acceptance, CiMode: ciMode, Source: source,
+			OriginatorUserID: optStr(sub.ActorID),
+		})
+		if err != nil {
+			if isUniqueViolation(err) {
+				return errConflict("number_taken", "issue number 冲突，请重试")
+			}
+			if isCheckViolation(err) {
+				return errInvalid("invalid_field", "字段取值不在枚举内")
+			}
+			return newError(httpStatusInternal, "create_issue", err.Error())
+		}
+		if _, err := s.appendAudit(ctx, tx, wsID, sub,
+			"issue.create", "issue", iss.ID, "", "",
+			map[string]any{"number": iss.Number, "status": iss.Status, "title": iss.Title}); err != nil {
+			return err
+		}
+		out = iss
+		return nil
+	})
+	return out, err
+}
+
+// GetIssue 读需求（带租户过滤）。
+func (s *Service) GetIssue(ctx context.Context, sub authz.Subject, id string) (sqlc.Issue, error) {
+	wsID, err := s.requireScope(sub)
+	if err != nil {
+		return sqlc.Issue{}, err
+	}
+	if err := s.authorize(ctx, sub, "read", "issue", id); err != nil {
+		return sqlc.Issue{}, err
+	}
+	iss, err := s.q().GetIssue(ctx, sqlc.GetIssueParams{WorkspaceID: wsID, ID: id})
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return sqlc.Issue{}, errNotFound("issue", id)
+		}
+		return sqlc.Issue{}, newError(httpStatusInternal, "get_issue", err.Error())
+	}
+	return iss, nil
+}
+
+// ListIssues 列需求；projectID/status/assigneeID 为空即不过滤。
+func (s *Service) ListIssues(ctx context.Context, sub authz.Subject, projectID, status, assigneeID string, limit, offset int32) ([]sqlc.Issue, error) {
+	wsID, err := s.requireScope(sub)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.authorize(ctx, sub, "read", "issue", ""); err != nil {
+		return nil, err
+	}
+	rows, err := s.q().ListIssues(ctx, sqlc.ListIssuesParams{
+		WorkspaceID: wsID, Limit: clampLimit(limit), Offset: offset,
+		ProjectID: optStr(projectID), Status: optStr(status), AssigneeID: optStr(assigneeID),
+	})
+	if err != nil {
+		return nil, newError(httpStatusInternal, "list_issues", err.Error())
+	}
+	return rows, nil
+}
+
+// UpdateIssue 改需求正文类字段（状态与指派走各自端点）。
+func (s *Service) UpdateIssue(ctx context.Context, sub authz.Subject, id string, in CreateIssueInput) (sqlc.Issue, error) {
+	wsID, err := s.requireScope(sub)
+	if err != nil {
+		return sqlc.Issue{}, err
+	}
+	if err := s.authorize(ctx, sub, "update", "issue", id); err != nil {
+		return sqlc.Issue{}, err
+	}
+	if in.Title == "" && in.Description == "" && in.Acceptance == "" && in.Priority == "" && in.CIMode == "" && in.ProjectID == "" {
+		return sqlc.Issue{}, errInvalid("empty_update", "没有要改的字段")
+	}
+	var out sqlc.Issue
+	err = s.wsTx(ctx, wsID, func(tx pgx.Tx, q *sqlc.Queries) error {
+		if _, err := q.GetIssue(ctx, sqlc.GetIssueParams{WorkspaceID: wsID, ID: id}); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return errNotFound("issue", id)
+			}
+			return newError(httpStatusInternal, "get_issue", err.Error())
+		}
+		if in.CIMode != "" && in.CIMode != "ci" && in.CIMode != "none" {
+			return errInvalid("invalid_ci_mode", "ci_mode 只能是 ci|none")
+		}
+		iss, err := q.UpdateIssue(ctx, sqlc.UpdateIssueParams{
+			WorkspaceID: wsID, ID: id,
+			Title: optStr(in.Title), Description: optStr(in.Description),
+			Acceptance: optStr(in.Acceptance), Priority: optStr(in.Priority),
+			ProjectID: optStr(in.ProjectID), CiMode: optStr(in.CIMode),
+		})
+		if err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return errNotFound("issue", id)
+			}
+			if isCheckViolation(err) {
+				return errInvalid("invalid_field", "字段取值不在枚举内")
+			}
+			return newError(httpStatusInternal, "update_issue", err.Error())
+		}
+		if _, err := s.appendAudit(ctx, tx, wsID, sub,
+			"issue.update", "issue", iss.ID, "", "",
+			map[string]any{"title": iss.Title, "ci_mode": iss.CiMode}); err != nil {
+			return err
+		}
+		out = iss
+		return nil
+	})
+	return out, err
+}
+
+// SetIssueStatus 改需求状态。done 类状态只能由人类推进（SPEC-P1-03 §1）；
+// 非法状态 key 直接 400，不静默写入。
+func (s *Service) SetIssueStatus(ctx context.Context, sub authz.Subject, id, status, reason string) (sqlc.Issue, error) {
+	wsID, err := s.requireScope(sub)
+	if err != nil {
+		return sqlc.Issue{}, err
+	}
+	if err := s.authorize(ctx, sub, "update", "issue", id); err != nil {
+		return sqlc.Issue{}, err
+	}
+	status = strings.TrimSpace(status)
+	if status == "" {
+		return sqlc.Issue{}, errInvalid("status_required", "status 不能为空")
+	}
+	var out sqlc.Issue
+	err = s.wsTx(ctx, wsID, func(tx pgx.Tx, q *sqlc.Queries) error {
+		st, err := q.GetIssueStatus(ctx, sqlc.GetIssueStatusParams{WorkspaceID: wsID, Key: status})
+		if err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return errInvalid("unknown_status", "该 workspace 没有状态 "+status)
+			}
+			return newError(httpStatusInternal, "get_issue_status", err.Error())
+		}
+		if st.Category == "done" && sub.ActorType != string(domain.ActorUser) {
+			return errForbidden("actor_not_allowed", "只有 user 可以把需求置为已完成")
+		}
+		prev, err := q.GetIssue(ctx, sqlc.GetIssueParams{WorkspaceID: wsID, ID: id})
+		if err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return errNotFound("issue", id)
+			}
+			return newError(httpStatusInternal, "get_issue", err.Error())
+		}
+		iss, err := q.UpdateIssueStatus(ctx, sqlc.UpdateIssueStatusParams{
+			WorkspaceID: wsID, ID: id, Status: status,
+		})
+		if err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return errNotFound("issue", id)
+			}
+			return newError(httpStatusInternal, "update_issue_status", err.Error())
+		}
+		if _, err := s.appendAudit(ctx, tx, wsID, sub,
+			"issue.status", "issue", iss.ID, "", reason,
+			map[string]any{"from": prev.Status, "to": iss.Status, "category": st.Category}); err != nil {
+			return err
+		}
+		out = iss
+		return nil
+	})
+	return out, err
+}
+
+// AssignIssue 指派/取消指派需求。
+func (s *Service) AssignIssue(ctx context.Context, sub authz.Subject, id string, in AssigneeInput, reason string) (sqlc.Issue, error) {
+	wsID, err := s.requireScope(sub)
+	if err != nil {
+		return sqlc.Issue{}, err
+	}
+	if err := s.authorize(ctx, sub, "update", "issue", id); err != nil {
+		return sqlc.Issue{}, err
+	}
+	var out sqlc.Issue
+	err = s.wsTx(ctx, wsID, func(tx pgx.Tx, q *sqlc.Queries) error {
+		assigneeType, assigneeID, err := resolveAssignee(ctx, q, wsID, in, sub)
+		if err != nil {
+			return err
+		}
+		iss, err := q.UpdateIssueAssignee(ctx, sqlc.UpdateIssueAssigneeParams{
+			WorkspaceID: wsID, ID: id, AssigneeType: assigneeType, AssigneeID: assigneeID,
+		})
+		if err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return errNotFound("issue", id)
+			}
+			if isCheckViolation(err) {
+				return errInvalid("invalid_assignee", "assignee_type 只能是 user|agent|squad")
+			}
+			return newError(httpStatusInternal, "assign_issue", err.Error())
+		}
+		if _, err := s.appendAudit(ctx, tx, wsID, sub,
+			"issue.assign", "issue", iss.ID, "", reason,
+			map[string]any{"assignee_type": derefStr(iss.AssigneeType), "assignee_id": derefStr(iss.AssigneeID)}); err != nil {
+			return err
+		}
+		out = iss
+		return nil
+	})
+	return out, err
+}
+
+// RequestIssueReview 标记需求进入待评审（run 进 review 时由服务端调用）。
+func (s *Service) RequestIssueReview(ctx context.Context, tx pgx.Tx, ws, issueID string) error {
+	q := sqlc.New(tx)
+	_, err := q.IssueRequestReview(ctx, sqlc.IssueRequestReviewParams{WorkspaceID: ws, ID: issueID})
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return newError(httpStatusInternal, "issue_review", err.Error())
+	}
+	return nil
+}
+
+// DeleteIssue 软删需求。
+func (s *Service) DeleteIssue(ctx context.Context, sub authz.Subject, id string) (sqlc.Issue, error) {
+	wsID, err := s.requireScope(sub)
+	if err != nil {
+		return sqlc.Issue{}, err
+	}
+	if err := s.authorize(ctx, sub, "delete", "issue", id); err != nil {
+		return sqlc.Issue{}, err
+	}
+	var out sqlc.Issue
+	err = s.wsTx(ctx, wsID, func(tx pgx.Tx, q *sqlc.Queries) error {
+		iss, err := q.SoftDeleteIssue(ctx, sqlc.SoftDeleteIssueParams{WorkspaceID: wsID, ID: id})
+		if err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return errNotFound("issue", id)
+			}
+			return newError(httpStatusInternal, "delete_issue", err.Error())
+		}
+		if _, err := s.appendAudit(ctx, tx, wsID, sub,
+			"issue.delete", "issue", iss.ID, "", "", nil); err != nil {
+			return err
+		}
+		out = iss
+		return nil
+	})
+	return out, err
+}
+
+// ListIssueStatuses 返回该空间的可用状态 key。
+func (s *Service) ListIssueStatuses(ctx context.Context, sub authz.Subject) ([]sqlc.IssueStatus, error) {
+	wsID, err := s.requireScope(sub)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := s.q().ListIssueStatuses(ctx, wsID)
+	if err != nil {
+		return nil, newError(httpStatusInternal, "list_issue_statuses", err.Error())
+	}
+	return rows, nil
+}
+
+func checkIssueStatus(ctx context.Context, q *sqlc.Queries, ws, status string, sub authz.Subject) error {
+	// 状态目录可能还没铺（空间由 identity 侧创建）：先幂等补齐再判定，
+	// 否则第一个建需求的请求会因为目录缺失被误判成 unknown_status。
+	if err := ensureIssueStatuses(ctx, q, ws); err != nil {
+		return err
+	}
+	st, err := q.GetIssueStatus(ctx, sqlc.GetIssueStatusParams{WorkspaceID: ws, Key: status})
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return errInvalid("unknown_status", "该 workspace 没有状态 "+status)
+		}
+		return newError(httpStatusInternal, "get_issue_status", err.Error())
+	}
+	if st.Category == "done" && sub.ActorType != string(domain.ActorUser) {
+		return errForbidden("actor_not_allowed", "只有 user 可以把需求建成已完成")
+	}
+	return nil
+}
+
+// resolveAssignee 校验指派对象存在，返回可写库的指针字段。
+func resolveAssignee(ctx context.Context, q *sqlc.Queries, ws string, in AssigneeInput, sub authz.Subject) (*string, *string, error) {
+	typ := strings.TrimSpace(in.Type)
+	id := strings.TrimSpace(in.ID)
+	if typ == "" || typ == "none" {
+		if id != "" {
+			return nil, nil, errInvalid("assignee_unexpected", "assignee_type=none 时不能带 assignee_id")
+		}
+		return nil, nil, nil
+	}
+	switch typ {
+	case "agent":
+		ag, err := q.GetAgent(ctx, sqlc.GetAgentParams{WorkspaceID: ws, ID: id})
+		if err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return nil, nil, errNotFound("agent", id)
+			}
+			return nil, nil, newError(httpStatusInternal, "get_agent", err.Error())
+		}
+		return &typ, &ag.ID, nil
+	case "user":
+		u, err := q.GetUser(ctx, id)
+		if err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return nil, nil, errNotFound("user", id)
+			}
+			return nil, nil, newError(httpStatusInternal, "get_user", err.Error())
+		}
+		return &typ, &u.ID, nil
+	case "squad":
+		// squad 是团队编队占位（P2 才建实体），这里只接受形态正确的 id，不校验存在性。
+		if id == "" {
+			return nil, nil, errInvalid("assignee_required", "assignee_id 不能为空")
+		}
+		return &typ, &id, nil
+	default:
+		return nil, nil, errInvalid("invalid_assignee_type", "assignee_type 只能是 none|user|agent|squad")
+	}
+}

@@ -40,8 +40,9 @@ type fixture struct {
 }
 
 type envError struct {
-	Code    string `json:"code"`
-	Message string `json:"message"`
+	Code    string         `json:"code"`
+	Message string         `json:"message"`
+	Details map[string]any `json:"details"`
 }
 
 type envResp struct {
@@ -106,7 +107,13 @@ func newFixture(t *testing.T) *fixture {
 	if err != nil {
 		t.Fatal(err)
 	}
-	f.h, err = handler.New(handler.Deps{Identity: idsvc, Issuer: f.iss, Gate: gate, Override: ov})
+	// MISON-8 的领域服务与 M4-C 共用同一 pool / 链密钥 / Gate：整站只有一个授权入口
+	// 和一条审计链，测试台也按这个装配，而不是另建一套。
+	domain, err := service.New(pool, f.chain, service.Options{})
+	if err != nil {
+		t.Fatalf("domain service: %v", err)
+	}
+	f.h, err = handler.New(handler.Deps{Identity: idsvc, Issuer: f.iss, Gate: gate, Override: ov, Domain: domain})
 	if err != nil {
 		t.Fatal(err)
 	}

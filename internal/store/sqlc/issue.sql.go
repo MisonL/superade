@@ -9,20 +9,52 @@ import (
 	"context"
 )
 
+const countSteerOutcomes = `-- name: CountSteerOutcomes :one
+SELECT count(*) FROM trigger_outcome t
+JOIN comment c ON c.id = t.comment_id
+WHERE t.workspace_id = $1 AND t.target_kind = 'run' AND t.target_id = $2
+  AND t.outcome = 'steered'
+  AND ($3::text IS NULL OR c.author_type = $3)
+`
+
+type CountSteerOutcomesParams struct {
+	WorkspaceID string  `json:"workspace_id"`
+	TargetID    string  `json:"target_id"`
+	AuthorType  *string `json:"author_type"`
+}
+
+// steer 额度：每 run 每来源<=5、全 agent<=20（SPEC-P1-03 §7）。authorType 传 NULL 表示统计全部来源。
+func (q *Queries) CountSteerOutcomes(ctx context.Context, arg CountSteerOutcomesParams) (int64, error) {
+	row := q.db.QueryRow(ctx, countSteerOutcomes, arg.WorkspaceID, arg.TargetID, arg.AuthorType)
+	var count int64
+	err := row.Scan(&count)
+	return count, err
+}
+
 const createComment = `-- name: CreateComment :one
-INSERT INTO comment (id, workspace_id, issue_id, parent_id, author_type, author_id, content)
-VALUES ($1, $2, $3, $4, $5, $6, $7)
-RETURNING id, workspace_id, issue_id, parent_id, author_type, author_id, content, created_at, deleted_at
+INSERT INTO comment (
+  id, workspace_id, issue_id, parent_id, author_type, author_id,
+  content, source, intent, mentions, steer_run_id
+)
+VALUES (
+  $1, $2, $3, $9, $4, $5,
+  $6, $7, $10, $8, $11
+)
+RETURNING id, workspace_id, issue_id, parent_id, author_type, author_id, content, created_at, deleted_at, source, intent, mentions, steer_run_id
 `
 
 type CreateCommentParams struct {
 	ID          string  `json:"id"`
 	WorkspaceID string  `json:"workspace_id"`
 	IssueID     string  `json:"issue_id"`
-	ParentID    *string `json:"parent_id"`
 	AuthorType  string  `json:"author_type"`
 	AuthorID    string  `json:"author_id"`
 	Content     string  `json:"content"`
+	Source      string  `json:"source"`
+	Mentions    []byte  `json:"mentions"`
+	ParentID    *string `json:"parent_id"`
+	Intent      *string `json:"intent"`
+	SteerRunID  *string `json:"steer_run_id"`
 }
 
 func (q *Queries) CreateComment(ctx context.Context, arg CreateCommentParams) (Comment, error) {
@@ -30,10 +62,14 @@ func (q *Queries) CreateComment(ctx context.Context, arg CreateCommentParams) (C
 		arg.ID,
 		arg.WorkspaceID,
 		arg.IssueID,
-		arg.ParentID,
 		arg.AuthorType,
 		arg.AuthorID,
 		arg.Content,
+		arg.Source,
+		arg.Mentions,
+		arg.ParentID,
+		arg.Intent,
+		arg.SteerRunID,
 	)
 	var i Comment
 	err := row.Scan(
@@ -46,27 +82,43 @@ func (q *Queries) CreateComment(ctx context.Context, arg CreateCommentParams) (C
 		&i.Content,
 		&i.CreatedAt,
 		&i.DeletedAt,
+		&i.Source,
+		&i.Intent,
+		&i.Mentions,
+		&i.SteerRunID,
 	)
 	return i, err
 }
 
 const createIssue = `-- name: CreateIssue :one
-INSERT INTO issue (id, workspace_id, number, title, description, status, assignee_type, assignee_id, project_id, priority)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-RETURNING id, workspace_id, number, title, description, status, assignee_type, assignee_id, project_id, priority, created_at, updated_at, deleted_at
+INSERT INTO issue (
+  id, workspace_id, number, title, description, status,
+  assignee_type, assignee_id, project_id, priority,
+  acceptance, ci_mode, source, originator_user_id
+)
+VALUES (
+  $1, $2, $3, $4, $5, $6,
+  $10, $11, $12, $13,
+  $7, $8, $9, $14
+)
+RETURNING id, workspace_id, number, title, description, status, assignee_type, assignee_id, project_id, priority, created_at, updated_at, deleted_at, acceptance, ci_mode, source, originator_user_id, review_requested_at
 `
 
 type CreateIssueParams struct {
-	ID           string  `json:"id"`
-	WorkspaceID  string  `json:"workspace_id"`
-	Number       int64   `json:"number"`
-	Title        string  `json:"title"`
-	Description  string  `json:"description"`
-	Status       string  `json:"status"`
-	AssigneeType *string `json:"assignee_type"`
-	AssigneeID   *string `json:"assignee_id"`
-	ProjectID    *string `json:"project_id"`
-	Priority     *string `json:"priority"`
+	ID               string  `json:"id"`
+	WorkspaceID      string  `json:"workspace_id"`
+	Number           int64   `json:"number"`
+	Title            string  `json:"title"`
+	Description      string  `json:"description"`
+	Status           string  `json:"status"`
+	Acceptance       string  `json:"acceptance"`
+	CiMode           string  `json:"ci_mode"`
+	Source           string  `json:"source"`
+	AssigneeType     *string `json:"assignee_type"`
+	AssigneeID       *string `json:"assignee_id"`
+	ProjectID        *string `json:"project_id"`
+	Priority         *string `json:"priority"`
+	OriginatorUserID *string `json:"originator_user_id"`
 }
 
 func (q *Queries) CreateIssue(ctx context.Context, arg CreateIssueParams) (Issue, error) {
@@ -77,10 +129,14 @@ func (q *Queries) CreateIssue(ctx context.Context, arg CreateIssueParams) (Issue
 		arg.Title,
 		arg.Description,
 		arg.Status,
+		arg.Acceptance,
+		arg.CiMode,
+		arg.Source,
 		arg.AssigneeType,
 		arg.AssigneeID,
 		arg.ProjectID,
 		arg.Priority,
+		arg.OriginatorUserID,
 	)
 	var i Issue
 	err := row.Scan(
@@ -97,12 +153,162 @@ func (q *Queries) CreateIssue(ctx context.Context, arg CreateIssueParams) (Issue
 		&i.CreatedAt,
 		&i.UpdatedAt,
 		&i.DeletedAt,
+		&i.Acceptance,
+		&i.CiMode,
+		&i.Source,
+		&i.OriginatorUserID,
+		&i.ReviewRequestedAt,
+	)
+	return i, err
+}
+
+const createIssueStatus = `-- name: CreateIssueStatus :exec
+INSERT INTO issue_status (id, workspace_id, key, name, category)
+VALUES ($1, $2, $3, $4, $5)
+ON CONFLICT (workspace_id, key) DO NOTHING
+`
+
+type CreateIssueStatusParams struct {
+	ID          string `json:"id"`
+	WorkspaceID string `json:"workspace_id"`
+	Key         string `json:"key"`
+	Name        string `json:"name"`
+	Category    string `json:"category"`
+}
+
+// 幂等铺默认状态集：workspace 可能由 M4-C 的 identity 建（它不知道 issue_status 目录），
+// 也可能由领域侧建，所以 seeding 必须能重复执行且并发安全。
+func (q *Queries) CreateIssueStatus(ctx context.Context, arg CreateIssueStatusParams) error {
+	_, err := q.db.Exec(ctx, createIssueStatus,
+		arg.ID,
+		arg.WorkspaceID,
+		arg.Key,
+		arg.Name,
+		arg.Category,
+	)
+	return err
+}
+
+const createReviewDecision = `-- name: CreateReviewDecision :one
+INSERT INTO review_decision (id, workspace_id, run_id, reviewer_id, decision, reason, head_sha, ci_ref)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+RETURNING id, workspace_id, run_id, reviewer_id, decision, reason, head_sha, decided_at, ci_ref, created_at
+`
+
+type CreateReviewDecisionParams struct {
+	ID          string  `json:"id"`
+	WorkspaceID string  `json:"workspace_id"`
+	RunID       string  `json:"run_id"`
+	ReviewerID  string  `json:"reviewer_id"`
+	Decision    string  `json:"decision"`
+	Reason      string  `json:"reason"`
+	HeadSha     string  `json:"head_sha"`
+	CiRef       *string `json:"ci_ref"`
+}
+
+func (q *Queries) CreateReviewDecision(ctx context.Context, arg CreateReviewDecisionParams) (ReviewDecision, error) {
+	row := q.db.QueryRow(ctx, createReviewDecision,
+		arg.ID,
+		arg.WorkspaceID,
+		arg.RunID,
+		arg.ReviewerID,
+		arg.Decision,
+		arg.Reason,
+		arg.HeadSha,
+		arg.CiRef,
+	)
+	var i ReviewDecision
+	err := row.Scan(
+		&i.ID,
+		&i.WorkspaceID,
+		&i.RunID,
+		&i.ReviewerID,
+		&i.Decision,
+		&i.Reason,
+		&i.HeadSha,
+		&i.DecidedAt,
+		&i.CiRef,
+		&i.CreatedAt,
+	)
+	return i, err
+}
+
+const createTriggerOutcome = `-- name: CreateTriggerOutcome :one
+INSERT INTO trigger_outcome (id, workspace_id, comment_id, intent, target_kind, target_id, outcome, reason_code)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+RETURNING id, comment_id, intent, target_kind, target_id, reason_code, created_at, workspace_id, outcome
+`
+
+type CreateTriggerOutcomeParams struct {
+	ID          string  `json:"id"`
+	WorkspaceID string  `json:"workspace_id"`
+	CommentID   string  `json:"comment_id"`
+	Intent      string  `json:"intent"`
+	TargetKind  string  `json:"target_kind"`
+	TargetID    string  `json:"target_id"`
+	Outcome     string  `json:"outcome"`
+	ReasonCode  *string `json:"reason_code"`
+}
+
+func (q *Queries) CreateTriggerOutcome(ctx context.Context, arg CreateTriggerOutcomeParams) (TriggerOutcome, error) {
+	row := q.db.QueryRow(ctx, createTriggerOutcome,
+		arg.ID,
+		arg.WorkspaceID,
+		arg.CommentID,
+		arg.Intent,
+		arg.TargetKind,
+		arg.TargetID,
+		arg.Outcome,
+		arg.ReasonCode,
+	)
+	var i TriggerOutcome
+	err := row.Scan(
+		&i.ID,
+		&i.CommentID,
+		&i.Intent,
+		&i.TargetKind,
+		&i.TargetID,
+		&i.ReasonCode,
+		&i.CreatedAt,
+		&i.WorkspaceID,
+		&i.Outcome,
+	)
+	return i, err
+}
+
+const getComment = `-- name: GetComment :one
+SELECT id, workspace_id, issue_id, parent_id, author_type, author_id, content, created_at, deleted_at, source, intent, mentions, steer_run_id FROM comment
+WHERE workspace_id = $1 AND id = $2 AND deleted_at IS NULL
+`
+
+type GetCommentParams struct {
+	WorkspaceID string `json:"workspace_id"`
+	ID          string `json:"id"`
+}
+
+func (q *Queries) GetComment(ctx context.Context, arg GetCommentParams) (Comment, error) {
+	row := q.db.QueryRow(ctx, getComment, arg.WorkspaceID, arg.ID)
+	var i Comment
+	err := row.Scan(
+		&i.ID,
+		&i.WorkspaceID,
+		&i.IssueID,
+		&i.ParentID,
+		&i.AuthorType,
+		&i.AuthorID,
+		&i.Content,
+		&i.CreatedAt,
+		&i.DeletedAt,
+		&i.Source,
+		&i.Intent,
+		&i.Mentions,
+		&i.SteerRunID,
 	)
 	return i, err
 }
 
 const getIssue = `-- name: GetIssue :one
-SELECT id, workspace_id, number, title, description, status, assignee_type, assignee_id, project_id, priority, created_at, updated_at, deleted_at FROM issue
+SELECT id, workspace_id, number, title, description, status, assignee_type, assignee_id, project_id, priority, created_at, updated_at, deleted_at, acceptance, ci_mode, source, originator_user_id, review_requested_at FROM issue
 WHERE workspace_id = $1 AND id = $2 AND deleted_at IS NULL
 `
 
@@ -128,23 +334,133 @@ func (q *Queries) GetIssue(ctx context.Context, arg GetIssueParams) (Issue, erro
 		&i.CreatedAt,
 		&i.UpdatedAt,
 		&i.DeletedAt,
+		&i.Acceptance,
+		&i.CiMode,
+		&i.Source,
+		&i.OriginatorUserID,
+		&i.ReviewRequestedAt,
+	)
+	return i, err
+}
+
+const getIssueByNumber = `-- name: GetIssueByNumber :one
+SELECT id, workspace_id, number, title, description, status, assignee_type, assignee_id, project_id, priority, created_at, updated_at, deleted_at, acceptance, ci_mode, source, originator_user_id, review_requested_at FROM issue
+WHERE workspace_id = $1 AND number = $2 AND deleted_at IS NULL
+`
+
+type GetIssueByNumberParams struct {
+	WorkspaceID string `json:"workspace_id"`
+	Number      int64  `json:"number"`
+}
+
+func (q *Queries) GetIssueByNumber(ctx context.Context, arg GetIssueByNumberParams) (Issue, error) {
+	row := q.db.QueryRow(ctx, getIssueByNumber, arg.WorkspaceID, arg.Number)
+	var i Issue
+	err := row.Scan(
+		&i.ID,
+		&i.WorkspaceID,
+		&i.Number,
+		&i.Title,
+		&i.Description,
+		&i.Status,
+		&i.AssigneeType,
+		&i.AssigneeID,
+		&i.ProjectID,
+		&i.Priority,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+		&i.DeletedAt,
+		&i.Acceptance,
+		&i.CiMode,
+		&i.Source,
+		&i.OriginatorUserID,
+		&i.ReviewRequestedAt,
+	)
+	return i, err
+}
+
+const getIssueStatus = `-- name: GetIssueStatus :one
+SELECT id, workspace_id, key, name, category FROM issue_status
+WHERE workspace_id = $1 AND key = $2
+`
+
+type GetIssueStatusParams struct {
+	WorkspaceID string `json:"workspace_id"`
+	Key         string `json:"key"`
+}
+
+func (q *Queries) GetIssueStatus(ctx context.Context, arg GetIssueStatusParams) (IssueStatus, error) {
+	row := q.db.QueryRow(ctx, getIssueStatus, arg.WorkspaceID, arg.Key)
+	var i IssueStatus
+	err := row.Scan(
+		&i.ID,
+		&i.WorkspaceID,
+		&i.Key,
+		&i.Name,
+		&i.Category,
+	)
+	return i, err
+}
+
+const issueRequestReview = `-- name: IssueRequestReview :one
+UPDATE issue
+SET review_requested_at = now(), updated_at = now()
+WHERE workspace_id = $1 AND id = $2 AND deleted_at IS NULL
+RETURNING id, workspace_id, number, title, description, status, assignee_type, assignee_id, project_id, priority, created_at, updated_at, deleted_at, acceptance, ci_mode, source, originator_user_id, review_requested_at
+`
+
+type IssueRequestReviewParams struct {
+	WorkspaceID string `json:"workspace_id"`
+	ID          string `json:"id"`
+}
+
+func (q *Queries) IssueRequestReview(ctx context.Context, arg IssueRequestReviewParams) (Issue, error) {
+	row := q.db.QueryRow(ctx, issueRequestReview, arg.WorkspaceID, arg.ID)
+	var i Issue
+	err := row.Scan(
+		&i.ID,
+		&i.WorkspaceID,
+		&i.Number,
+		&i.Title,
+		&i.Description,
+		&i.Status,
+		&i.AssigneeType,
+		&i.AssigneeID,
+		&i.ProjectID,
+		&i.Priority,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+		&i.DeletedAt,
+		&i.Acceptance,
+		&i.CiMode,
+		&i.Source,
+		&i.OriginatorUserID,
+		&i.ReviewRequestedAt,
 	)
 	return i, err
 }
 
 const listCommentsByIssue = `-- name: ListCommentsByIssue :many
-SELECT id, workspace_id, issue_id, parent_id, author_type, author_id, content, created_at, deleted_at FROM comment
+SELECT id, workspace_id, issue_id, parent_id, author_type, author_id, content, created_at, deleted_at, source, intent, mentions, steer_run_id FROM comment
 WHERE workspace_id = $1 AND issue_id = $2 AND deleted_at IS NULL
 ORDER BY created_at
+LIMIT $3 OFFSET $4
 `
 
 type ListCommentsByIssueParams struct {
 	WorkspaceID string `json:"workspace_id"`
 	IssueID     string `json:"issue_id"`
+	Limit       int32  `json:"limit"`
+	Offset      int32  `json:"offset"`
 }
 
 func (q *Queries) ListCommentsByIssue(ctx context.Context, arg ListCommentsByIssueParams) ([]Comment, error) {
-	rows, err := q.db.Query(ctx, listCommentsByIssue, arg.WorkspaceID, arg.IssueID)
+	rows, err := q.db.Query(ctx, listCommentsByIssue,
+		arg.WorkspaceID,
+		arg.IssueID,
+		arg.Limit,
+		arg.Offset,
+	)
 	if err != nil {
 		return nil, err
 	}
@@ -162,6 +478,10 @@ func (q *Queries) ListCommentsByIssue(ctx context.Context, arg ListCommentsByIss
 			&i.Content,
 			&i.CreatedAt,
 			&i.DeletedAt,
+			&i.Source,
+			&i.Intent,
+			&i.Mentions,
+			&i.SteerRunID,
 		); err != nil {
 			return nil, err
 		}
@@ -173,19 +493,67 @@ func (q *Queries) ListCommentsByIssue(ctx context.Context, arg ListCommentsByIss
 	return items, nil
 }
 
-const listIssuesByProject = `-- name: ListIssuesByProject :many
-SELECT id, workspace_id, number, title, description, status, assignee_type, assignee_id, project_id, priority, created_at, updated_at, deleted_at FROM issue
-WHERE workspace_id = $1 AND project_id = $2 AND deleted_at IS NULL
-ORDER BY number
+const listIssueStatuses = `-- name: ListIssueStatuses :many
+SELECT id, workspace_id, key, name, category FROM issue_status
+WHERE workspace_id = $1
+ORDER BY id
 `
 
-type ListIssuesByProjectParams struct {
-	WorkspaceID string  `json:"workspace_id"`
-	ProjectID   *string `json:"project_id"`
+func (q *Queries) ListIssueStatuses(ctx context.Context, workspaceID string) ([]IssueStatus, error) {
+	rows, err := q.db.Query(ctx, listIssueStatuses, workspaceID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []IssueStatus{}
+	for rows.Next() {
+		var i IssueStatus
+		if err := rows.Scan(
+			&i.ID,
+			&i.WorkspaceID,
+			&i.Key,
+			&i.Name,
+			&i.Category,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
-func (q *Queries) ListIssuesByProject(ctx context.Context, arg ListIssuesByProjectParams) ([]Issue, error) {
-	rows, err := q.db.Query(ctx, listIssuesByProject, arg.WorkspaceID, arg.ProjectID)
+const listIssues = `-- name: ListIssues :many
+SELECT id, workspace_id, number, title, description, status, assignee_type, assignee_id, project_id, priority, created_at, updated_at, deleted_at, acceptance, ci_mode, source, originator_user_id, review_requested_at FROM issue
+WHERE workspace_id = $1
+  AND deleted_at IS NULL
+  AND ($4::text IS NULL OR project_id = $4)
+  AND ($5::text IS NULL OR status = $5)
+  AND ($6::text IS NULL OR assignee_id = $6)
+ORDER BY number DESC
+LIMIT $2 OFFSET $3
+`
+
+type ListIssuesParams struct {
+	WorkspaceID string  `json:"workspace_id"`
+	Limit       int32   `json:"limit"`
+	Offset      int32   `json:"offset"`
+	ProjectID   *string `json:"project_id"`
+	Status      *string `json:"status"`
+	AssigneeID  *string `json:"assignee_id"`
+}
+
+func (q *Queries) ListIssues(ctx context.Context, arg ListIssuesParams) ([]Issue, error) {
+	rows, err := q.db.Query(ctx, listIssues,
+		arg.WorkspaceID,
+		arg.Limit,
+		arg.Offset,
+		arg.ProjectID,
+		arg.Status,
+		arg.AssigneeID,
+	)
 	if err != nil {
 		return nil, err
 	}
@@ -207,6 +575,11 @@ func (q *Queries) ListIssuesByProject(ctx context.Context, arg ListIssuesByProje
 			&i.CreatedAt,
 			&i.UpdatedAt,
 			&i.DeletedAt,
+			&i.Acceptance,
+			&i.CiMode,
+			&i.Source,
+			&i.OriginatorUserID,
+			&i.ReviewRequestedAt,
 		); err != nil {
 			return nil, err
 		}
@@ -218,11 +591,420 @@ func (q *Queries) ListIssuesByProject(ctx context.Context, arg ListIssuesByProje
 	return items, nil
 }
 
+const listReviewDecisionsByRun = `-- name: ListReviewDecisionsByRun :many
+SELECT id, workspace_id, run_id, reviewer_id, decision, reason, head_sha, decided_at, ci_ref, created_at FROM review_decision
+WHERE workspace_id = $1 AND run_id = $2
+ORDER BY decided_at
+`
+
+type ListReviewDecisionsByRunParams struct {
+	WorkspaceID string `json:"workspace_id"`
+	RunID       string `json:"run_id"`
+}
+
+func (q *Queries) ListReviewDecisionsByRun(ctx context.Context, arg ListReviewDecisionsByRunParams) ([]ReviewDecision, error) {
+	rows, err := q.db.Query(ctx, listReviewDecisionsByRun, arg.WorkspaceID, arg.RunID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ReviewDecision{}
+	for rows.Next() {
+		var i ReviewDecision
+		if err := rows.Scan(
+			&i.ID,
+			&i.WorkspaceID,
+			&i.RunID,
+			&i.ReviewerID,
+			&i.Decision,
+			&i.Reason,
+			&i.HeadSha,
+			&i.DecidedAt,
+			&i.CiRef,
+			&i.CreatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listRunsByIssueForUpdate = `-- name: ListRunsByIssueForUpdate :many
+SELECT id, workspace_id, issue_id, agent_id, unit_id, state, attempt, head_sha, ci_mode, evidence_verified_by, evidence_head_sha, review_requested_at, idempotency_key, created_at, updated_at, runtime_id, trigger_comment_id, max_attempts, last_error_code, defer_reason, next_attempt_at, scheduled_at, evidence, started_at, ended_at FROM run
+WHERE workspace_id = $1 AND issue_id = $2
+  AND state NOT IN ('merged','cancelled','coalesced')
+  AND NOT (state = 'failed' AND attempt >= max_attempts)
+ORDER BY created_at
+FOR UPDATE
+`
+
+type ListRunsByIssueForUpdateParams struct {
+	WorkspaceID string `json:"workspace_id"`
+	IssueID     string `json:"issue_id"`
+}
+
+func (q *Queries) ListRunsByIssueForUpdate(ctx context.Context, arg ListRunsByIssueForUpdateParams) ([]Run, error) {
+	rows, err := q.db.Query(ctx, listRunsByIssueForUpdate, arg.WorkspaceID, arg.IssueID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []Run{}
+	for rows.Next() {
+		var i Run
+		if err := rows.Scan(
+			&i.ID,
+			&i.WorkspaceID,
+			&i.IssueID,
+			&i.AgentID,
+			&i.UnitID,
+			&i.State,
+			&i.Attempt,
+			&i.HeadSha,
+			&i.CiMode,
+			&i.EvidenceVerifiedBy,
+			&i.EvidenceHeadSha,
+			&i.ReviewRequestedAt,
+			&i.IdempotencyKey,
+			&i.CreatedAt,
+			&i.UpdatedAt,
+			&i.RuntimeID,
+			&i.TriggerCommentID,
+			&i.MaxAttempts,
+			&i.LastErrorCode,
+			&i.DeferReason,
+			&i.NextAttemptAt,
+			&i.ScheduledAt,
+			&i.Evidence,
+			&i.StartedAt,
+			&i.EndedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listTriggerOutcomesByComment = `-- name: ListTriggerOutcomesByComment :many
+SELECT id, comment_id, intent, target_kind, target_id, reason_code, created_at, workspace_id, outcome FROM trigger_outcome
+WHERE workspace_id = $1 AND comment_id = $2
+ORDER BY created_at
+`
+
+type ListTriggerOutcomesByCommentParams struct {
+	WorkspaceID string `json:"workspace_id"`
+	CommentID   string `json:"comment_id"`
+}
+
+func (q *Queries) ListTriggerOutcomesByComment(ctx context.Context, arg ListTriggerOutcomesByCommentParams) ([]TriggerOutcome, error) {
+	rows, err := q.db.Query(ctx, listTriggerOutcomesByComment, arg.WorkspaceID, arg.CommentID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []TriggerOutcome{}
+	for rows.Next() {
+		var i TriggerOutcome
+		if err := rows.Scan(
+			&i.ID,
+			&i.CommentID,
+			&i.Intent,
+			&i.TargetKind,
+			&i.TargetID,
+			&i.ReasonCode,
+			&i.CreatedAt,
+			&i.WorkspaceID,
+			&i.Outcome,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listTriggerOutcomesByTarget = `-- name: ListTriggerOutcomesByTarget :many
+SELECT id, comment_id, intent, target_kind, target_id, reason_code, created_at, workspace_id, outcome FROM trigger_outcome
+WHERE workspace_id = $1 AND target_kind = $2 AND target_id = $3
+ORDER BY created_at
+`
+
+type ListTriggerOutcomesByTargetParams struct {
+	WorkspaceID string `json:"workspace_id"`
+	TargetKind  string `json:"target_kind"`
+	TargetID    string `json:"target_id"`
+}
+
+func (q *Queries) ListTriggerOutcomesByTarget(ctx context.Context, arg ListTriggerOutcomesByTargetParams) ([]TriggerOutcome, error) {
+	rows, err := q.db.Query(ctx, listTriggerOutcomesByTarget, arg.WorkspaceID, arg.TargetKind, arg.TargetID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []TriggerOutcome{}
+	for rows.Next() {
+		var i TriggerOutcome
+		if err := rows.Scan(
+			&i.ID,
+			&i.CommentID,
+			&i.Intent,
+			&i.TargetKind,
+			&i.TargetID,
+			&i.ReasonCode,
+			&i.CreatedAt,
+			&i.WorkspaceID,
+			&i.Outcome,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const nextIssueNumber = `-- name: NextIssueNumber :one
+
+SELECT COALESCE(MAX(number), 0) + 1 FROM issue WHERE workspace_id = $1
+`
+
+// issue / comment / trigger_outcome / review_decision 的领域查询（MISON-8）。
+func (q *Queries) NextIssueNumber(ctx context.Context, workspaceID string) (int32, error) {
+	row := q.db.QueryRow(ctx, nextIssueNumber, workspaceID)
+	var column_1 int32
+	err := row.Scan(&column_1)
+	return column_1, err
+}
+
+const softDeleteComment = `-- name: SoftDeleteComment :one
+UPDATE comment
+SET deleted_at = now()
+WHERE workspace_id = $1 AND id = $2 AND deleted_at IS NULL
+RETURNING id, workspace_id, issue_id, parent_id, author_type, author_id, content, created_at, deleted_at, source, intent, mentions, steer_run_id
+`
+
+type SoftDeleteCommentParams struct {
+	WorkspaceID string `json:"workspace_id"`
+	ID          string `json:"id"`
+}
+
+func (q *Queries) SoftDeleteComment(ctx context.Context, arg SoftDeleteCommentParams) (Comment, error) {
+	row := q.db.QueryRow(ctx, softDeleteComment, arg.WorkspaceID, arg.ID)
+	var i Comment
+	err := row.Scan(
+		&i.ID,
+		&i.WorkspaceID,
+		&i.IssueID,
+		&i.ParentID,
+		&i.AuthorType,
+		&i.AuthorID,
+		&i.Content,
+		&i.CreatedAt,
+		&i.DeletedAt,
+		&i.Source,
+		&i.Intent,
+		&i.Mentions,
+		&i.SteerRunID,
+	)
+	return i, err
+}
+
+const softDeleteIssue = `-- name: SoftDeleteIssue :one
+UPDATE issue
+SET deleted_at = now(), updated_at = now()
+WHERE workspace_id = $1 AND id = $2 AND deleted_at IS NULL
+RETURNING id, workspace_id, number, title, description, status, assignee_type, assignee_id, project_id, priority, created_at, updated_at, deleted_at, acceptance, ci_mode, source, originator_user_id, review_requested_at
+`
+
+type SoftDeleteIssueParams struct {
+	WorkspaceID string `json:"workspace_id"`
+	ID          string `json:"id"`
+}
+
+func (q *Queries) SoftDeleteIssue(ctx context.Context, arg SoftDeleteIssueParams) (Issue, error) {
+	row := q.db.QueryRow(ctx, softDeleteIssue, arg.WorkspaceID, arg.ID)
+	var i Issue
+	err := row.Scan(
+		&i.ID,
+		&i.WorkspaceID,
+		&i.Number,
+		&i.Title,
+		&i.Description,
+		&i.Status,
+		&i.AssigneeType,
+		&i.AssigneeID,
+		&i.ProjectID,
+		&i.Priority,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+		&i.DeletedAt,
+		&i.Acceptance,
+		&i.CiMode,
+		&i.Source,
+		&i.OriginatorUserID,
+		&i.ReviewRequestedAt,
+	)
+	return i, err
+}
+
+const updateCommentContent = `-- name: UpdateCommentContent :one
+UPDATE comment
+SET content = $3
+WHERE workspace_id = $1 AND id = $2 AND deleted_at IS NULL
+RETURNING id, workspace_id, issue_id, parent_id, author_type, author_id, content, created_at, deleted_at, source, intent, mentions, steer_run_id
+`
+
+type UpdateCommentContentParams struct {
+	WorkspaceID string `json:"workspace_id"`
+	ID          string `json:"id"`
+	Content     string `json:"content"`
+}
+
+func (q *Queries) UpdateCommentContent(ctx context.Context, arg UpdateCommentContentParams) (Comment, error) {
+	row := q.db.QueryRow(ctx, updateCommentContent, arg.WorkspaceID, arg.ID, arg.Content)
+	var i Comment
+	err := row.Scan(
+		&i.ID,
+		&i.WorkspaceID,
+		&i.IssueID,
+		&i.ParentID,
+		&i.AuthorType,
+		&i.AuthorID,
+		&i.Content,
+		&i.CreatedAt,
+		&i.DeletedAt,
+		&i.Source,
+		&i.Intent,
+		&i.Mentions,
+		&i.SteerRunID,
+	)
+	return i, err
+}
+
+const updateIssue = `-- name: UpdateIssue :one
+UPDATE issue
+SET title       = COALESCE($3, title),
+    description = COALESCE($4, description),
+    acceptance  = COALESCE($5, acceptance),
+    priority    = COALESCE($6, priority),
+    project_id  = COALESCE($7, project_id),
+    ci_mode     = COALESCE($8, ci_mode),
+    updated_at  = now()
+WHERE workspace_id = $1 AND id = $2 AND deleted_at IS NULL
+RETURNING id, workspace_id, number, title, description, status, assignee_type, assignee_id, project_id, priority, created_at, updated_at, deleted_at, acceptance, ci_mode, source, originator_user_id, review_requested_at
+`
+
+type UpdateIssueParams struct {
+	WorkspaceID string  `json:"workspace_id"`
+	ID          string  `json:"id"`
+	Title       *string `json:"title"`
+	Description *string `json:"description"`
+	Acceptance  *string `json:"acceptance"`
+	Priority    *string `json:"priority"`
+	ProjectID   *string `json:"project_id"`
+	CiMode      *string `json:"ci_mode"`
+}
+
+func (q *Queries) UpdateIssue(ctx context.Context, arg UpdateIssueParams) (Issue, error) {
+	row := q.db.QueryRow(ctx, updateIssue,
+		arg.WorkspaceID,
+		arg.ID,
+		arg.Title,
+		arg.Description,
+		arg.Acceptance,
+		arg.Priority,
+		arg.ProjectID,
+		arg.CiMode,
+	)
+	var i Issue
+	err := row.Scan(
+		&i.ID,
+		&i.WorkspaceID,
+		&i.Number,
+		&i.Title,
+		&i.Description,
+		&i.Status,
+		&i.AssigneeType,
+		&i.AssigneeID,
+		&i.ProjectID,
+		&i.Priority,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+		&i.DeletedAt,
+		&i.Acceptance,
+		&i.CiMode,
+		&i.Source,
+		&i.OriginatorUserID,
+		&i.ReviewRequestedAt,
+	)
+	return i, err
+}
+
+const updateIssueAssignee = `-- name: UpdateIssueAssignee :one
+UPDATE issue
+SET assignee_type = $3,
+    assignee_id   = $4,
+    updated_at    = now()
+WHERE workspace_id = $1 AND id = $2 AND deleted_at IS NULL
+RETURNING id, workspace_id, number, title, description, status, assignee_type, assignee_id, project_id, priority, created_at, updated_at, deleted_at, acceptance, ci_mode, source, originator_user_id, review_requested_at
+`
+
+type UpdateIssueAssigneeParams struct {
+	WorkspaceID  string  `json:"workspace_id"`
+	ID           string  `json:"id"`
+	AssigneeType *string `json:"assignee_type"`
+	AssigneeID   *string `json:"assignee_id"`
+}
+
+func (q *Queries) UpdateIssueAssignee(ctx context.Context, arg UpdateIssueAssigneeParams) (Issue, error) {
+	row := q.db.QueryRow(ctx, updateIssueAssignee,
+		arg.WorkspaceID,
+		arg.ID,
+		arg.AssigneeType,
+		arg.AssigneeID,
+	)
+	var i Issue
+	err := row.Scan(
+		&i.ID,
+		&i.WorkspaceID,
+		&i.Number,
+		&i.Title,
+		&i.Description,
+		&i.Status,
+		&i.AssigneeType,
+		&i.AssigneeID,
+		&i.ProjectID,
+		&i.Priority,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+		&i.DeletedAt,
+		&i.Acceptance,
+		&i.CiMode,
+		&i.Source,
+		&i.OriginatorUserID,
+		&i.ReviewRequestedAt,
+	)
+	return i, err
+}
+
 const updateIssueStatus = `-- name: UpdateIssueStatus :one
 UPDATE issue
 SET status = $3, updated_at = now()
 WHERE workspace_id = $1 AND id = $2 AND deleted_at IS NULL
-RETURNING id, workspace_id, number, title, description, status, assignee_type, assignee_id, project_id, priority, created_at, updated_at, deleted_at
+RETURNING id, workspace_id, number, title, description, status, assignee_type, assignee_id, project_id, priority, created_at, updated_at, deleted_at, acceptance, ci_mode, source, originator_user_id, review_requested_at
 `
 
 type UpdateIssueStatusParams struct {
@@ -248,6 +1030,11 @@ func (q *Queries) UpdateIssueStatus(ctx context.Context, arg UpdateIssueStatusPa
 		&i.CreatedAt,
 		&i.UpdatedAt,
 		&i.DeletedAt,
+		&i.Acceptance,
+		&i.CiMode,
+		&i.Source,
+		&i.OriginatorUserID,
+		&i.ReviewRequestedAt,
 	)
 	return i, err
 }

@@ -1,6 +1,7 @@
 package audit
 
 import (
+	"bytes"
 	"encoding/json"
 	"testing"
 )
@@ -61,4 +62,50 @@ func tailHash(t *testing.T, key []byte, events []Event) string {
 		_ = h
 	}
 	return string(c.PrevHash)
+}
+
+// TestHashBindsPrevHash 保证链真的"串"起来：同一事件在不同前驱下必须哈希不同。
+// 少了这一条，能写库的人可以把整段事件搬到另一条链上伪造历史，校验照样通过。
+func TestHashBindsPrevHash(t *testing.T) {
+	key := []byte("chainkey")
+	e := ev(2, "merge", "a")
+	hashWith := func(prev []byte) string {
+		c := &Chain{Key: key, PrevHash: prev, PrevSeq: 1}
+		h, err := c.Append(e)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return h
+	}
+	if hashWith(make([]byte, 32)) == hashWith(bytes.Repeat([]byte{0xAB}, 32)) {
+		t.Fatal("事件哈希必须把 prev_hash 算进去")
+	}
+}
+
+// TestHashBindsActorAndVerb 覆盖"改一个字段就裂链"的最小集：
+// actor/verb/时间任一被换，哈希必须变。
+func TestHashBindsActorAndVerb(t *testing.T) {
+	key := []byte("chainkey")
+	base := ev(1, "create", "a")
+	prev := make([]byte, 32)
+	h0, err := (&Chain{Key: key, PrevHash: prev}).Append(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, mut := range []func(*Event){
+		func(e *Event) { e.ActorID = "attacker" },
+		func(e *Event) { e.Verb = "delete" },
+		func(e *Event) { e.CreatedAt = "2030-01-01T00:00:00Z" },
+		func(e *Event) { e.Payload = json.RawMessage(`{"k":"other"}`) },
+	} {
+		cp := base
+		mut(&cp)
+		h, err := (&Chain{Key: key, PrevHash: prev}).Append(cp)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if h == h0 {
+			t.Fatalf("mutated event produced the same hash: %+v", cp)
+		}
+	}
 }

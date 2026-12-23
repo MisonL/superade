@@ -1,0 +1,239 @@
+package service
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+
+	"github.com/superade/superade/internal/authz"
+	"github.com/superade/superade/internal/domain"
+	"github.com/superade/superade/internal/ids"
+	"github.com/superade/superade/internal/store/sqlc"
+)
+
+// 租约与 fencing（SPEC-P1-03 §2/§7）：CAS 目标是 lease 表，epoch 单调，
+// 旧 epoch 的写入一律拒绝，杜绝断线重连后的双写。
+
+func leaseToken() string {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "lt_" + ids.New() // 熵源异常时退回可排序 ID，仍保证唯一
+	}
+	return "lt_" + hex.EncodeToString(b[:])
+}
+
+// acquireLease 在 claimed 迁移后建/抢租约。已有未过期租约 → 409。
+func (s *Service) acquireLease(ctx context.Context, tx pgx.Tx, ws string, run sqlc.Run, runtimeID string) (sqlc.Lease, error) {
+	return s.acquireLeaseWithTTL(ctx, tx, ws, run, runtimeID, s.leaseTTL)
+}
+
+// acquireLeaseWithTTL 建/抢租约：
+//  1. 没有租约行 → 插入 epoch=1；
+//  2. 有租约行但已过期 → epoch 单调 +1 抢占（SPEC-P1-03 §2 fencing 的前提）；
+//  3. 有未过期租约 → 409 lease_held，双 daemon 不能同时持有。
+func (s *Service) acquireLeaseWithTTL(ctx context.Context, tx pgx.Tx, ws string, run sqlc.Run, runtimeID string, ttl time.Duration) (sqlc.Lease, error) {
+	q := sqlc.New(tx)
+	now := s.now()
+	exp := now.UTC().Add(ttl).Truncate(time.Microsecond)
+	rt := optStr(runtimeID)
+	if rt == nil {
+		rt = run.RuntimeID
+	}
+	lease, err := q.AcquireLease(ctx, sqlc.AcquireLeaseParams{
+		RunID: run.ID, WorkspaceID: ws, RuntimeID: rt, Token: leaseToken(), ExpiresAt: exp,
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		lease, err = q.ReacquireLease(ctx, sqlc.ReacquireLeaseParams{
+			RunID: run.ID, Now: now,
+			NewRuntimeID: rt, NewToken: leaseToken(), NewExpiresAt: exp,
+		})
+		if errors.Is(err, pgx.ErrNoRows) {
+			return sqlc.Lease{}, errConflict("lease_held", "该 run 已被其它运行时认领，租约未过期").
+				withDetails("run_id", run.ID)
+		}
+	}
+	if err != nil {
+		return sqlc.Lease{}, newError(httpStatusInternal, "acquire_lease", err.Error())
+	}
+	return lease, nil
+}
+
+// fence 校验 daemon 上报时携带的 epoch 是否仍是当前有效代次。
+func (s *Service) fence(ctx context.Context, tx pgx.Tx, run sqlc.Run, epoch *int64) error {
+	q := sqlc.New(tx)
+	lease, err := q.GetLease(ctx, run.ID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return errConflict("lease_missing", "占用态的 run 没有租约，拒绝写入").
+			withDetails("run_id", run.ID, "state", run.State)
+	}
+	if err != nil {
+		return newError(httpStatusInternal, "get_lease", err.Error())
+	}
+	if !lease.ExpiresAt.After(s.now()) {
+		return errConflict("lease_expired", "租约已过期，run 会被回收重派").
+			withDetails("run_id", run.ID, "lease_epoch", lease.Epoch)
+	}
+	if epoch == nil {
+		return errInvalid("lease_epoch_required", "占用态写入必须携带 lease_epoch")
+	}
+	if *epoch != lease.Epoch {
+		// 旧代次：这是典型的"双 daemon 并发"场景，必须被拒。
+		return errConflict("fenced", "租约代次已失效，拒绝旧 daemon 的写入").
+			withDetails("run_id", run.ID, "got_epoch", *epoch, "current_epoch", lease.Epoch)
+	}
+	return nil
+}
+
+func (s *Service) releaseLease(ctx context.Context, tx pgx.Tx, runID string, _ sqlc.Run) error {
+	q := sqlc.New(tx)
+	l, err := q.GetLease(ctx, runID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return newError(httpStatusInternal, "get_lease", err.Error())
+	}
+	if err := q.ReleaseLease(ctx, sqlc.ReleaseLeaseParams{
+		RunID: runID, Epoch: l.Epoch, Now: s.now().UTC().Truncate(time.Microsecond)}); err != nil {
+		return newError(httpStatusInternal, "release_lease", err.Error())
+	}
+	return nil
+}
+
+// RenewLeaseInput 是续租入参。
+type RenewLeaseInput struct {
+	Epoch      int64
+	RuntimeID  string
+	TTLSeconds int32
+}
+
+// RenewLease 续租：CAS(run_id, epoch, runtime_id, 未过期)。0 行即代次失效。
+func (s *Service) RenewLease(ctx context.Context, sub authz.Subject, runID string, in RenewLeaseInput) (sqlc.Lease, error) {
+	wsID, err := s.requireScope(sub)
+	if err != nil {
+		return sqlc.Lease{}, err
+	}
+	if err := s.authorize(ctx, sub, "update", "run", runID); err != nil {
+		return sqlc.Lease{}, err
+	}
+	ttl := time.Duration(in.TTLSeconds) * time.Second
+	if ttl <= 0 {
+		ttl = s.leaseTTL
+	}
+	if ttl > maxLeaseTTL {
+		ttl = maxLeaseTTL
+	}
+
+	var out sqlc.Lease
+	err = s.wsTx(ctx, wsID, func(tx pgx.Tx, q *sqlc.Queries) error {
+		run, err := q.GetRunForUpdate(ctx, sqlc.GetRunForUpdateParams{WorkspaceID: wsID, ID: runID})
+		if err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return errNotFound("run", runID)
+			}
+			return newError(httpStatusInternal, "get_run", err.Error())
+		}
+		if !domain.Occupied(run.State) {
+			return errConflict("lease_not_needed", "run 不在占用态，无需续租").
+				withDetails("state", run.State)
+		}
+		var rt *string
+		if in.RuntimeID != "" {
+			rt = optStr(in.RuntimeID)
+		}
+		lease, err := q.RenewLease(ctx, sqlc.RenewLeaseParams{
+			RunID: runID, Epoch: in.Epoch, RuntimeID: rt,
+			NewExpiresAt: s.now().UTC().Add(ttl).Truncate(time.Microsecond),
+			Now:          s.now(),
+		})
+		if errors.Is(err, pgx.ErrNoRows) {
+			return errConflict("fenced", "续租失败：租约代次失效或已过期").
+				withDetails("run_id", runID, "got_epoch", in.Epoch)
+		}
+		if err != nil {
+			return newError(httpStatusInternal, "renew_lease", err.Error())
+		}
+		out = lease
+		return nil
+	})
+	return out, err
+}
+
+// RecoverResult 是一次租约回收的统计。
+type RecoverResult struct {
+	Requeued  []string // claimed/preparing -> queued
+	Orphaned  []string // working/interrupted -> orphaned
+	Cancelled []string // cancelling -> cancelled（ack 超时兜底）
+}
+
+// RecoverExpiredLeases 把过期租约对应的 run 按状态机回收（SPEC-P1-03 §3）。
+// cancel 意图优先：cancelling 的 run 直接落到 cancelled，不再回队列。
+func (s *Service) RecoverExpiredLeases(ctx context.Context, sub authz.Subject) (RecoverResult, error) {
+	wsID, err := s.requireScope(sub)
+	if err != nil {
+		return RecoverResult{}, err
+	}
+	if sub.ActorType != string(domain.ActorUser) && sub.ActorType != string(domain.ActorSys) {
+		return RecoverResult{}, errForbidden("actor_not_allowed", "只有 user/system 可以触发租约回收")
+	}
+	var res RecoverResult
+	err = s.wsTx(ctx, wsID, func(tx pgx.Tx, q *sqlc.Queries) error {
+		stale, err := q.ExpireLeases(ctx, sqlc.ExpireLeasesParams{WorkspaceID: wsID, ExpiresAt: s.now()})
+		if err != nil {
+			return newError(httpStatusInternal, "expire_leases", err.Error())
+		}
+		for _, row := range stale {
+			var to string
+			switch row.State {
+			case domain.RunClaimed, domain.RunPreparing:
+				to = domain.RunQueued
+			case domain.RunWorking, domain.RunInterrupted:
+				to = domain.RunOrphaned
+			case domain.RunCancelling:
+				to = domain.RunCancelled
+			default:
+				continue // 其它状态不该持有租约：留给链外处理，不静默改写
+			}
+			if !domain.CanTransition(row.State, to) {
+				continue
+			}
+			params := sqlc.TransitionRunStateParams{WorkspaceID: wsID, ID: row.ID, State: row.State, State_2: to}
+			if to == domain.RunCancelled {
+				now := s.now().UTC().Truncate(time.Microsecond)
+				params.EndedAt = &now
+			}
+			updated, err := q.TransitionRunState(ctx, params)
+			if errors.Is(err, pgx.ErrNoRows) {
+				continue
+			}
+			if err != nil {
+				return newError(httpStatusInternal, "recover_run", err.Error())
+			}
+			if err := s.releaseLease(ctx, tx, row.ID, updated); err != nil {
+				return err
+			}
+			verb := "run.requeue"
+			switch to {
+			case domain.RunOrphaned:
+				verb = "run.orphan"
+				res.Orphaned = append(res.Orphaned, row.ID)
+			case domain.RunCancelled:
+				verb = "run.cancel"
+				res.Cancelled = append(res.Cancelled, row.ID)
+			default:
+				res.Requeued = append(res.Requeued, row.ID)
+			}
+			if _, err := s.appendAudit(ctx, tx, wsID, sub,
+				verb, "run", row.ID, row.ID, "lease_expired",
+				map[string]any{"from": row.State, "to": to}); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	return res, err
+}

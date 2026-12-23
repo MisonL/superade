@@ -1,3 +1,12 @@
+-- 事件脊柱（SPEC-P1-02 §8 / SPEC-P1-03 §6）：链头串行 + append-only 事件。
+
+-- name: EnsureChainHead :one
+-- 创世：无链头时建 last_seq=0 / last_hash=32 字节全零；已有链头不覆盖（0 行返回）。
+INSERT INTO chain_head (workspace_id, last_seq, last_hash)
+VALUES ($1, 0, $2)
+ON CONFLICT (workspace_id) DO NOTHING
+RETURNING *;
+
 -- name: LockChainHead :one
 SELECT * FROM chain_head
 WHERE workspace_id = $1
@@ -20,6 +29,9 @@ SELECT * FROM event
 WHERE workspace_id = $1 AND seq > $2
 ORDER BY seq
 LIMIT $3;
+
+-- name: GetChainHead :one
+SELECT * FROM chain_head WHERE workspace_id = $1;
 
 -- name: CanonicalJSON :one
 SELECT ($1::jsonb)::text AS canonical;

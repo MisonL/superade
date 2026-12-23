@@ -93,6 +93,11 @@ func (h *Handler) Require(verb, objectType, workspaceFromPath string, fn Guarded
 
 // mapDomainError 把领域错误映射到 HTTP；未知错误按 500（不吞、不伪装成功）。
 func (h *Handler) mapDomainError(w http.ResponseWriter, err error) {
+	// MISON-8 的领域错误自带状态码与稳定 code（状态机/证据/租约要按 code 分支），
+	// 必须先于通用映射，否则全被吞成 internal_error。
+	if h.mapServiceError(w, err) {
+		return
+	}
 	switch {
 	case errors.Is(err, identity.ErrAlreadyBootstrapped):
 		httpx.WriteError(w, http.StatusConflict, httpx.CodeConflict, "system already bootstrapped", nil)

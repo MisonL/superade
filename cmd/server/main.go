@@ -23,6 +23,8 @@ import (
 	"github.com/superade/superade/internal/store"
 )
 
+// newRouter 组装健康探针与业务 API。db 为空时只服务探针（没配数据库也能做
+// 容器就绪检查），此时 /api/v1 除 ping 外没有路由，ServeMux 自然回 404。
 func newRouter(db *pgxpool.Pool, keys *keystore.Store) (*http.ServeMux, error) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
@@ -47,15 +49,16 @@ func newRouter(db *pgxpool.Pool, keys *keystore.Store) (*http.ServeMux, error) {
 		if keys == nil {
 			return nil, errors.New("server: keystore required when database is configured")
 		}
-		if err := mountIdentityAPI(mux, db, keys); err != nil {
+		if err := mountAPI(mux, db, keys); err != nil {
 			return nil, err
 		}
 	}
 	return mux, nil
 }
 
-// mountIdentityAPI 装配 M4-C：身份服务 + 授权 Gate + human_override 用例 + 路由。
-func mountIdentityAPI(mux *http.ServeMux, db *pgxpool.Pool, keys *keystore.Store) error {
+// mountAPI 装配 M4-C（身份/授权/human_override）与 MISON-8（issue/run 领域服务）：
+// 两边共用同一把链密钥（keystore chain）、同一个 Gate 与同一个 Handler。
+func mountAPI(mux *http.ServeMux, db *pgxpool.Pool, keys *keystore.Store) error {
 	jwtKey, err := keys.Key(keystore.KeyJWT)
 	if err != nil {
 		return err
@@ -86,8 +89,13 @@ func mountIdentityAPI(mux *http.ServeMux, db *pgxpool.Pool, keys *keystore.Store
 	if err != nil {
 		return err
 	}
+	domain, err := service.New(db, appender, service.Options{})
+	if err != nil {
+		return err
+	}
 	h, err := handler.New(handler.Deps{
-		Identity: idsvc, Issuer: iss, Gate: gate, Override: override, Log: log.Default(),
+		Identity: idsvc, Issuer: iss, Gate: gate, Override: override,
+		Domain: domain, Log: log.Default(),
 	})
 	if err != nil {
 		return err
@@ -99,8 +107,8 @@ func mountIdentityAPI(mux *http.ServeMux, db *pgxpool.Pool, keys *keystore.Store
 func main() {
 	cfg, err := config.Load()
 	if err != nil {
-		// 无数据库配置时仍可运行健康探针，便于 CI/容器就绪检查；打印告警但不静默。
-		log.Printf("config: %v (running limited health server)", err)
+		// 无数据库时仍可跑健康探针；有库必须有 keystore，见 newRouter。
+		log.Printf("config: %v (running health-only server; /api/v1 disabled)", err)
 		cfg = config.Config{HTTPAddr: envOr("SUPERADE_HTTP_ADDR", ":8080")}
 	}
 

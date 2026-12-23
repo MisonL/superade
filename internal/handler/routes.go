@@ -22,7 +22,9 @@ type Deps struct {
 	Issuer   *identity.TokenIssuer
 	Gate     authz.Gate
 	Override *service.OverrideService
-	Log      *log.Logger
+	// Domain 是 MISON-8 的 issue/run 领域服务；为空则不挂领域路由（只跑 M4-C）。
+	Domain *service.Service
+	Log    *log.Logger
 }
 
 // Handler 承载 M4-C 的全部端点。
@@ -31,6 +33,7 @@ type Handler struct {
 	iss      *identity.TokenIssuer
 	gate     authz.Gate
 	override *service.OverrideService
+	domain   *service.Service
 	log      *log.Logger
 	// 认证端点限流（AGENTS：登录/引导要限流防撞库）。
 	authLimiter *httpx.Limiter
@@ -46,7 +49,7 @@ func New(d Deps) (*Handler, error) {
 	}
 	return &Handler{
 		id: d.Identity, iss: d.Issuer, gate: d.Gate, override: d.Override,
-		log: lg, authLimiter: httpx.NewLimiter(10, 20),
+		domain: d.Domain, log: lg, authLimiter: httpx.NewLimiter(10, 20),
 	}, nil
 }
 
@@ -73,6 +76,9 @@ func (h *Handler) Register(mux *http.ServeMux) {
 	// 服务层再校验对象归属该 workspace。
 	mux.HandleFunc("POST /api/v1/agents/{id}/tokens", h.Require(authz.VerbAgentToken, "agent", "", h.handleIssueAgentToken))
 	mux.HandleFunc("POST /api/v1/runs/{id}/human-override", h.Require(authz.VerbOverride, "run", "", h.handleHumanOverride))
+
+	// MISON-8：issue/run 领域路由（同一套鉴权与作用域）。
+	h.RegisterDomain(mux)
 }
 
 func (h *Handler) rate(next http.HandlerFunc) http.HandlerFunc {

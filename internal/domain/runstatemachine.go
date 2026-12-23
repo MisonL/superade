@@ -1,22 +1,32 @@
 package domain
 
-// runTransitions 是 SPEC-P1-03 §3 的权威迁移表（含取消优先、终态、重派）。
+// 本文件是 SPEC-P1-03 §3 run 状态机的权威实现：迁移表 + 边上的守卫条件。
+// 服务端是唯一真相源：任何状态写入都必须先过 CanTransition 与 Guard，
+// 非法迁移（含跳步）由 handler 映射成 409。
+
+// runTransitions 逐条对应 SPEC-P1-03 §3 的有向边。空切片表示终态。
 var runTransitions = map[string][]string{
-	RunQueued:      {RunClaimed, RunDeferred, RunCancelling, RunCancelled},
-	RunClaimed:     {RunPreparing, RunQueued, RunCancelling}, // lease 过期回收 -> queued
-	RunPreparing:   {RunWorking, RunQueued, RunFailed, RunCancelling},
-	RunWorking:     {RunReview, RunBlocked, RunInterrupted, RunQueued, RunFailed, RunCancelling},
-	RunInterrupted: {RunWorking, RunReview, RunQueued, RunCancelling},
-	RunReview:      {RunMerged, RunQueued, RunBlocked}, // merged 需仅 actor=user；queued=打回返工
-	RunBlocked:     {RunQueued, RunCancelling},
+	RunQueued:      {RunClaimed, RunCoalesced, RunDeferred, RunCancelled},
 	RunDeferred:    {RunQueued, RunCancelled},
+	RunClaimed:     {RunPreparing, RunQueued, RunCancelling}, // 租约过期回收 -> queued
+	RunPreparing:   {RunWorking, RunQueued, RunFailed, RunCancelling},
+	RunWorking:     {RunWorking, RunInterrupted, RunReview, RunBlocked, RunFailed, RunOrphaned, RunCancelling},
+	RunInterrupted: {RunWorking, RunReview, RunCancelling},
+	RunReview:      {RunMerged, RunQueued}, // merged 仅 actor=user；queued = 打回返工
+	RunBlocked:     {RunQueued, RunCancelled},
+	RunOrphaned:    {RunQueued, RunCancelling},
 	RunCancelling:  {RunCancelled},
-	RunOrphaned:    {RunQueued, RunCancelled},
-	RunFailed:      {RunQueued, RunCancelled}, // retryable 且换因且 attempt<max 才 ->queued；终态由调用方置
+	RunFailed:      {RunQueued}, // 仅 retryable 且 attempt<max，见 Guard
+	RunMerged:      {},
+	RunCancelled:   {},
+	RunCoalesced:   {},
 }
 
-// CanTransition 报告 from -> to 是否为合法迁移。
+// CanTransition 报告 from -> to 是否为状态图上的合法边。未知状态一律 false。
 func CanTransition(from, to string) bool {
+	if !IsState(from) || !IsState(to) {
+		return false
+	}
 	for _, t := range runTransitions[from] {
 		if t == to {
 			return true
@@ -25,17 +35,24 @@ func CanTransition(from, to string) bool {
 	return false
 }
 
-// Terminal 报告某 run 状态是否为终态（不可再迁移）。
-func Terminal(state string) bool {
-	switch state {
-	case RunMerged, RunCancelled:
-		return true
-	default:
-		return false
-	}
+// NextStates 返回某状态的全部合法后继（供 API 文档与自检）。
+func NextStates(from string) []string {
+	return append([]string(nil), runTransitions[from]...)
 }
 
-// Occupied 报告该状态是否占用某 agent/runtime（需租约/取消 ack/租约过期回收）。
+// IsState 报告 s 是否是已知状态。
+func IsState(s string) bool {
+	_, ok := runTransitions[s]
+	return ok
+}
+
+// Terminal 报告某状态是否终态（无后继边）。
+// failed 不算终态：它还能在 retryable 且未超上限时回 queued；超上限由调用方拒绝再迁移。
+func Terminal(state string) bool {
+	return IsState(state) && len(runTransitions[state]) == 0
+}
+
+// Occupied 报告该状态是否占用某 agent/runtime（需租约、取消 ack 或过期回收）。
 func Occupied(state string) bool {
 	switch state {
 	case RunClaimed, RunPreparing, RunWorking, RunInterrupted:
@@ -43,4 +60,76 @@ func Occupied(state string) bool {
 	default:
 		return false
 	}
+}
+
+// UserOnly 报告该迁移是否只允许人类 actor（SPEC-P1-03 §1 端点级鉴权）。
+// 从 review 出去的每一条边（approve->merged、reject->queued）都必须由 user 触发。
+func UserOnly(from, to string) bool {
+	if from == RunReview {
+		return true
+	}
+	return to == RunMerged
+}
+
+// NeedsEvidence 报告进入 to 前是否必须已通过证据核验。
+// 只有 review 需要证据（Working/Interrupted -> Review）。
+func NeedsEvidence(to string) bool {
+	return to == RunReview
+}
+
+// NeedsLease 报告 agent 驱动该迁移前是否需要持有有效租约。
+// queued -> claimed 本身负责建租约，因此排除。
+func NeedsLease(from string) bool {
+	return Occupied(from)
+}
+
+// GuardInput 是判定边上附加条件所需的输入。
+type GuardInput struct {
+	From        string
+	To          string
+	ActorType   ActorType
+	Attempt     int
+	MaxAttempts int
+	Retryable   bool
+	HasEvidence bool
+	HasLease    bool
+}
+
+// GuardErr 是守卫不通过的原因。
+type GuardErr struct {
+	Code string
+	Msg  string
+}
+
+func (g *GuardErr) Error() string { return g.Code + ": " + g.Msg }
+
+// Guard 在 CanTransition 之上校验迁移的附加条件（SPEC-P1-03 §3 不变量）。
+// 判定顺序固定：先 actor 与证据形状，再看条件边，避免某条边的规则被另一条短路。
+// 返回 nil 表示这条边既合法、条件也满足。
+func Guard(in GuardInput) error {
+	if !CanTransition(in.From, in.To) {
+		return &GuardErr{Code: "illegal_transition",
+			Msg: in.From + " -> " + in.To + " 不是合法迁移"}
+	}
+	if UserOnly(in.From, in.To) && in.ActorType != ActorUser {
+		return &GuardErr{Code: "actor_not_allowed",
+			Msg: "只有 user 可以推进 review 之后的迁移"}
+	}
+	if NeedsEvidence(in.To) && !in.HasEvidence {
+		// 形状缺失（没附证据）与附了但未通过可信核验是两个错误码：
+		// 前者是调用方漏传，后者由 service 侧的证据核验给出。
+		return &GuardErr{Code: "missing_evidence",
+			Msg: "进入 review 必须附证据（head_sha / test_cmd / log_hash）"}
+	}
+	if in.To == RunQueued && (in.From == RunFailed || in.From == RunReview) {
+		// 重派/打回都受 max_attempts 约束，否则可以无限重跑。
+		if in.From == RunFailed && !in.Retryable {
+			return &GuardErr{Code: "not_retryable", Msg: "failed -> queued 需要 retryable"}
+		}
+		if in.Attempt >= in.MaxAttempts {
+			return &GuardErr{Code: "attempts_exhausted",
+				Msg: "attempt 已达上限，不再自动重派"}
+		}
+	}
+	return nil
 }

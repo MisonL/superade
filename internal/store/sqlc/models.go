@@ -88,6 +88,10 @@ type Comment struct {
 	Content     string     `json:"content"`
 	CreatedAt   time.Time  `json:"created_at"`
 	DeletedAt   *time.Time `json:"deleted_at"`
+	Source      string     `json:"source"`
+	Intent      *string    `json:"intent"`
+	Mentions    []byte     `json:"mentions"`
+	SteerRunID  *string    `json:"steer_run_id"`
 }
 
 type Credential struct {
@@ -167,19 +171,24 @@ type Invitation struct {
 }
 
 type Issue struct {
-	ID           string     `json:"id"`
-	WorkspaceID  string     `json:"workspace_id"`
-	Number       int64      `json:"number"`
-	Title        string     `json:"title"`
-	Description  string     `json:"description"`
-	Status       string     `json:"status"`
-	AssigneeType *string    `json:"assignee_type"`
-	AssigneeID   *string    `json:"assignee_id"`
-	ProjectID    *string    `json:"project_id"`
-	Priority     *string    `json:"priority"`
-	CreatedAt    time.Time  `json:"created_at"`
-	UpdatedAt    time.Time  `json:"updated_at"`
-	DeletedAt    *time.Time `json:"deleted_at"`
+	ID                string     `json:"id"`
+	WorkspaceID       string     `json:"workspace_id"`
+	Number            int64      `json:"number"`
+	Title             string     `json:"title"`
+	Description       string     `json:"description"`
+	Status            string     `json:"status"`
+	AssigneeType      *string    `json:"assignee_type"`
+	AssigneeID        *string    `json:"assignee_id"`
+	ProjectID         *string    `json:"project_id"`
+	Priority          *string    `json:"priority"`
+	CreatedAt         time.Time  `json:"created_at"`
+	UpdatedAt         time.Time  `json:"updated_at"`
+	DeletedAt         *time.Time `json:"deleted_at"`
+	Acceptance        string     `json:"acceptance"`
+	CiMode            string     `json:"ci_mode"`
+	Source            string     `json:"source"`
+	OriginatorUserID  *string    `json:"originator_user_id"`
+	ReviewRequestedAt *time.Time `json:"review_requested_at"`
 }
 
 type IssueContext struct {
@@ -199,11 +208,12 @@ type IssueStatus struct {
 }
 
 type Lease struct {
-	RunID     string    `json:"run_id"`
-	Epoch     int64     `json:"epoch"`
-	Token     string    `json:"token"`
-	RuntimeID *string   `json:"runtime_id"`
-	ExpiresAt time.Time `json:"expires_at"`
+	RunID       string    `json:"run_id"`
+	Epoch       int64     `json:"epoch"`
+	Token       string    `json:"token"`
+	RuntimeID   *string   `json:"runtime_id"`
+	ExpiresAt   time.Time `json:"expires_at"`
+	WorkspaceID string    `json:"workspace_id"`
 }
 
 type Membership struct {
@@ -279,6 +289,8 @@ type Project struct {
 	Visibility  string     `json:"visibility"`
 	CreatedAt   time.Time  `json:"created_at"`
 	DeletedAt   *time.Time `json:"deleted_at"`
+	Slug        string     `json:"slug"`
+	CreatedBy   *string    `json:"created_by"`
 }
 
 type ProjectMember struct {
@@ -327,6 +339,8 @@ type ReviewDecision struct {
 	Reason      string    `json:"reason"`
 	HeadSha     string    `json:"head_sha"`
 	DecidedAt   time.Time `json:"decided_at"`
+	CiRef       *string   `json:"ci_ref"`
+	CreatedAt   time.Time `json:"created_at"`
 }
 
 type Run struct {
@@ -345,6 +359,16 @@ type Run struct {
 	IdempotencyKey     string     `json:"idempotency_key"`
 	CreatedAt          time.Time  `json:"created_at"`
 	UpdatedAt          time.Time  `json:"updated_at"`
+	RuntimeID          *string    `json:"runtime_id"`
+	TriggerCommentID   *string    `json:"trigger_comment_id"`
+	MaxAttempts        int32      `json:"max_attempts"`
+	LastErrorCode      *string    `json:"last_error_code"`
+	DeferReason        *string    `json:"defer_reason"`
+	NextAttemptAt      *time.Time `json:"next_attempt_at"`
+	ScheduledAt        *time.Time `json:"scheduled_at"`
+	Evidence           []byte     `json:"evidence"`
+	StartedAt          *time.Time `json:"started_at"`
+	EndedAt            *time.Time `json:"ended_at"`
 }
 
 type RunEvent struct {
@@ -407,14 +431,15 @@ type SubIssue struct {
 }
 
 type TriggerOutcome struct {
-	ID         string    `json:"id"`
-	CommentID  string    `json:"comment_id"`
-	Intent     string    `json:"intent"`
-	TargetKind string    `json:"target_kind"`
-	TargetID   string    `json:"target_id"`
-	Action     string    `json:"action"`
-	ReasonCode *string   `json:"reason_code"`
-	CreatedAt  time.Time `json:"created_at"`
+	ID          string    `json:"id"`
+	CommentID   string    `json:"comment_id"`
+	Intent      string    `json:"intent"`
+	TargetKind  string    `json:"target_kind"`
+	TargetID    string    `json:"target_id"`
+	ReasonCode  *string   `json:"reason_code"`
+	CreatedAt   time.Time `json:"created_at"`
+	WorkspaceID string    `json:"workspace_id"`
+	Outcome     string    `json:"outcome"`
 }
 
 type UnitReference struct {
@@ -443,6 +468,7 @@ type Workspace struct {
 	DisplayName string     `json:"display_name"`
 	CreatedAt   time.Time  `json:"created_at"`
 	DeletedAt   *time.Time `json:"deleted_at"`
+	Settings    []byte     `json:"settings"`
 }
 
 type WorkspaceUnit struct {

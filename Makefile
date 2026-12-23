@@ -41,6 +41,7 @@ sqlc-check:
 	$(SQLC) diff
 
 # 需要可用的 PostgreSQL 17（本地可用 docker 起一个临时实例）。
+# 覆盖：迁移往返、领域服务落库（状态机/租约/审计链）、REST 契约。
 test-db:
 	@test -n "$(PG_TEST_URL)" || { echo "PG_TEST_URL / SUPERADE_TEST_DATABASE_URL not set"; exit 1; }
-	SUPERADE_TEST_DATABASE_URL="$(PG_TEST_URL)" $(GO) test ./internal/store -run Postgres -count=1 -v
+	SUPERADE_TEST_DATABASE_URL="$(PG_TEST_URL)" $(GO) test ./internal/store ./internal/service ./internal/handler -count=1 -v

@@ -110,7 +110,9 @@ func exerciseQueries(t *testing.T, ctx context.Context, pool *pgxpool.Pool) {
 	t.Helper()
 	q := sqlc.New(pool)
 
-	ws, err := q.CreateWorkspace(ctx, sqlc.CreateWorkspaceParams{ID: "ws_migtest", Slug: "migtest", DisplayName: "Migration Test"})
+	ws, err := q.CreateWorkspace(ctx, sqlc.CreateWorkspaceParams{
+		ID: "ws_migtest", Slug: "migtest", DisplayName: "Migration Test", Settings: []byte("{}"),
+	})
 	if err != nil {
 		t.Fatalf("create workspace: %v", err)
 	}
@@ -120,6 +122,7 @@ func exerciseQueries(t *testing.T, ctx context.Context, pool *pgxpool.Pool) {
 
 	issue, err := q.CreateIssue(ctx, sqlc.CreateIssueParams{
 		ID: "iss_migtest", WorkspaceID: ws.ID, Number: 1, Title: "round trip", Status: "todo",
+		CiMode: "ci", Source: "manual",
 	})
 	if err != nil {
 		t.Fatalf("create issue: %v", err)

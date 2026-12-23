@@ -7,7 +7,46 @@ package sqlc
 
 import (
 	"context"
+	"time"
 )
+
+const acquireLease = `-- name: AcquireLease :one
+
+INSERT INTO lease (run_id, workspace_id, runtime_id, token, epoch, expires_at)
+VALUES ($1, $2, $3, $4, 1, $5)
+ON CONFLICT (run_id) DO NOTHING
+RETURNING run_id, epoch, token, runtime_id, expires_at, workspace_id
+`
+
+type AcquireLeaseParams struct {
+	RunID       string    `json:"run_id"`
+	WorkspaceID string    `json:"workspace_id"`
+	RuntimeID   *string   `json:"runtime_id"`
+	Token       string    `json:"token"`
+	ExpiresAt   time.Time `json:"expires_at"`
+}
+
+// 租约：SPEC-P1-03 §2 的 CAS 目标是 lease 表，epoch 单调，旧 epoch 拒绝（fencing）。
+// 首次认领：run 上无租约行时插入 epoch=1；已有行（含过期）走 ReacquireLease 递增 epoch。
+func (q *Queries) AcquireLease(ctx context.Context, arg AcquireLeaseParams) (Lease, error) {
+	row := q.db.QueryRow(ctx, acquireLease,
+		arg.RunID,
+		arg.WorkspaceID,
+		arg.RuntimeID,
+		arg.Token,
+		arg.ExpiresAt,
+	)
+	var i Lease
+	err := row.Scan(
+		&i.RunID,
+		&i.Epoch,
+		&i.Token,
+		&i.RuntimeID,
+		&i.ExpiresAt,
+		&i.WorkspaceID,
+	)
+	return i, err
+}
 
 const appendRunEvent = `-- name: AppendRunEvent :one
 INSERT INTO run_event (run_id, seq, kind, payload)
@@ -40,35 +79,74 @@ func (q *Queries) AppendRunEvent(ctx context.Context, arg AppendRunEventParams) 
 	return i, err
 }
 
+const countActiveRunsByAgentIssue = `-- name: CountActiveRunsByAgentIssue :one
+SELECT count(*) FROM run
+WHERE workspace_id = $1 AND agent_id = $2 AND issue_id = $3
+  AND state NOT IN ('merged','cancelled','coalesced')
+  AND NOT (state = 'failed' AND attempt >= max_attempts)
+`
+
+type CountActiveRunsByAgentIssueParams struct {
+	WorkspaceID string `json:"workspace_id"`
+	AgentID     string `json:"agent_id"`
+	IssueID     string `json:"issue_id"`
+}
+
+// 不变量：同 agent 同 issue 串行。入队前检查是否已有未终态 run。
+func (q *Queries) CountActiveRunsByAgentIssue(ctx context.Context, arg CountActiveRunsByAgentIssueParams) (int64, error) {
+	row := q.db.QueryRow(ctx, countActiveRunsByAgentIssue, arg.WorkspaceID, arg.AgentID, arg.IssueID)
+	var count int64
+	err := row.Scan(&count)
+	return count, err
+}
+
 const createRun = `-- name: CreateRun :one
-INSERT INTO run (id, workspace_id, issue_id, agent_id, unit_id, state, attempt, ci_mode, idempotency_key)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-RETURNING id, workspace_id, issue_id, agent_id, unit_id, state, attempt, head_sha, ci_mode, evidence_verified_by, evidence_head_sha, review_requested_at, idempotency_key, created_at, updated_at
+
+INSERT INTO run (
+  id, workspace_id, issue_id, agent_id, runtime_id, unit_id, trigger_comment_id,
+  state, attempt, max_attempts, ci_mode, idempotency_key, defer_reason, scheduled_at
+)
+VALUES (
+  $1, $2, $3, $4, $10, $11, $12,
+  $5, $6, $7, $8, $9, $13, $14
+)
+RETURNING id, workspace_id, issue_id, agent_id, unit_id, state, attempt, head_sha, ci_mode, evidence_verified_by, evidence_head_sha, review_requested_at, idempotency_key, created_at, updated_at, runtime_id, trigger_comment_id, max_attempts, last_error_code, defer_reason, next_attempt_at, scheduled_at, evidence, started_at, ended_at
 `
 
 type CreateRunParams struct {
-	ID             string  `json:"id"`
-	WorkspaceID    string  `json:"workspace_id"`
-	IssueID        string  `json:"issue_id"`
-	AgentID        string  `json:"agent_id"`
-	UnitID         *string `json:"unit_id"`
-	State          string  `json:"state"`
-	Attempt        int32   `json:"attempt"`
-	CiMode         string  `json:"ci_mode"`
-	IdempotencyKey string  `json:"idempotency_key"`
+	ID               string     `json:"id"`
+	WorkspaceID      string     `json:"workspace_id"`
+	IssueID          string     `json:"issue_id"`
+	AgentID          string     `json:"agent_id"`
+	State            string     `json:"state"`
+	Attempt          int32      `json:"attempt"`
+	MaxAttempts      int32      `json:"max_attempts"`
+	CiMode           string     `json:"ci_mode"`
+	IdempotencyKey   string     `json:"idempotency_key"`
+	RuntimeID        *string    `json:"runtime_id"`
+	UnitID           *string    `json:"unit_id"`
+	TriggerCommentID *string    `json:"trigger_comment_id"`
+	DeferReason      *string    `json:"defer_reason"`
+	ScheduledAt      *time.Time `json:"scheduled_at"`
 }
 
+// run / lease / run_event 的领域查询（MISON-8：入队 + 状态机 + 租约 CAS）。
 func (q *Queries) CreateRun(ctx context.Context, arg CreateRunParams) (Run, error) {
 	row := q.db.QueryRow(ctx, createRun,
 		arg.ID,
 		arg.WorkspaceID,
 		arg.IssueID,
 		arg.AgentID,
-		arg.UnitID,
 		arg.State,
 		arg.Attempt,
+		arg.MaxAttempts,
 		arg.CiMode,
 		arg.IdempotencyKey,
+		arg.RuntimeID,
+		arg.UnitID,
+		arg.TriggerCommentID,
+		arg.DeferReason,
+		arg.ScheduledAt,
 	)
 	var i Run
 	err := row.Scan(
@@ -87,13 +165,131 @@ func (q *Queries) CreateRun(ctx context.Context, arg CreateRunParams) (Run, erro
 		&i.IdempotencyKey,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.RuntimeID,
+		&i.TriggerCommentID,
+		&i.MaxAttempts,
+		&i.LastErrorCode,
+		&i.DeferReason,
+		&i.NextAttemptAt,
+		&i.ScheduledAt,
+		&i.Evidence,
+		&i.StartedAt,
+		&i.EndedAt,
+	)
+	return i, err
+}
+
+const expireLeases = `-- name: ExpireLeases :many
+SELECT r.id, r.workspace_id, r.state
+FROM lease l
+JOIN run r ON r.id = l.run_id
+WHERE l.workspace_id = $1 AND l.expires_at <= $2
+  -- 只看在占用态/取消中的 run：已释放的租约行会长期留着（见 ReleaseLease），
+  -- 不过滤会让每次回收都重扫历史租约。
+  AND r.state IN ('claimed', 'preparing', 'working', 'interrupted', 'cancelling')
+FOR UPDATE OF l
+`
+
+type ExpireLeasesParams struct {
+	WorkspaceID string    `json:"workspace_id"`
+	ExpiresAt   time.Time `json:"expires_at"`
+}
+
+type ExpireLeasesRow struct {
+	ID          string `json:"id"`
+	WorkspaceID string `json:"workspace_id"`
+	State       string `json:"state"`
+}
+
+// 租约过期回收：返回需要按状态机回收的 run（Claimed/Preparing → Queued，Working → Orphaned）。
+func (q *Queries) ExpireLeases(ctx context.Context, arg ExpireLeasesParams) ([]ExpireLeasesRow, error) {
+	rows, err := q.db.Query(ctx, expireLeases, arg.WorkspaceID, arg.ExpiresAt)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ExpireLeasesRow{}
+	for rows.Next() {
+		var i ExpireLeasesRow
+		if err := rows.Scan(&i.ID, &i.WorkspaceID, &i.State); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const getActiveRunByAgentIssue = `-- name: GetActiveRunByAgentIssue :one
+SELECT id, workspace_id, issue_id, agent_id, unit_id, state, attempt, head_sha, ci_mode, evidence_verified_by, evidence_head_sha, review_requested_at, idempotency_key, created_at, updated_at, runtime_id, trigger_comment_id, max_attempts, last_error_code, defer_reason, next_attempt_at, scheduled_at, evidence, started_at, ended_at FROM run
+WHERE workspace_id = $1 AND agent_id = $2 AND issue_id = $3
+  AND state NOT IN ('merged','cancelled','coalesced')
+  AND NOT (state = 'failed' AND attempt >= max_attempts)
+ORDER BY created_at DESC
+LIMIT 1
+`
+
+type GetActiveRunByAgentIssueParams struct {
+	WorkspaceID string `json:"workspace_id"`
+	AgentID     string `json:"agent_id"`
+	IssueID     string `json:"issue_id"`
+}
+
+func (q *Queries) GetActiveRunByAgentIssue(ctx context.Context, arg GetActiveRunByAgentIssueParams) (Run, error) {
+	row := q.db.QueryRow(ctx, getActiveRunByAgentIssue, arg.WorkspaceID, arg.AgentID, arg.IssueID)
+	var i Run
+	err := row.Scan(
+		&i.ID,
+		&i.WorkspaceID,
+		&i.IssueID,
+		&i.AgentID,
+		&i.UnitID,
+		&i.State,
+		&i.Attempt,
+		&i.HeadSha,
+		&i.CiMode,
+		&i.EvidenceVerifiedBy,
+		&i.EvidenceHeadSha,
+		&i.ReviewRequestedAt,
+		&i.IdempotencyKey,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+		&i.RuntimeID,
+		&i.TriggerCommentID,
+		&i.MaxAttempts,
+		&i.LastErrorCode,
+		&i.DeferReason,
+		&i.NextAttemptAt,
+		&i.ScheduledAt,
+		&i.Evidence,
+		&i.StartedAt,
+		&i.EndedAt,
+	)
+	return i, err
+}
+
+const getLease = `-- name: GetLease :one
+SELECT run_id, epoch, token, runtime_id, expires_at, workspace_id FROM lease WHERE run_id = $1
+`
+
+func (q *Queries) GetLease(ctx context.Context, runID string) (Lease, error) {
+	row := q.db.QueryRow(ctx, getLease, runID)
+	var i Lease
+	err := row.Scan(
+		&i.RunID,
+		&i.Epoch,
+		&i.Token,
+		&i.RuntimeID,
+		&i.ExpiresAt,
+		&i.WorkspaceID,
 	)
 	return i, err
 }
 
 const getRun = `-- name: GetRun :one
-SELECT id, workspace_id, issue_id, agent_id, unit_id, state, attempt, head_sha, ci_mode, evidence_verified_by, evidence_head_sha, review_requested_at, idempotency_key, created_at, updated_at FROM run
-WHERE workspace_id = $1 AND id = $2
+SELECT id, workspace_id, issue_id, agent_id, unit_id, state, attempt, head_sha, ci_mode, evidence_verified_by, evidence_head_sha, review_requested_at, idempotency_key, created_at, updated_at, runtime_id, trigger_comment_id, max_attempts, last_error_code, defer_reason, next_attempt_at, scheduled_at, evidence, started_at, ended_at FROM run WHERE workspace_id = $1 AND id = $2
 `
 
 type GetRunParams struct {
@@ -120,12 +316,22 @@ func (q *Queries) GetRun(ctx context.Context, arg GetRunParams) (Run, error) {
 		&i.IdempotencyKey,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.RuntimeID,
+		&i.TriggerCommentID,
+		&i.MaxAttempts,
+		&i.LastErrorCode,
+		&i.DeferReason,
+		&i.NextAttemptAt,
+		&i.ScheduledAt,
+		&i.Evidence,
+		&i.StartedAt,
+		&i.EndedAt,
 	)
 	return i, err
 }
 
 const getRunByIdempotencyKey = `-- name: GetRunByIdempotencyKey :one
-SELECT id, workspace_id, issue_id, agent_id, unit_id, state, attempt, head_sha, ci_mode, evidence_verified_by, evidence_head_sha, review_requested_at, idempotency_key, created_at, updated_at FROM run
+SELECT id, workspace_id, issue_id, agent_id, unit_id, state, attempt, head_sha, ci_mode, evidence_verified_by, evidence_head_sha, review_requested_at, idempotency_key, created_at, updated_at, runtime_id, trigger_comment_id, max_attempts, last_error_code, defer_reason, next_attempt_at, scheduled_at, evidence, started_at, ended_at FROM run
 WHERE workspace_id = $1 AND idempotency_key = $2
 `
 
@@ -153,18 +359,86 @@ func (q *Queries) GetRunByIdempotencyKey(ctx context.Context, arg GetRunByIdempo
 		&i.IdempotencyKey,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.RuntimeID,
+		&i.TriggerCommentID,
+		&i.MaxAttempts,
+		&i.LastErrorCode,
+		&i.DeferReason,
+		&i.NextAttemptAt,
+		&i.ScheduledAt,
+		&i.Evidence,
+		&i.StartedAt,
+		&i.EndedAt,
+	)
+	return i, err
+}
+
+const getRunForUpdate = `-- name: GetRunForUpdate :one
+SELECT id, workspace_id, issue_id, agent_id, unit_id, state, attempt, head_sha, ci_mode, evidence_verified_by, evidence_head_sha, review_requested_at, idempotency_key, created_at, updated_at, runtime_id, trigger_comment_id, max_attempts, last_error_code, defer_reason, next_attempt_at, scheduled_at, evidence, started_at, ended_at FROM run WHERE workspace_id = $1 AND id = $2 FOR UPDATE
+`
+
+type GetRunForUpdateParams struct {
+	WorkspaceID string `json:"workspace_id"`
+	ID          string `json:"id"`
+}
+
+// 状态迁移必须先锁行：并发双写时第二条迁移读到的是已提交的旧状态，CAS 才能判失败。
+func (q *Queries) GetRunForUpdate(ctx context.Context, arg GetRunForUpdateParams) (Run, error) {
+	row := q.db.QueryRow(ctx, getRunForUpdate, arg.WorkspaceID, arg.ID)
+	var i Run
+	err := row.Scan(
+		&i.ID,
+		&i.WorkspaceID,
+		&i.IssueID,
+		&i.AgentID,
+		&i.UnitID,
+		&i.State,
+		&i.Attempt,
+		&i.HeadSha,
+		&i.CiMode,
+		&i.EvidenceVerifiedBy,
+		&i.EvidenceHeadSha,
+		&i.ReviewRequestedAt,
+		&i.IdempotencyKey,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+		&i.RuntimeID,
+		&i.TriggerCommentID,
+		&i.MaxAttempts,
+		&i.LastErrorCode,
+		&i.DeferReason,
+		&i.NextAttemptAt,
+		&i.ScheduledAt,
+		&i.Evidence,
+		&i.StartedAt,
+		&i.EndedAt,
 	)
 	return i, err
 }
 
 const listRunEvents = `-- name: ListRunEvents :many
-SELECT run_id, seq, kind, payload, created_at FROM run_event
-WHERE run_id = $1
-ORDER BY seq
+SELECT re.run_id, re.seq, re.kind, re.payload, re.created_at FROM run_event re
+JOIN run r ON r.id = re.run_id
+WHERE r.workspace_id = $1 AND re.run_id = $2
+ORDER BY re.seq
+LIMIT $3 OFFSET $4
 `
 
-func (q *Queries) ListRunEvents(ctx context.Context, runID string) ([]RunEvent, error) {
-	rows, err := q.db.Query(ctx, listRunEvents, runID)
+type ListRunEventsParams struct {
+	WorkspaceID string `json:"workspace_id"`
+	RunID       string `json:"run_id"`
+	Limit       int32  `json:"limit"`
+	Offset      int32  `json:"offset"`
+}
+
+// 带 workspace 过滤：run_event 本身不带 workspace_id，靠 join run 守住租户边界。
+func (q *Queries) ListRunEvents(ctx context.Context, arg ListRunEventsParams) ([]RunEvent, error) {
+	rows, err := q.db.Query(ctx, listRunEvents,
+		arg.WorkspaceID,
+		arg.RunID,
+		arg.Limit,
+		arg.Offset,
+	)
 	if err != nil {
 		return nil, err
 	}
@@ -189,8 +463,82 @@ func (q *Queries) ListRunEvents(ctx context.Context, runID string) ([]RunEvent, 
 	return items, nil
 }
 
+const listRuns = `-- name: ListRuns :many
+SELECT id, workspace_id, issue_id, agent_id, unit_id, state, attempt, head_sha, ci_mode, evidence_verified_by, evidence_head_sha, review_requested_at, idempotency_key, created_at, updated_at, runtime_id, trigger_comment_id, max_attempts, last_error_code, defer_reason, next_attempt_at, scheduled_at, evidence, started_at, ended_at FROM run
+WHERE workspace_id = $1
+  AND ($4::text IS NULL OR agent_id = $4)
+  AND ($5::text IS NULL OR issue_id = $5)
+  AND ($6::bool IS NOT TRUE
+       OR state NOT IN ('merged','cancelled','coalesced')
+       OR (state = 'failed' AND attempt < max_attempts))
+ORDER BY created_at DESC
+LIMIT $2 OFFSET $3
+`
+
+type ListRunsParams struct {
+	WorkspaceID string  `json:"workspace_id"`
+	Limit       int32   `json:"limit"`
+	Offset      int32   `json:"offset"`
+	AgentID     *string `json:"agent_id"`
+	IssueID     *string `json:"issue_id"`
+	OnlyActive  *bool   `json:"only_active"`
+}
+
+func (q *Queries) ListRuns(ctx context.Context, arg ListRunsParams) ([]Run, error) {
+	rows, err := q.db.Query(ctx, listRuns,
+		arg.WorkspaceID,
+		arg.Limit,
+		arg.Offset,
+		arg.AgentID,
+		arg.IssueID,
+		arg.OnlyActive,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []Run{}
+	for rows.Next() {
+		var i Run
+		if err := rows.Scan(
+			&i.ID,
+			&i.WorkspaceID,
+			&i.IssueID,
+			&i.AgentID,
+			&i.UnitID,
+			&i.State,
+			&i.Attempt,
+			&i.HeadSha,
+			&i.CiMode,
+			&i.EvidenceVerifiedBy,
+			&i.EvidenceHeadSha,
+			&i.ReviewRequestedAt,
+			&i.IdempotencyKey,
+			&i.CreatedAt,
+			&i.UpdatedAt,
+			&i.RuntimeID,
+			&i.TriggerCommentID,
+			&i.MaxAttempts,
+			&i.LastErrorCode,
+			&i.DeferReason,
+			&i.NextAttemptAt,
+			&i.ScheduledAt,
+			&i.Evidence,
+			&i.StartedAt,
+			&i.EndedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listRunsByIssue = `-- name: ListRunsByIssue :many
-SELECT id, workspace_id, issue_id, agent_id, unit_id, state, attempt, head_sha, ci_mode, evidence_verified_by, evidence_head_sha, review_requested_at, idempotency_key, created_at, updated_at FROM run
+SELECT id, workspace_id, issue_id, agent_id, unit_id, state, attempt, head_sha, ci_mode, evidence_verified_by, evidence_head_sha, review_requested_at, idempotency_key, created_at, updated_at, runtime_id, trigger_comment_id, max_attempts, last_error_code, defer_reason, next_attempt_at, scheduled_at, evidence, started_at, ended_at FROM run
 WHERE workspace_id = $1 AND issue_id = $2
 ORDER BY created_at
 `
@@ -225,6 +573,16 @@ func (q *Queries) ListRunsByIssue(ctx context.Context, arg ListRunsByIssueParams
 			&i.IdempotencyKey,
 			&i.CreatedAt,
 			&i.UpdatedAt,
+			&i.RuntimeID,
+			&i.TriggerCommentID,
+			&i.MaxAttempts,
+			&i.LastErrorCode,
+			&i.DeferReason,
+			&i.NextAttemptAt,
+			&i.ScheduledAt,
+			&i.Evidence,
+			&i.StartedAt,
+			&i.EndedAt,
 		); err != nil {
 			return nil, err
 		}
@@ -236,13 +594,120 @@ func (q *Queries) ListRunsByIssue(ctx context.Context, arg ListRunsByIssueParams
 	return items, nil
 }
 
+const nextRunEventSeq = `-- name: NextRunEventSeq :one
+SELECT COALESCE(MAX(seq), 0) + 1 FROM run_event WHERE run_id = $1
+`
+
+func (q *Queries) NextRunEventSeq(ctx context.Context, runID string) (int32, error) {
+	row := q.db.QueryRow(ctx, nextRunEventSeq, runID)
+	var column_1 int32
+	err := row.Scan(&column_1)
+	return column_1, err
+}
+
+const reacquireLease = `-- name: ReacquireLease :one
+UPDATE lease
+SET epoch = epoch + 1,
+    runtime_id = $1,
+    token = $2,
+    expires_at = $3
+WHERE run_id = $4 AND expires_at <= $5
+RETURNING run_id, epoch, token, runtime_id, expires_at, workspace_id
+`
+
+type ReacquireLeaseParams struct {
+	NewRuntimeID *string   `json:"new_runtime_id"`
+	NewToken     string    `json:"new_token"`
+	NewExpiresAt time.Time `json:"new_expires_at"`
+	RunID        string    `json:"run_id"`
+	Now          time.Time `json:"now"`
+}
+
+// 抢占过期租约：只有 expires_at <= now() 才成立，epoch 单调 +1。
+func (q *Queries) ReacquireLease(ctx context.Context, arg ReacquireLeaseParams) (Lease, error) {
+	row := q.db.QueryRow(ctx, reacquireLease,
+		arg.NewRuntimeID,
+		arg.NewToken,
+		arg.NewExpiresAt,
+		arg.RunID,
+		arg.Now,
+	)
+	var i Lease
+	err := row.Scan(
+		&i.RunID,
+		&i.Epoch,
+		&i.Token,
+		&i.RuntimeID,
+		&i.ExpiresAt,
+		&i.WorkspaceID,
+	)
+	return i, err
+}
+
+const releaseLease = `-- name: ReleaseLease :exec
+UPDATE lease SET expires_at = $1
+WHERE run_id = $2 AND epoch = $3::bigint
+`
+
+type ReleaseLeaseParams struct {
+	Now   time.Time `json:"now"`
+	RunID string    `json:"run_id"`
+	Epoch int64     `json:"epoch"`
+}
+
+// 释放不删行：保留 epoch，让重新认领走 ReacquireLease 递增。删行的话新租约又回到
+// epoch=1，断线的旧 daemon 拿旧代次就能冒充在任持有者，SPEC-P1-03 §7 的 fencing 失效。
+func (q *Queries) ReleaseLease(ctx context.Context, arg ReleaseLeaseParams) error {
+	_, err := q.db.Exec(ctx, releaseLease, arg.Now, arg.RunID, arg.Epoch)
+	return err
+}
+
+const renewLease = `-- name: RenewLease :one
+UPDATE lease
+SET expires_at = $1
+WHERE run_id = $2
+  AND epoch = $3::bigint
+  AND runtime_id = $4
+  AND expires_at > $5
+RETURNING run_id, epoch, token, runtime_id, expires_at, workspace_id
+`
+
+type RenewLeaseParams struct {
+	NewExpiresAt time.Time `json:"new_expires_at"`
+	RunID        string    `json:"run_id"`
+	Epoch        int64     `json:"epoch"`
+	RuntimeID    *string   `json:"runtime_id"`
+	Now          time.Time `json:"now"`
+}
+
+// 续租：epoch 必须匹配且未过期；旧 epoch（被抢过租的 daemon）0 行 → fencing 拒绝。
+func (q *Queries) RenewLease(ctx context.Context, arg RenewLeaseParams) (Lease, error) {
+	row := q.db.QueryRow(ctx, renewLease,
+		arg.NewExpiresAt,
+		arg.RunID,
+		arg.Epoch,
+		arg.RuntimeID,
+		arg.Now,
+	)
+	var i Lease
+	err := row.Scan(
+		&i.RunID,
+		&i.Epoch,
+		&i.Token,
+		&i.RuntimeID,
+		&i.ExpiresAt,
+		&i.WorkspaceID,
+	)
+	return i, err
+}
+
 const setRunEvidenceOverride = `-- name: SetRunEvidenceOverride :one
 UPDATE run
 SET evidence_verified_by = 'human_override',
     evidence_head_sha = COALESCE($3, evidence_head_sha),
     updated_at = now()
 WHERE workspace_id = $1 AND id = $2
-RETURNING id, workspace_id, issue_id, agent_id, unit_id, state, attempt, head_sha, ci_mode, evidence_verified_by, evidence_head_sha, review_requested_at, idempotency_key, created_at, updated_at
+RETURNING id, workspace_id, issue_id, agent_id, unit_id, state, attempt, head_sha, ci_mode, evidence_verified_by, evidence_head_sha, review_requested_at, idempotency_key, created_at, updated_at, runtime_id, trigger_comment_id, max_attempts, last_error_code, defer_reason, next_attempt_at, scheduled_at, evidence, started_at, ended_at
 `
 
 type SetRunEvidenceOverrideParams struct {
@@ -270,25 +735,79 @@ func (q *Queries) SetRunEvidenceOverride(ctx context.Context, arg SetRunEvidence
 		&i.IdempotencyKey,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.RuntimeID,
+		&i.TriggerCommentID,
+		&i.MaxAttempts,
+		&i.LastErrorCode,
+		&i.DeferReason,
+		&i.NextAttemptAt,
+		&i.ScheduledAt,
+		&i.Evidence,
+		&i.StartedAt,
+		&i.EndedAt,
 	)
 	return i, err
 }
 
-const updateRunState = `-- name: UpdateRunState :one
+const transitionRunState = `-- name: TransitionRunState :one
 UPDATE run
-SET state = $3, updated_at = now()
-WHERE workspace_id = $1 AND id = $2
-RETURNING id, workspace_id, issue_id, agent_id, unit_id, state, attempt, head_sha, ci_mode, evidence_verified_by, evidence_head_sha, review_requested_at, idempotency_key, created_at, updated_at
+SET state = $4,
+    updated_at = now(),
+    last_error_code = COALESCE($5, last_error_code),
+    defer_reason    = COALESCE($6, defer_reason),
+    head_sha        = COALESCE($7, head_sha),
+    evidence        = COALESCE($8, evidence),
+    evidence_head_sha = COALESCE($9, evidence_head_sha),
+    evidence_verified_by = COALESCE($10, evidence_verified_by),
+    review_requested_at = COALESCE($11, review_requested_at),
+    started_at      = COALESCE($12, started_at),
+    ended_at        = COALESCE($13, ended_at),
+    attempt         = COALESCE($14, attempt),
+    next_attempt_at = COALESCE($15, next_attempt_at),
+    runtime_id      = COALESCE($16, runtime_id)
+WHERE workspace_id = $1 AND id = $2 AND state = $3
+RETURNING id, workspace_id, issue_id, agent_id, unit_id, state, attempt, head_sha, ci_mode, evidence_verified_by, evidence_head_sha, review_requested_at, idempotency_key, created_at, updated_at, runtime_id, trigger_comment_id, max_attempts, last_error_code, defer_reason, next_attempt_at, scheduled_at, evidence, started_at, ended_at
 `
 
-type UpdateRunStateParams struct {
-	WorkspaceID string `json:"workspace_id"`
-	ID          string `json:"id"`
-	State       string `json:"state"`
+type TransitionRunStateParams struct {
+	WorkspaceID        string     `json:"workspace_id"`
+	ID                 string     `json:"id"`
+	State              string     `json:"state"`
+	State_2            string     `json:"state_2"`
+	LastErrorCode      *string    `json:"last_error_code"`
+	DeferReason        *string    `json:"defer_reason"`
+	HeadSha            *string    `json:"head_sha"`
+	Evidence           []byte     `json:"evidence"`
+	EvidenceHeadSha    *string    `json:"evidence_head_sha"`
+	EvidenceVerifiedBy *string    `json:"evidence_verified_by"`
+	ReviewRequestedAt  *time.Time `json:"review_requested_at"`
+	StartedAt          *time.Time `json:"started_at"`
+	EndedAt            *time.Time `json:"ended_at"`
+	Attempt            *int32     `json:"attempt"`
+	NextAttemptAt      *time.Time `json:"next_attempt_at"`
+	RuntimeID          *string    `json:"runtime_id"`
 }
 
-func (q *Queries) UpdateRunState(ctx context.Context, arg UpdateRunStateParams) (Run, error) {
-	row := q.db.QueryRow(ctx, updateRunState, arg.WorkspaceID, arg.ID, arg.State)
+// 状态机落库：WHERE 带旧状态，0 行返回即迁移未成立（并发/非法）。
+func (q *Queries) TransitionRunState(ctx context.Context, arg TransitionRunStateParams) (Run, error) {
+	row := q.db.QueryRow(ctx, transitionRunState,
+		arg.WorkspaceID,
+		arg.ID,
+		arg.State,
+		arg.State_2,
+		arg.LastErrorCode,
+		arg.DeferReason,
+		arg.HeadSha,
+		arg.Evidence,
+		arg.EvidenceHeadSha,
+		arg.EvidenceVerifiedBy,
+		arg.ReviewRequestedAt,
+		arg.StartedAt,
+		arg.EndedAt,
+		arg.Attempt,
+		arg.NextAttemptAt,
+		arg.RuntimeID,
+	)
 	var i Run
 	err := row.Scan(
 		&i.ID,
@@ -306,6 +825,16 @@ func (q *Queries) UpdateRunState(ctx context.Context, arg UpdateRunStateParams) 
 		&i.IdempotencyKey,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.RuntimeID,
+		&i.TriggerCommentID,
+		&i.MaxAttempts,
+		&i.LastErrorCode,
+		&i.DeferReason,
+		&i.NextAttemptAt,
+		&i.ScheduledAt,
+		&i.Evidence,
+		&i.StartedAt,
+		&i.EndedAt,
 	)
 	return i, err
 }
