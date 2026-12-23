@@ -4,6 +4,7 @@ sql:
     # sqlc 只从 up 迁移读取 schema；新增迁移时把对应 *.up.sql 追加到列表（不要放 down）。
     schema:
       - "migrations/0001_init.up.sql"
+      - "migrations/0003_issue_run_domain.up.sql"
     queries: "db/queries"
     gen:
       go:

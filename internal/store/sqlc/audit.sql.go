@@ -67,6 +67,39 @@ func (q *Queries) AppendAuditEvent(ctx context.Context, arg AppendAuditEventPara
 	return i, err
 }
 
+const ensureChainHead = `-- name: EnsureChainHead :one
+
+INSERT INTO chain_head (workspace_id, last_seq, last_hash)
+VALUES ($1, 0, $2)
+ON CONFLICT (workspace_id) DO NOTHING
+RETURNING workspace_id, last_seq, last_hash
+`
+
+type EnsureChainHeadParams struct {
+	WorkspaceID string `json:"workspace_id"`
+	LastHash    []byte `json:"last_hash"`
+}
+
+// 事件脊柱（SPEC-P1-02 §8 / SPEC-P1-03 §6）：链头串行 + append-only 事件。
+// 创世：无链头时建 last_seq=0 / last_hash=32 字节全零；已有链头不覆盖（0 行返回）。
+func (q *Queries) EnsureChainHead(ctx context.Context, arg EnsureChainHeadParams) (ChainHead, error) {
+	row := q.db.QueryRow(ctx, ensureChainHead, arg.WorkspaceID, arg.LastHash)
+	var i ChainHead
+	err := row.Scan(&i.WorkspaceID, &i.LastSeq, &i.LastHash)
+	return i, err
+}
+
+const getChainHead = `-- name: GetChainHead :one
+SELECT workspace_id, last_seq, last_hash FROM chain_head WHERE workspace_id = $1
+`
+
+func (q *Queries) GetChainHead(ctx context.Context, workspaceID string) (ChainHead, error) {
+	row := q.db.QueryRow(ctx, getChainHead, workspaceID)
+	var i ChainHead
+	err := row.Scan(&i.WorkspaceID, &i.LastSeq, &i.LastHash)
+	return i, err
+}
+
 const listAuditEvents = `-- name: ListAuditEvents :many
 SELECT workspace_id, seq, ts, actor_type, actor_id, verb, object_type, object_id, run_id, reason, payload, prev_hash, hash FROM event
 WHERE workspace_id = $1 AND seq > $2

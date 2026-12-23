@@ -9,20 +9,66 @@ import (
 	"context"
 )
 
+const createProject = `-- name: CreateProject :one
+INSERT INTO project (id, workspace_id, name, slug, visibility, created_by)
+VALUES ($1, $2, $3, $4, $5, $6)
+RETURNING id, workspace_id, name, visibility, created_at, deleted_at, slug, created_by
+`
+
+type CreateProjectParams struct {
+	ID          string  `json:"id"`
+	WorkspaceID string  `json:"workspace_id"`
+	Name        string  `json:"name"`
+	Slug        string  `json:"slug"`
+	Visibility  string  `json:"visibility"`
+	CreatedBy   *string `json:"created_by"`
+}
+
+func (q *Queries) CreateProject(ctx context.Context, arg CreateProjectParams) (Project, error) {
+	row := q.db.QueryRow(ctx, createProject,
+		arg.ID,
+		arg.WorkspaceID,
+		arg.Name,
+		arg.Slug,
+		arg.Visibility,
+		arg.CreatedBy,
+	)
+	var i Project
+	err := row.Scan(
+		&i.ID,
+		&i.WorkspaceID,
+		&i.Name,
+		&i.Visibility,
+		&i.CreatedAt,
+		&i.DeletedAt,
+		&i.Slug,
+		&i.CreatedBy,
+	)
+	return i, err
+}
+
 const createWorkspace = `-- name: CreateWorkspace :one
-INSERT INTO workspace (id, slug, display_name)
-VALUES ($1, $2, $3)
-RETURNING id, slug, display_name, created_at, deleted_at
+
+INSERT INTO workspace (id, slug, display_name, settings)
+VALUES ($1, $2, $3, $4)
+RETURNING id, slug, display_name, created_at, deleted_at, settings
 `
 
 type CreateWorkspaceParams struct {
 	ID          string `json:"id"`
 	Slug        string `json:"slug"`
 	DisplayName string `json:"display_name"`
+	Settings    []byte `json:"settings"`
 }
 
+// workspace / project 的领域查询（均带 workspace_id，MISON-8）。
 func (q *Queries) CreateWorkspace(ctx context.Context, arg CreateWorkspaceParams) (Workspace, error) {
-	row := q.db.QueryRow(ctx, createWorkspace, arg.ID, arg.Slug, arg.DisplayName)
+	row := q.db.QueryRow(ctx, createWorkspace,
+		arg.ID,
+		arg.Slug,
+		arg.DisplayName,
+		arg.Settings,
+	)
 	var i Workspace
 	err := row.Scan(
 		&i.ID,
@@ -30,13 +76,65 @@ func (q *Queries) CreateWorkspace(ctx context.Context, arg CreateWorkspaceParams
 		&i.DisplayName,
 		&i.CreatedAt,
 		&i.DeletedAt,
+		&i.Settings,
+	)
+	return i, err
+}
+
+const getProject = `-- name: GetProject :one
+SELECT id, workspace_id, name, visibility, created_at, deleted_at, slug, created_by FROM project
+WHERE workspace_id = $1 AND id = $2 AND deleted_at IS NULL
+`
+
+type GetProjectParams struct {
+	WorkspaceID string `json:"workspace_id"`
+	ID          string `json:"id"`
+}
+
+func (q *Queries) GetProject(ctx context.Context, arg GetProjectParams) (Project, error) {
+	row := q.db.QueryRow(ctx, getProject, arg.WorkspaceID, arg.ID)
+	var i Project
+	err := row.Scan(
+		&i.ID,
+		&i.WorkspaceID,
+		&i.Name,
+		&i.Visibility,
+		&i.CreatedAt,
+		&i.DeletedAt,
+		&i.Slug,
+		&i.CreatedBy,
+	)
+	return i, err
+}
+
+const getProjectBySlug = `-- name: GetProjectBySlug :one
+SELECT id, workspace_id, name, visibility, created_at, deleted_at, slug, created_by FROM project
+WHERE workspace_id = $1 AND slug = $2 AND deleted_at IS NULL
+`
+
+type GetProjectBySlugParams struct {
+	WorkspaceID string `json:"workspace_id"`
+	Slug        string `json:"slug"`
+}
+
+func (q *Queries) GetProjectBySlug(ctx context.Context, arg GetProjectBySlugParams) (Project, error) {
+	row := q.db.QueryRow(ctx, getProjectBySlug, arg.WorkspaceID, arg.Slug)
+	var i Project
+	err := row.Scan(
+		&i.ID,
+		&i.WorkspaceID,
+		&i.Name,
+		&i.Visibility,
+		&i.CreatedAt,
+		&i.DeletedAt,
+		&i.Slug,
+		&i.CreatedBy,
 	)
 	return i, err
 }
 
 const getWorkspace = `-- name: GetWorkspace :one
-SELECT id, slug, display_name, created_at, deleted_at FROM workspace
-WHERE id = $1 AND deleted_at IS NULL
+SELECT id, slug, display_name, created_at, deleted_at, settings FROM workspace WHERE id = $1 AND deleted_at IS NULL
 `
 
 func (q *Queries) GetWorkspace(ctx context.Context, id string) (Workspace, error) {
@@ -48,13 +146,13 @@ func (q *Queries) GetWorkspace(ctx context.Context, id string) (Workspace, error
 		&i.DisplayName,
 		&i.CreatedAt,
 		&i.DeletedAt,
+		&i.Settings,
 	)
 	return i, err
 }
 
 const getWorkspaceBySlug = `-- name: GetWorkspaceBySlug :one
-SELECT id, slug, display_name, created_at, deleted_at FROM workspace
-WHERE slug = $1 AND deleted_at IS NULL
+SELECT id, slug, display_name, created_at, deleted_at, settings FROM workspace WHERE slug = $1 AND deleted_at IS NULL
 `
 
 func (q *Queries) GetWorkspaceBySlug(ctx context.Context, slug string) (Workspace, error) {
@@ -66,31 +164,42 @@ func (q *Queries) GetWorkspaceBySlug(ctx context.Context, slug string) (Workspac
 		&i.DisplayName,
 		&i.CreatedAt,
 		&i.DeletedAt,
+		&i.Settings,
 	)
 	return i, err
 }
 
-const listWorkspaces = `-- name: ListWorkspaces :many
-SELECT id, slug, display_name, created_at, deleted_at FROM workspace
-WHERE deleted_at IS NULL
+const listProjects = `-- name: ListProjects :many
+SELECT id, workspace_id, name, visibility, created_at, deleted_at, slug, created_by FROM project
+WHERE workspace_id = $1 AND deleted_at IS NULL
 ORDER BY created_at
+LIMIT $2 OFFSET $3
 `
 
-func (q *Queries) ListWorkspaces(ctx context.Context) ([]Workspace, error) {
-	rows, err := q.db.Query(ctx, listWorkspaces)
+type ListProjectsParams struct {
+	WorkspaceID string `json:"workspace_id"`
+	Limit       int32  `json:"limit"`
+	Offset      int32  `json:"offset"`
+}
+
+func (q *Queries) ListProjects(ctx context.Context, arg ListProjectsParams) ([]Project, error) {
+	rows, err := q.db.Query(ctx, listProjects, arg.WorkspaceID, arg.Limit, arg.Offset)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	items := []Workspace{}
+	items := []Project{}
 	for rows.Next() {
-		var i Workspace
+		var i Project
 		if err := rows.Scan(
 			&i.ID,
-			&i.Slug,
-			&i.DisplayName,
+			&i.WorkspaceID,
+			&i.Name,
+			&i.Visibility,
 			&i.CreatedAt,
 			&i.DeletedAt,
+			&i.Slug,
+			&i.CreatedBy,
 		); err != nil {
 			return nil, err
 		}
@@ -100,4 +209,120 @@ func (q *Queries) ListWorkspaces(ctx context.Context) ([]Workspace, error) {
 		return nil, err
 	}
 	return items, nil
+}
+
+const softDeleteProject = `-- name: SoftDeleteProject :one
+UPDATE project
+SET deleted_at = now()
+WHERE workspace_id = $1 AND id = $2 AND deleted_at IS NULL
+RETURNING id, workspace_id, name, visibility, created_at, deleted_at, slug, created_by
+`
+
+type SoftDeleteProjectParams struct {
+	WorkspaceID string `json:"workspace_id"`
+	ID          string `json:"id"`
+}
+
+func (q *Queries) SoftDeleteProject(ctx context.Context, arg SoftDeleteProjectParams) (Project, error) {
+	row := q.db.QueryRow(ctx, softDeleteProject, arg.WorkspaceID, arg.ID)
+	var i Project
+	err := row.Scan(
+		&i.ID,
+		&i.WorkspaceID,
+		&i.Name,
+		&i.Visibility,
+		&i.CreatedAt,
+		&i.DeletedAt,
+		&i.Slug,
+		&i.CreatedBy,
+	)
+	return i, err
+}
+
+const softDeleteWorkspace = `-- name: SoftDeleteWorkspace :one
+UPDATE workspace
+SET deleted_at = now()
+WHERE id = $1 AND deleted_at IS NULL
+RETURNING id, slug, display_name, created_at, deleted_at, settings
+`
+
+func (q *Queries) SoftDeleteWorkspace(ctx context.Context, id string) (Workspace, error) {
+	row := q.db.QueryRow(ctx, softDeleteWorkspace, id)
+	var i Workspace
+	err := row.Scan(
+		&i.ID,
+		&i.Slug,
+		&i.DisplayName,
+		&i.CreatedAt,
+		&i.DeletedAt,
+		&i.Settings,
+	)
+	return i, err
+}
+
+const updateProject = `-- name: UpdateProject :one
+UPDATE project
+SET name       = COALESCE($3, name),
+    visibility = COALESCE($4, visibility)
+WHERE workspace_id = $1 AND id = $2 AND deleted_at IS NULL
+RETURNING id, workspace_id, name, visibility, created_at, deleted_at, slug, created_by
+`
+
+type UpdateProjectParams struct {
+	WorkspaceID string  `json:"workspace_id"`
+	ID          string  `json:"id"`
+	Name        *string `json:"name"`
+	Visibility  *string `json:"visibility"`
+}
+
+func (q *Queries) UpdateProject(ctx context.Context, arg UpdateProjectParams) (Project, error) {
+	row := q.db.QueryRow(ctx, updateProject,
+		arg.WorkspaceID,
+		arg.ID,
+		arg.Name,
+		arg.Visibility,
+	)
+	var i Project
+	err := row.Scan(
+		&i.ID,
+		&i.WorkspaceID,
+		&i.Name,
+		&i.Visibility,
+		&i.CreatedAt,
+		&i.DeletedAt,
+		&i.Slug,
+		&i.CreatedBy,
+	)
+	return i, err
+}
+
+const updateWorkspace = `-- name: UpdateWorkspace :one
+
+UPDATE workspace
+SET display_name = COALESCE($2, display_name),
+    settings     = COALESCE($3, settings)
+WHERE id = $1 AND deleted_at IS NULL
+RETURNING id, slug, display_name, created_at, deleted_at, settings
+`
+
+type UpdateWorkspaceParams struct {
+	ID          string  `json:"id"`
+	DisplayName *string `json:"display_name"`
+	Settings    []byte  `json:"settings"`
+}
+
+// 跨租户枚举不在本期能力内：ListWorkspaces 只回调用者自己所在空间，
+// 基于 membership 的空间列表归 MISON-9（身份/多租户）。
+func (q *Queries) UpdateWorkspace(ctx context.Context, arg UpdateWorkspaceParams) (Workspace, error) {
+	row := q.db.QueryRow(ctx, updateWorkspace, arg.ID, arg.DisplayName, arg.Settings)
+	var i Workspace
+	err := row.Scan(
+		&i.ID,
+		&i.Slug,
+		&i.DisplayName,
+		&i.CreatedAt,
+		&i.DeletedAt,
+		&i.Settings,
+	)
+	return i, err
 }

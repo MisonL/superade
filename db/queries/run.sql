@@ -1,11 +1,22 @@
+-- run / lease / run_event 的领域查询（MISON-8：入队 + 状态机 + 租约 CAS）。
+
 -- name: CreateRun :one
-INSERT INTO run (id, workspace_id, issue_id, agent_id, unit_id, state, attempt, ci_mode, idempotency_key)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+INSERT INTO run (
+  id, workspace_id, issue_id, agent_id, runtime_id, unit_id, trigger_comment_id,
+  state, attempt, max_attempts, ci_mode, idempotency_key, defer_reason, scheduled_at
+)
+VALUES (
+  $1, $2, $3, $4, sqlc.narg('runtime_id'), sqlc.narg('unit_id'), sqlc.narg('trigger_comment_id'),
+  $5, $6, $7, $8, $9, sqlc.narg('defer_reason'), sqlc.narg('scheduled_at')
+)
 RETURNING *;
 
 -- name: GetRun :one
-SELECT * FROM run
-WHERE workspace_id = $1 AND id = $2;
+SELECT * FROM run WHERE workspace_id = $1 AND id = $2;
+
+-- name: GetRunForUpdate :one
+-- 状态迁移必须先锁行：并发双写时第二条迁移读到的是已提交的旧状态，CAS 才能判失败。
+SELECT * FROM run WHERE workspace_id = $1 AND id = $2 FOR UPDATE;
 
 -- name: GetRunByIdempotencyKey :one
 SELECT * FROM run
@@ -16,10 +27,50 @@ SELECT * FROM run
 WHERE workspace_id = $1 AND issue_id = $2
 ORDER BY created_at;
 
--- name: UpdateRunState :one
+-- name: ListRuns :many
+SELECT * FROM run
+WHERE workspace_id = $1
+  AND (sqlc.narg('agent_id')::text IS NULL OR agent_id = sqlc.narg('agent_id'))
+  AND (sqlc.narg('issue_id')::text IS NULL OR issue_id = sqlc.narg('issue_id'))
+  AND (sqlc.narg('only_active')::bool IS NOT TRUE
+       OR state NOT IN ('merged','cancelled','coalesced')
+       OR (state = 'failed' AND attempt < max_attempts))
+ORDER BY created_at DESC
+LIMIT $2 OFFSET $3;
+
+-- name: CountActiveRunsByAgentIssue :one
+-- 不变量：同 agent 同 issue 串行。入队前检查是否已有未终态 run。
+SELECT count(*) FROM run
+WHERE workspace_id = $1 AND agent_id = $2 AND issue_id = $3
+  AND state NOT IN ('merged','cancelled','coalesced')
+  AND NOT (state = 'failed' AND attempt >= max_attempts);
+
+-- name: GetActiveRunByAgentIssue :one
+SELECT * FROM run
+WHERE workspace_id = $1 AND agent_id = $2 AND issue_id = $3
+  AND state NOT IN ('merged','cancelled','coalesced')
+  AND NOT (state = 'failed' AND attempt >= max_attempts)
+ORDER BY created_at DESC
+LIMIT 1;
+
+-- name: TransitionRunState :one
+-- 状态机落库：WHERE 带旧状态，0 行返回即迁移未成立（并发/非法）。
 UPDATE run
-SET state = $3, updated_at = now()
-WHERE workspace_id = $1 AND id = $2
+SET state = $4,
+    updated_at = now(),
+    last_error_code = COALESCE(sqlc.narg('last_error_code'), last_error_code),
+    defer_reason    = COALESCE(sqlc.narg('defer_reason'), defer_reason),
+    head_sha        = COALESCE(sqlc.narg('head_sha'), head_sha),
+    evidence        = COALESCE(sqlc.narg('evidence'), evidence),
+    evidence_head_sha = COALESCE(sqlc.narg('evidence_head_sha'), evidence_head_sha),
+    evidence_verified_by = COALESCE(sqlc.narg('evidence_verified_by'), evidence_verified_by),
+    review_requested_at = COALESCE(sqlc.narg('review_requested_at'), review_requested_at),
+    started_at      = COALESCE(sqlc.narg('started_at'), started_at),
+    ended_at        = COALESCE(sqlc.narg('ended_at'), ended_at),
+    attempt         = COALESCE(sqlc.narg('attempt'), attempt),
+    next_attempt_at = COALESCE(sqlc.narg('next_attempt_at'), next_attempt_at),
+    runtime_id      = COALESCE(sqlc.narg('runtime_id'), runtime_id)
+WHERE workspace_id = $1 AND id = $2 AND state = $3
 RETURNING *;
 
 -- name: AppendRunEvent :one
@@ -28,6 +79,61 @@ VALUES ($1, $2, $3, $4)
 RETURNING *;
 
 -- name: ListRunEvents :many
-SELECT * FROM run_event
-WHERE run_id = $1
-ORDER BY seq;
+-- 带 workspace 过滤：run_event 本身不带 workspace_id，靠 join run 守住租户边界。
+SELECT re.* FROM run_event re
+JOIN run r ON r.id = re.run_id
+WHERE r.workspace_id = $1 AND re.run_id = $2
+ORDER BY re.seq
+LIMIT $3 OFFSET $4;
+
+-- 租约：SPEC-P1-03 §2 的 CAS 目标是 lease 表，epoch 单调，旧 epoch 拒绝（fencing）。
+
+-- name: AcquireLease :one
+-- 首次认领：run 上无租约行时插入 epoch=1；已有行（含过期）走 ReacquireLease 递增 epoch。
+INSERT INTO lease (run_id, workspace_id, runtime_id, token, epoch, expires_at)
+VALUES ($1, $2, $3, $4, 1, $5)
+ON CONFLICT (run_id) DO NOTHING
+RETURNING *;
+
+-- name: ReacquireLease :one
+-- 抢占过期租约：只有 expires_at <= now() 才成立，epoch 单调 +1。
+UPDATE lease
+SET epoch = epoch + 1,
+    runtime_id = sqlc.arg('new_runtime_id'),
+    token = sqlc.arg('new_token'),
+    expires_at = sqlc.arg('new_expires_at')
+WHERE run_id = sqlc.arg('run_id') AND expires_at <= sqlc.arg('now')
+RETURNING *;
+
+-- name: RenewLease :one
+-- 续租：epoch 必须匹配且未过期；旧 epoch（被抢过租的 daemon）0 行 → fencing 拒绝。
+UPDATE lease
+SET expires_at = sqlc.arg('new_expires_at')
+WHERE run_id = sqlc.arg('run_id')
+  AND epoch = sqlc.arg('epoch')::bigint
+  AND runtime_id = sqlc.arg('runtime_id')
+  AND expires_at > sqlc.arg('now')
+RETURNING *;
+
+-- name: GetLease :one
+SELECT * FROM lease WHERE run_id = $1;
+
+-- name: ReleaseLease :exec
+-- 释放不删行：保留 epoch，让重新认领走 ReacquireLease 递增。删行的话新租约又回到
+-- epoch=1，断线的旧 daemon 拿旧代次就能冒充在任持有者，SPEC-P1-03 §7 的 fencing 失效。
+UPDATE lease SET expires_at = sqlc.arg('now')
+WHERE run_id = sqlc.arg('run_id') AND epoch = sqlc.arg('epoch')::bigint;
+
+-- name: ExpireLeases :many
+-- 租约过期回收：返回需要按状态机回收的 run（Claimed/Preparing → Queued，Working → Orphaned）。
+SELECT r.id, r.workspace_id, r.state
+FROM lease l
+JOIN run r ON r.id = l.run_id
+WHERE l.workspace_id = $1 AND l.expires_at <= $2
+  -- 只看在占用态/取消中的 run：已释放的租约行会长期留着（见 ReleaseLease），
+  -- 不过滤会让每次回收都重扫历史租约。
+  AND r.state IN ('claimed', 'preparing', 'working', 'interrupted', 'cancelling')
+FOR UPDATE OF l;
+
+-- name: NextRunEventSeq :one
+SELECT COALESCE(MAX(seq), 0) + 1 FROM run_event WHERE run_id = $1;

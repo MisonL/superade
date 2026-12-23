@@ -9,35 +9,100 @@ import (
 )
 
 type Querier interface {
+	// 租约：SPEC-P1-03 §2 的 CAS 目标是 lease 表，epoch 单调，旧 epoch 拒绝（fencing）。
+	// 首次认领：run 上无租约行时插入 epoch=1；已有行（含过期）走 ReacquireLease 递增 epoch。
+	AcquireLease(ctx context.Context, arg AcquireLeaseParams) (Lease, error)
 	AppendAuditEvent(ctx context.Context, arg AppendAuditEventParams) (Event, error)
 	AppendRunEvent(ctx context.Context, arg AppendRunEventParams) (RunEvent, error)
+	// 不变量：同 agent 同 issue 串行。入队前检查是否已有未终态 run。
+	CountActiveRunsByAgentIssue(ctx context.Context, arg CountActiveRunsByAgentIssueParams) (int64, error)
+	// steer 额度：每 run 每来源<=5、全 agent<=20（SPEC-P1-03 §7）。authorType 传 NULL 表示统计全部来源。
+	CountSteerOutcomes(ctx context.Context, arg CountSteerOutcomesParams) (int64, error)
+	CreateAgent(ctx context.Context, arg CreateAgentParams) (Agent, error)
 	CreateComment(ctx context.Context, arg CreateCommentParams) (Comment, error)
 	CreateInvitation(ctx context.Context, arg CreateInvitationParams) (Invitation, error)
 	CreateIssue(ctx context.Context, arg CreateIssueParams) (Issue, error)
+	CreateIssueStatus(ctx context.Context, arg CreateIssueStatusParams) (IssueStatus, error)
 	CreateMembership(ctx context.Context, arg CreateMembershipParams) (Membership, error)
+	CreateProject(ctx context.Context, arg CreateProjectParams) (Project, error)
+	CreateReviewDecision(ctx context.Context, arg CreateReviewDecisionParams) (ReviewDecision, error)
+	// run / lease / run_event 的领域查询（MISON-8：入队 + 状态机 + 租约 CAS）。
 	CreateRun(ctx context.Context, arg CreateRunParams) (Run, error)
+	CreateRuntime(ctx context.Context, arg CreateRuntimeParams) (Runtime, error)
+	CreateTriggerOutcome(ctx context.Context, arg CreateTriggerOutcomeParams) (TriggerOutcome, error)
 	CreateUser(ctx context.Context, arg CreateUserParams) (User, error)
+	// workspace / project 的领域查询（均带 workspace_id，MISON-8）。
 	CreateWorkspace(ctx context.Context, arg CreateWorkspaceParams) (Workspace, error)
+	// 事件脊柱（SPEC-P1-02 §8 / SPEC-P1-03 §6）：链头串行 + append-only 事件。
+	// 创世：无链头时建 last_seq=0 / last_hash=32 字节全零；已有链头不覆盖（0 行返回）。
+	EnsureChainHead(ctx context.Context, arg EnsureChainHeadParams) (ChainHead, error)
+	// 租约过期回收：返回需要按状态机回收的 run（Claimed/Preparing → Queued，Working → Orphaned）。
+	ExpireLeases(ctx context.Context, arg ExpireLeasesParams) ([]ExpireLeasesRow, error)
+	GetActiveRunByAgentIssue(ctx context.Context, arg GetActiveRunByAgentIssueParams) (Run, error)
+	// agent / runtime 注册表的最小读与建（MISON-8 只需要：入队前校验 agent 存在、
+	// 认领时校验 runtime 存在；完整配置 CRUD 属后续 issue）。
+	GetAgent(ctx context.Context, arg GetAgentParams) (Agent, error)
+	GetChainHead(ctx context.Context, workspaceID string) (ChainHead, error)
+	GetComment(ctx context.Context, arg GetCommentParams) (Comment, error)
 	GetInvitationByToken(ctx context.Context, token string) (Invitation, error)
 	GetIssue(ctx context.Context, arg GetIssueParams) (Issue, error)
+	GetIssueByNumber(ctx context.Context, arg GetIssueByNumberParams) (Issue, error)
+	GetIssueStatus(ctx context.Context, arg GetIssueStatusParams) (IssueStatus, error)
+	GetLease(ctx context.Context, runID string) (Lease, error)
 	GetMembership(ctx context.Context, arg GetMembershipParams) (Membership, error)
+	GetProject(ctx context.Context, arg GetProjectParams) (Project, error)
+	GetProjectBySlug(ctx context.Context, arg GetProjectBySlugParams) (Project, error)
 	GetRun(ctx context.Context, arg GetRunParams) (Run, error)
 	GetRunByIdempotencyKey(ctx context.Context, arg GetRunByIdempotencyKeyParams) (Run, error)
+	// 状态迁移必须先锁行：并发双写时第二条迁移读到的是已提交的旧状态，CAS 才能判失败。
+	GetRunForUpdate(ctx context.Context, arg GetRunForUpdateParams) (Run, error)
+	GetRuntime(ctx context.Context, arg GetRuntimeParams) (Runtime, error)
 	GetUser(ctx context.Context, id string) (User, error)
 	GetUserByEmail(ctx context.Context, email string) (User, error)
 	GetWorkspace(ctx context.Context, id string) (Workspace, error)
 	GetWorkspaceBySlug(ctx context.Context, slug string) (Workspace, error)
+	IssueRequestReview(ctx context.Context, arg IssueRequestReviewParams) (Issue, error)
 	ListAuditEvents(ctx context.Context, arg ListAuditEventsParams) ([]Event, error)
 	ListCommentsByIssue(ctx context.Context, arg ListCommentsByIssueParams) ([]Comment, error)
-	ListIssuesByProject(ctx context.Context, arg ListIssuesByProjectParams) ([]Issue, error)
+	ListIssueStatuses(ctx context.Context, workspaceID string) ([]IssueStatus, error)
+	ListIssues(ctx context.Context, arg ListIssuesParams) ([]Issue, error)
 	ListMembershipsByWorkspace(ctx context.Context, workspaceID string) ([]Membership, error)
-	ListRunEvents(ctx context.Context, runID string) ([]RunEvent, error)
+	ListProjects(ctx context.Context, arg ListProjectsParams) ([]Project, error)
+	ListReviewDecisionsByRun(ctx context.Context, arg ListReviewDecisionsByRunParams) ([]ReviewDecision, error)
+	// 带 workspace 过滤：run_event 本身不带 workspace_id，靠 join run 守住租户边界。
+	ListRunEvents(ctx context.Context, arg ListRunEventsParams) ([]RunEvent, error)
+	ListRuns(ctx context.Context, arg ListRunsParams) ([]Run, error)
 	ListRunsByIssue(ctx context.Context, arg ListRunsByIssueParams) ([]Run, error)
-	ListWorkspaces(ctx context.Context) ([]Workspace, error)
+	ListRunsByIssueForUpdate(ctx context.Context, arg ListRunsByIssueForUpdateParams) ([]Run, error)
+	ListTriggerOutcomesByComment(ctx context.Context, arg ListTriggerOutcomesByCommentParams) ([]TriggerOutcome, error)
+	ListTriggerOutcomesByTarget(ctx context.Context, arg ListTriggerOutcomesByTargetParams) ([]TriggerOutcome, error)
 	LockChainHead(ctx context.Context, workspaceID string) (ChainHead, error)
+	// issue / comment / trigger_outcome / review_decision 的领域查询（MISON-8）。
+	NextIssueNumber(ctx context.Context, workspaceID string) (int32, error)
+	NextRunEventSeq(ctx context.Context, runID string) (int32, error)
+	// 抢占过期租约：只有 expires_at <= now() 才成立，epoch 单调 +1。
+	ReacquireLease(ctx context.Context, arg ReacquireLeaseParams) (Lease, error)
+	// 释放不删行：保留 epoch，让重新认领走 ReacquireLease 递增。删行的话新租约又回到
+	// epoch=1，断线的旧 daemon 拿旧代次就能冒充在任持有者，SPEC-P1-03 §7 的 fencing 失效。
+	ReleaseLease(ctx context.Context, arg ReleaseLeaseParams) error
+	// 续租：epoch 必须匹配且未过期；旧 epoch（被抢过租的 daemon）0 行 → fencing 拒绝。
+	RenewLease(ctx context.Context, arg RenewLeaseParams) (Lease, error)
+	SetRuntimeStatus(ctx context.Context, arg SetRuntimeStatusParams) (Runtime, error)
+	SoftDeleteComment(ctx context.Context, arg SoftDeleteCommentParams) (Comment, error)
+	SoftDeleteIssue(ctx context.Context, arg SoftDeleteIssueParams) (Issue, error)
+	SoftDeleteProject(ctx context.Context, arg SoftDeleteProjectParams) (Project, error)
+	SoftDeleteWorkspace(ctx context.Context, id string) (Workspace, error)
+	// 状态机落库：WHERE 带旧状态，0 行返回即迁移未成立（并发/非法）。
+	TransitionRunState(ctx context.Context, arg TransitionRunStateParams) (Run, error)
+	UpdateCommentContent(ctx context.Context, arg UpdateCommentContentParams) (Comment, error)
 	UpdateInvitationStatus(ctx context.Context, arg UpdateInvitationStatusParams) (Invitation, error)
+	UpdateIssue(ctx context.Context, arg UpdateIssueParams) (Issue, error)
+	UpdateIssueAssignee(ctx context.Context, arg UpdateIssueAssigneeParams) (Issue, error)
 	UpdateIssueStatus(ctx context.Context, arg UpdateIssueStatusParams) (Issue, error)
-	UpdateRunState(ctx context.Context, arg UpdateRunStateParams) (Run, error)
+	UpdateProject(ctx context.Context, arg UpdateProjectParams) (Project, error)
+	// 跨租户枚举不在本期能力内：ListWorkspaces 只回调用者自己所在空间，
+	// 基于 membership 的空间列表归 MISON-9（身份/多租户）。
+	UpdateWorkspace(ctx context.Context, arg UpdateWorkspaceParams) (Workspace, error)
 	UpsertChainHead(ctx context.Context, arg UpsertChainHeadParams) (ChainHead, error)
 }
 
