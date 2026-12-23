@@ -1,0 +1,226 @@
+package handler
+
+import (
+	"encoding/json"
+	"time"
+
+	"github.com/superade/superade/internal/store/sqlc"
+)
+
+// 视图层：把 sqlc 行转成对外 JSON。时间统一 RFC3339Nano(UTC)，
+// 与审计链哈希里的形态一致，避免同一时刻两种写法。
+
+func ts(t time.Time) *string {
+	if t.IsZero() {
+		return nil
+	}
+	v := t.UTC().Truncate(time.Microsecond).Format(time.RFC3339Nano)
+	return &v
+}
+
+func tsp(t *time.Time) *string {
+	if t == nil {
+		return nil
+	}
+	return ts(*t)
+}
+
+func nz(v *string) string {
+	if v == nil {
+		return ""
+	}
+	return *v
+}
+
+type workspaceView struct {
+	ID          string          `json:"id"`
+	Slug        string          `json:"slug"`
+	DisplayName string          `json:"display_name"`
+	Settings    json.RawMessage `json:"settings,omitempty"`
+	CreatedAt   *string         `json:"created_at,omitempty"`
+}
+
+func toWorkspace(w sqlc.Workspace) workspaceView {
+	return workspaceView{
+		ID: w.ID, Slug: w.Slug, DisplayName: w.DisplayName,
+		Settings: json.RawMessage(w.Settings), CreatedAt: ts(w.CreatedAt),
+	}
+}
+
+type projectView struct {
+	ID          string  `json:"id"`
+	WorkspaceID string  `json:"workspace_id"`
+	Name        string  `json:"name"`
+	Slug        string  `json:"slug"`
+	Visibility  string  `json:"visibility"`
+	CreatedBy   string  `json:"created_by,omitempty"`
+	CreatedAt   *string `json:"created_at,omitempty"`
+}
+
+func toProject(p sqlc.Project) projectView {
+	return projectView{
+		ID: p.ID, WorkspaceID: p.WorkspaceID, Name: p.Name, Slug: p.Slug,
+		Visibility: p.Visibility, CreatedBy: nz(p.CreatedBy), CreatedAt: ts(p.CreatedAt),
+	}
+}
+
+type issueView struct {
+	ID              string  `json:"id"`
+	WorkspaceID     string  `json:"workspace_id"`
+	Number          int64   `json:"number"`
+	Title           string  `json:"title"`
+	Description     string  `json:"description"`
+	Status          string  `json:"status"`
+	AssigneeType    string  `json:"assignee_type,omitempty"`
+	AssigneeID      string  `json:"assignee_id,omitempty"`
+	ProjectID       string  `json:"project_id,omitempty"`
+	Priority        string  `json:"priority,omitempty"`
+	Acceptance      string  `json:"acceptance,omitempty"`
+	CIMode          string  `json:"ci_mode"`
+	Source          string  `json:"source"`
+	ReviewRequested *string `json:"review_requested_at,omitempty"`
+	CreatedAt       *string `json:"created_at,omitempty"`
+	UpdatedAt       *string `json:"updated_at,omitempty"`
+}
+
+func toIssue(i sqlc.Issue) issueView {
+	return issueView{
+		ID: i.ID, WorkspaceID: i.WorkspaceID, Number: i.Number, Title: i.Title,
+		Description: i.Description, Status: i.Status,
+		AssigneeType: nz(i.AssigneeType), AssigneeID: nz(i.AssigneeID),
+		ProjectID: nz(i.ProjectID), Priority: nz(i.Priority),
+		Acceptance: i.Acceptance, CIMode: i.CiMode, Source: i.Source,
+		ReviewRequested: tsp(i.ReviewRequestedAt),
+		CreatedAt:       ts(i.CreatedAt), UpdatedAt: ts(i.UpdatedAt),
+	}
+}
+
+type commentView struct {
+	ID          string          `json:"id"`
+	WorkspaceID string          `json:"workspace_id"`
+	IssueID     string          `json:"issue_id"`
+	ParentID    string          `json:"parent_id,omitempty"`
+	AuthorType  string          `json:"author_type"`
+	AuthorID    string          `json:"author_id"`
+	Content     string          `json:"content"`
+	Source      string          `json:"source"`
+	Intent      string          `json:"intent,omitempty"`
+	Mentions    json.RawMessage `json:"mentions,omitempty"`
+	SteerRunID  string          `json:"steer_run_id,omitempty"`
+	CreatedAt   *string         `json:"created_at,omitempty"`
+}
+
+func toComment(c sqlc.Comment) commentView {
+	return commentView{
+		ID: c.ID, WorkspaceID: c.WorkspaceID, IssueID: c.IssueID, ParentID: nz(c.ParentID),
+		AuthorType: c.AuthorType, AuthorID: c.AuthorID, Content: c.Content,
+		Source: c.Source, Intent: nz(c.Intent), Mentions: json.RawMessage(c.Mentions),
+		SteerRunID: nz(c.SteerRunID), CreatedAt: ts(c.CreatedAt),
+	}
+}
+
+type outcomeView struct {
+	ID         string  `json:"id"`
+	CommentID  string  `json:"comment_id"`
+	Intent     string  `json:"intent"`
+	TargetKind string  `json:"target_kind"`
+	TargetID   string  `json:"target_id"`
+	Outcome    string  `json:"outcome"`
+	ReasonCode string  `json:"reason_code,omitempty"`
+	CreatedAt  *string `json:"created_at,omitempty"`
+}
+
+func toOutcome(t sqlc.TriggerOutcome) outcomeView {
+	return outcomeView{
+		ID: t.ID, CommentID: t.CommentID, Intent: t.Intent, TargetKind: t.TargetKind,
+		TargetID: t.TargetID, Outcome: t.Outcome, ReasonCode: nz(t.ReasonCode),
+		CreatedAt: ts(t.CreatedAt),
+	}
+}
+
+type runView struct {
+	ID                 string          `json:"id"`
+	WorkspaceID        string          `json:"workspace_id"`
+	IssueID            string          `json:"issue_id"`
+	AgentID            string          `json:"agent_id"`
+	RuntimeID          string          `json:"runtime_id,omitempty"`
+	UnitID             string          `json:"unit_id,omitempty"`
+	TriggerCommentID   string          `json:"trigger_comment_id,omitempty"`
+	State              string          `json:"state"`
+	Attempt            int32           `json:"attempt"`
+	MaxAttempts        int32           `json:"max_attempts"`
+	CIMode             string          `json:"ci_mode"`
+	HeadSHA            string          `json:"head_sha,omitempty"`
+	Evidence           json.RawMessage `json:"evidence,omitempty"`
+	EvidenceVerifiedBy string          `json:"evidence_verified_by,omitempty"`
+	EvidenceHeadSHA    string          `json:"evidence_head_sha,omitempty"`
+	LastErrorCode      string          `json:"last_error_code,omitempty"`
+	DeferReason        string          `json:"defer_reason,omitempty"`
+	LeaseEpoch         int64           `json:"lease_epoch,omitempty"`
+	LeaseExpiresAt     *string         `json:"lease_expires_at,omitempty"`
+	AllowedNext        []string        `json:"allowed_next_states,omitempty"`
+	ReviewRequestedAt  *string         `json:"review_requested_at,omitempty"`
+	StartedAt          *string         `json:"started_at,omitempty"`
+	EndedAt            *string         `json:"ended_at,omitempty"`
+	CreatedAt          *string         `json:"created_at,omitempty"`
+	UpdatedAt          *string         `json:"updated_at,omitempty"`
+}
+
+func toRun(r sqlc.Run, lease sqlc.Lease) runView {
+	v := runView{
+		ID: r.ID, WorkspaceID: r.WorkspaceID, IssueID: r.IssueID, AgentID: r.AgentID,
+		RuntimeID: nz(r.RuntimeID), UnitID: nz(r.UnitID), TriggerCommentID: nz(r.TriggerCommentID),
+		State: r.State, Attempt: r.Attempt, MaxAttempts: r.MaxAttempts, CIMode: r.CiMode,
+		HeadSHA: nz(r.HeadSha), Evidence: json.RawMessage(r.Evidence),
+		EvidenceVerifiedBy: nz(r.EvidenceVerifiedBy), EvidenceHeadSHA: nz(r.EvidenceHeadSha),
+		LastErrorCode: nz(r.LastErrorCode), DeferReason: nz(r.DeferReason),
+		LeaseEpoch: lease.Epoch, ReviewRequestedAt: tsp(r.ReviewRequestedAt),
+		AllowedNext: nextStates(r.State),
+		StartedAt:   tsp(r.StartedAt), EndedAt: tsp(r.EndedAt),
+		CreatedAt: ts(r.CreatedAt), UpdatedAt: ts(r.UpdatedAt),
+	}
+	if !lease.ExpiresAt.IsZero() {
+		v.LeaseExpiresAt = ts(lease.ExpiresAt)
+	}
+	return v
+}
+
+type decisionView struct {
+	ID         string  `json:"id"`
+	RunID      string  `json:"run_id"`
+	ReviewerID string  `json:"reviewer_id"`
+	Decision   string  `json:"decision"`
+	Reason     string  `json:"reason,omitempty"`
+	HeadSHA    string  `json:"head_sha,omitempty"`
+	DecidedAt  *string `json:"decided_at,omitempty"`
+}
+
+func toDecision(d sqlc.ReviewDecision) decisionView {
+	return decisionView{
+		ID: d.ID, RunID: d.RunID, ReviewerID: d.ReviewerID, Decision: d.Decision,
+		Reason: d.Reason, HeadSHA: d.HeadSha, DecidedAt: ts(d.DecidedAt),
+	}
+}
+
+type statusView struct {
+	Key      string `json:"key"`
+	Name     string `json:"name"`
+	Category string `json:"category"`
+}
+
+func toStatus(st sqlc.IssueStatus) statusView {
+	return statusView{Key: st.Key, Name: st.Name, Category: st.Category}
+}
+
+type eventView struct {
+	Seq       int64           `json:"seq"`
+	Kind      string          `json:"kind"`
+	Payload   json.RawMessage `json:"payload,omitempty"`
+	CreatedAt *string         `json:"created_at,omitempty"`
+}
+
+func toEvent(e sqlc.RunEvent) eventView {
+	return eventView{
+		Seq: e.Seq, Kind: e.Kind, Payload: json.RawMessage(e.Payload), CreatedAt: ts(e.CreatedAt),
+	}
+}
