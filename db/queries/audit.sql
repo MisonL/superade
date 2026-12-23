@@ -20,3 +20,6 @@ SELECT * FROM event
 WHERE workspace_id = $1 AND seq > $2
 ORDER BY seq
 LIMIT $3;
+
+-- name: CanonicalJSON :one
+SELECT ($1::jsonb)::text AS canonical;
