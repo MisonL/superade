@@ -9,30 +9,48 @@ import (
 )
 
 type Querier interface {
+	AcceptInvitationCAS(ctx context.Context, token string) (Invitation, error)
 	// 租约：SPEC-P1-03 §2 的 CAS 目标是 lease 表，epoch 单调，旧 epoch 拒绝（fencing）。
 	// 首次认领：run 上无租约行时插入 epoch=1；已有行（含过期）走 ReacquireLease 递增 epoch。
 	AcquireLease(ctx context.Context, arg AcquireLeaseParams) (Lease, error)
 	AppendAuditEvent(ctx context.Context, arg AppendAuditEventParams) (Event, error)
 	AppendRunEvent(ctx context.Context, arg AppendRunEventParams) (RunEvent, error)
+	CanonicalJSON(ctx context.Context, dollar_1 []byte) (string, error)
 	// 不变量：同 agent 同 issue 串行。入队前检查是否已有未终态 run。
 	CountActiveRunsByAgentIssue(ctx context.Context, arg CountActiveRunsByAgentIssueParams) (int64, error)
+	CountOwners(ctx context.Context, workspaceID string) (int64, error)
 	// steer 额度：每 run 每来源<=5、全 agent<=20（SPEC-P1-03 §7）。authorType 传 NULL 表示统计全部来源。
 	CountSteerOutcomes(ctx context.Context, arg CountSteerOutcomesParams) (int64, error)
+	CountUsers(ctx context.Context) (int64, error)
 	CreateAgent(ctx context.Context, arg CreateAgentParams) (Agent, error)
+	// refresh 会话（0002）。token_hash = sha256(明文 token)；明文不落库。
+	// 旋转：每次 refresh 撤旧发新、family 保持；family 内发现已撤销 token 被重放 => 整族撤销。
+	CreateAuthSession(ctx context.Context, arg CreateAuthSessionParams) (AuthSession, error)
 	CreateComment(ctx context.Context, arg CreateCommentParams) (Comment, error)
+	CreateCredential(ctx context.Context, arg CreateCredentialParams) (Credential, error)
+	// 信封加密最小集（SPEC-P1-03 §9：密钥只存 secret_ref + 信封加密）。
+	// key 材料在 keystore（文件/环境变量），encryption_key 表只存版本元数据。
+	CreateEncryptionKey(ctx context.Context, arg CreateEncryptionKeyParams) (EncryptionKey, error)
 	CreateInvitation(ctx context.Context, arg CreateInvitationParams) (Invitation, error)
 	CreateIssue(ctx context.Context, arg CreateIssueParams) (Issue, error)
-	CreateIssueStatus(ctx context.Context, arg CreateIssueStatusParams) (IssueStatus, error)
+	// 幂等铺默认状态集：workspace 可能由 M4-C 的 identity 建（它不知道 issue_status 目录），
+	// 也可能由领域侧建，所以 seeding 必须能重复执行且并发安全。
+	CreateIssueStatus(ctx context.Context, arg CreateIssueStatusParams) error
 	CreateMembership(ctx context.Context, arg CreateMembershipParams) (Membership, error)
 	CreateProject(ctx context.Context, arg CreateProjectParams) (Project, error)
 	CreateReviewDecision(ctx context.Context, arg CreateReviewDecisionParams) (ReviewDecision, error)
 	// run / lease / run_event 的领域查询（MISON-8：入队 + 状态机 + 租约 CAS）。
 	CreateRun(ctx context.Context, arg CreateRunParams) (Run, error)
 	CreateRuntime(ctx context.Context, arg CreateRuntimeParams) (Runtime, error)
+	CreateSecret(ctx context.Context, arg CreateSecretParams) (Secret, error)
 	CreateTriggerOutcome(ctx context.Context, arg CreateTriggerOutcomeParams) (TriggerOutcome, error)
 	CreateUser(ctx context.Context, arg CreateUserParams) (User, error)
+	CreateUserIfAbsent(ctx context.Context, arg CreateUserIfAbsentParams) (User, error)
 	// workspace / project 的领域查询（均带 workspace_id，MISON-8）。
+	// settings 走 narg + COALESCE：调用方不传（身份侧建空间就是这么调的）时落库取默认 {}，
+	// 而不是把 Go 的 nil 当 JSON null 写进去撞 NOT NULL。
 	CreateWorkspace(ctx context.Context, arg CreateWorkspaceParams) (Workspace, error)
+	DeleteMembership(ctx context.Context, arg DeleteMembershipParams) (string, error)
 	// 事件脊柱（SPEC-P1-02 §8 / SPEC-P1-03 §6）：链头串行 + append-only 事件。
 	// 创世：无链头时建 last_seq=0 / last_hash=32 字节全零；已有链头不覆盖（0 行返回）。
 	EnsureChainHead(ctx context.Context, arg EnsureChainHeadParams) (ChainHead, error)
@@ -42,14 +60,19 @@ type Querier interface {
 	// agent / runtime 注册表的最小读与建（MISON-8 只需要：入队前校验 agent 存在、
 	// 认领时校验 runtime 存在；完整配置 CRUD 属后续 issue）。
 	GetAgent(ctx context.Context, arg GetAgentParams) (Agent, error)
+	GetAgentInWorkspace(ctx context.Context, arg GetAgentInWorkspaceParams) (Agent, error)
+	GetAuthSessionByTokenHash(ctx context.Context, tokenHash []byte) (AuthSession, error)
 	GetChainHead(ctx context.Context, workspaceID string) (ChainHead, error)
 	GetComment(ctx context.Context, arg GetCommentParams) (Comment, error)
+	GetEncryptionKey(ctx context.Context, arg GetEncryptionKeyParams) (EncryptionKey, error)
 	GetInvitationByToken(ctx context.Context, token string) (Invitation, error)
 	GetIssue(ctx context.Context, arg GetIssueParams) (Issue, error)
 	GetIssueByNumber(ctx context.Context, arg GetIssueByNumberParams) (Issue, error)
 	GetIssueStatus(ctx context.Context, arg GetIssueStatusParams) (IssueStatus, error)
 	GetLease(ctx context.Context, runID string) (Lease, error)
 	GetMembership(ctx context.Context, arg GetMembershipParams) (Membership, error)
+	GetMembershipForUpdate(ctx context.Context, arg GetMembershipForUpdateParams) (Membership, error)
+	GetPasswordCredential(ctx context.Context, userID string) (Credential, error)
 	GetProject(ctx context.Context, arg GetProjectParams) (Project, error)
 	GetProjectBySlug(ctx context.Context, arg GetProjectBySlugParams) (Project, error)
 	GetRun(ctx context.Context, arg GetRunParams) (Run, error)
@@ -57,6 +80,7 @@ type Querier interface {
 	// 状态迁移必须先锁行：并发双写时第二条迁移读到的是已提交的旧状态，CAS 才能判失败。
 	GetRunForUpdate(ctx context.Context, arg GetRunForUpdateParams) (Run, error)
 	GetRuntime(ctx context.Context, arg GetRuntimeParams) (Runtime, error)
+	GetSecretByID(ctx context.Context, id string) (Secret, error)
 	GetUser(ctx context.Context, id string) (User, error)
 	GetUserByEmail(ctx context.Context, email string) (User, error)
 	GetWorkspace(ctx context.Context, id string) (Workspace, error)
@@ -66,8 +90,11 @@ type Querier interface {
 	ListCommentsByIssue(ctx context.Context, arg ListCommentsByIssueParams) ([]Comment, error)
 	ListIssueStatuses(ctx context.Context, workspaceID string) ([]IssueStatus, error)
 	ListIssues(ctx context.Context, arg ListIssuesParams) ([]Issue, error)
+	ListMembershipsByUser(ctx context.Context, userID string) ([]Membership, error)
 	ListMembershipsByWorkspace(ctx context.Context, workspaceID string) ([]Membership, error)
+	ListPendingInvitations(ctx context.Context, workspaceID string) ([]Invitation, error)
 	ListProjects(ctx context.Context, arg ListProjectsParams) ([]Project, error)
+	ListReachPoliciesByAgent(ctx context.Context, arg ListReachPoliciesByAgentParams) ([]AgentReachPolicy, error)
 	ListReviewDecisionsByRun(ctx context.Context, arg ListReviewDecisionsByRunParams) ([]ReviewDecision, error)
 	// 带 workspace 过滤：run_event 本身不带 workspace_id，靠 join run 守住租户边界。
 	ListRunEvents(ctx context.Context, arg ListRunEventsParams) ([]RunEvent, error)
@@ -76,6 +103,7 @@ type Querier interface {
 	ListRunsByIssueForUpdate(ctx context.Context, arg ListRunsByIssueForUpdateParams) ([]Run, error)
 	ListTriggerOutcomesByComment(ctx context.Context, arg ListTriggerOutcomesByCommentParams) ([]TriggerOutcome, error)
 	ListTriggerOutcomesByTarget(ctx context.Context, arg ListTriggerOutcomesByTargetParams) ([]TriggerOutcome, error)
+	LockBootstrapAdvisory(ctx context.Context) error
 	LockChainHead(ctx context.Context, workspaceID string) (ChainHead, error)
 	// issue / comment / trigger_outcome / review_decision 的领域查询（MISON-8）。
 	NextIssueNumber(ctx context.Context, workspaceID string) (int32, error)
@@ -87,6 +115,9 @@ type Querier interface {
 	ReleaseLease(ctx context.Context, arg ReleaseLeaseParams) error
 	// 续租：epoch 必须匹配且未过期；旧 epoch（被抢过租的 daemon）0 行 → fencing 拒绝。
 	RenewLease(ctx context.Context, arg RenewLeaseParams) (Lease, error)
+	RevokeAuthSession(ctx context.Context, id string) error
+	RevokeAuthSessionFamily(ctx context.Context, family string) error
+	SetRunEvidenceOverride(ctx context.Context, arg SetRunEvidenceOverrideParams) (Run, error)
 	SetRuntimeStatus(ctx context.Context, arg SetRuntimeStatusParams) (Runtime, error)
 	SoftDeleteComment(ctx context.Context, arg SoftDeleteCommentParams) (Comment, error)
 	SoftDeleteIssue(ctx context.Context, arg SoftDeleteIssueParams) (Issue, error)
@@ -99,11 +130,13 @@ type Querier interface {
 	UpdateIssue(ctx context.Context, arg UpdateIssueParams) (Issue, error)
 	UpdateIssueAssignee(ctx context.Context, arg UpdateIssueAssigneeParams) (Issue, error)
 	UpdateIssueStatus(ctx context.Context, arg UpdateIssueStatusParams) (Issue, error)
+	UpdateMembershipRole(ctx context.Context, arg UpdateMembershipRoleParams) (Membership, error)
 	UpdateProject(ctx context.Context, arg UpdateProjectParams) (Project, error)
 	// 跨租户枚举不在本期能力内：ListWorkspaces 只回调用者自己所在空间，
 	// 基于 membership 的空间列表归 MISON-9（身份/多租户）。
 	UpdateWorkspace(ctx context.Context, arg UpdateWorkspaceParams) (Workspace, error)
 	UpsertChainHead(ctx context.Context, arg UpsertChainHeadParams) (ChainHead, error)
+	UpsertMembership(ctx context.Context, arg UpsertMembershipParams) (Membership, error)
 }
 
 var _ Querier = (*Queries)(nil)

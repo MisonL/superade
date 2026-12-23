@@ -1,8 +1,11 @@
 package handler
 
 import (
+	"context"
 	"net/http"
 
+	"github.com/superade/superade/internal/httpx"
+	"github.com/superade/superade/internal/identity"
 	"github.com/superade/superade/internal/service"
 	"github.com/superade/superade/internal/store/sqlc"
 )
@@ -15,53 +18,44 @@ type createWorkspaceReq struct {
 	Settings    map[string]any `json:"settings"`
 }
 
-func (s *Server) createWorkspace(w http.ResponseWriter, r *http.Request) {
-	sub, ok := s.subject(w, r)
-	if !ok {
-		return
-	}
+func (h *Handler) createWorkspace(w http.ResponseWriter, r *http.Request, _ context.Context, p *identity.Principal) {
+	sub := p.Subject()
 	var req createWorkspaceReq
-	if !decodeJSON(w, r, &req) {
+	if !h.decode(w, r, &req) {
 		return
 	}
-	ws, err := s.svc.CreateWorkspace(r.Context(), sub, service.CreateWorkspaceInput{
+	ws, err := h.domain.CreateWorkspace(r.Context(), sub, service.CreateWorkspaceInput{
 		Slug: req.Slug, DisplayName: req.DisplayName, Settings: req.Settings,
 	})
 	if err != nil {
-		s.fail(w, r, err)
+		h.mapDomainError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusCreated, toWorkspace(ws))
+	httpx.WriteJSON(w, http.StatusCreated, toWorkspace(ws))
 }
 
-func (s *Server) getWorkspace(w http.ResponseWriter, r *http.Request) {
-	sub, ok := s.subject(w, r)
-	if !ok {
-		return
-	}
-	ws, err := s.svc.GetWorkspace(r.Context(), sub, urlParam(r, "id"))
+func (h *Handler) getWorkspace(w http.ResponseWriter, r *http.Request, _ context.Context, p *identity.Principal) {
+	sub := p.Subject()
+	ws, err := h.domain.GetWorkspace(r.Context(), sub, r.PathValue("id"))
 	if err != nil {
-		s.fail(w, r, err)
+		h.mapDomainError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, toWorkspace(ws))
+	httpx.WriteJSON(w, http.StatusOK, toWorkspace(ws))
 }
 
-func (s *Server) listWorkspaces(w http.ResponseWriter, r *http.Request) {
-	sub, ok := s.subject(w, r)
-	if !ok {
-		return
-	}
-	rows, err := s.svc.ListWorkspaces(r.Context(), sub, queryInt(r, "limit", 50), queryInt(r, "offset", 0))
+func (h *Handler) listWorkspaces(w http.ResponseWriter, r *http.Request, _ context.Context, p *identity.Principal) {
+	sub := p.Subject()
+	rows, err := h.domain.ListWorkspaces(r.Context(), sub, queryInt(r, "limit", 50), queryInt(r, "offset", 0))
 	if err != nil {
-		s.fail(w, r, err)
+		h.mapDomainError(w, err)
 		return
 	}
 	items := make([]workspaceView, 0, len(rows))
 	for _, x := range rows {
 		items = append(items, toWorkspace(x))
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"items": items})
+	httpx.WriteJSON(w, http.StatusOK, map[string]any{"items": items})
 }
 
 type updateWorkspaceReq struct {
@@ -69,64 +63,55 @@ type updateWorkspaceReq struct {
 	Settings    map[string]any `json:"settings"`
 }
 
-func (s *Server) updateWorkspace(w http.ResponseWriter, r *http.Request) {
-	sub, ok := s.subject(w, r)
-	if !ok {
-		return
-	}
+func (h *Handler) updateWorkspace(w http.ResponseWriter, r *http.Request, _ context.Context, p *identity.Principal) {
+	sub := p.Subject()
 	// 路径 id 与作用域必须一致：避免拿 A 的身份改 B。
-	id := urlParam(r, "id")
+	id := r.PathValue("id")
 	if id != "" && id != sub.WorkspaceID {
-		s.fail(w, r, service.NewForbidden("cross_workspace", "只能操作自己作用域内的 workspace"))
+		h.mapDomainError(w, service.NewForbidden("cross_workspace", "只能操作自己作用域内的 workspace"))
 		return
 	}
 	var req updateWorkspaceReq
-	if !decodeJSON(w, r, &req) {
+	if !h.decode(w, r, &req) {
 		return
 	}
-	ws, err := s.svc.UpdateWorkspace(r.Context(), sub, service.UpdateWorkspaceInput{
+	ws, err := h.domain.UpdateWorkspace(r.Context(), sub, service.UpdateWorkspaceInput{
 		DisplayName: req.DisplayName, Settings: req.Settings,
 	})
 	if err != nil {
-		s.fail(w, r, err)
+		h.mapDomainError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, toWorkspace(ws))
+	httpx.WriteJSON(w, http.StatusOK, toWorkspace(ws))
 }
 
-func (s *Server) deleteWorkspace(w http.ResponseWriter, r *http.Request) {
-	sub, ok := s.subject(w, r)
-	if !ok {
-		return
-	}
-	id := urlParam(r, "id")
+func (h *Handler) deleteWorkspace(w http.ResponseWriter, r *http.Request, _ context.Context, p *identity.Principal) {
+	sub := p.Subject()
+	id := r.PathValue("id")
 	if id != "" && id != sub.WorkspaceID {
-		s.fail(w, r, service.NewForbidden("cross_workspace", "只能操作自己作用域内的 workspace"))
+		h.mapDomainError(w, service.NewForbidden("cross_workspace", "只能操作自己作用域内的 workspace"))
 		return
 	}
-	ws, err := s.svc.DeleteWorkspace(r.Context(), sub)
+	ws, err := h.domain.DeleteWorkspace(r.Context(), sub)
 	if err != nil {
-		s.fail(w, r, err)
+		h.mapDomainError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, toWorkspace(ws))
+	httpx.WriteJSON(w, http.StatusOK, toWorkspace(ws))
 }
 
-func (s *Server) listIssueStatuses(w http.ResponseWriter, r *http.Request) {
-	sub, ok := s.subject(w, r)
-	if !ok {
-		return
-	}
-	rows, err := s.svc.ListIssueStatuses(r.Context(), sub)
+func (h *Handler) listIssueStatuses(w http.ResponseWriter, r *http.Request, _ context.Context, p *identity.Principal) {
+	sub := p.Subject()
+	rows, err := h.domain.ListIssueStatuses(r.Context(), sub)
 	if err != nil {
-		s.fail(w, r, err)
+		h.mapDomainError(w, err)
 		return
 	}
 	items := make([]statusView, 0, len(rows))
 	for _, x := range rows {
 		items = append(items, toStatus(x))
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"items": items})
+	httpx.WriteJSON(w, http.StatusOK, map[string]any{"items": items})
 }
 
 // --- project ---
@@ -137,82 +122,67 @@ type projectReq struct {
 	Visibility *string `json:"visibility"`
 }
 
-func (s *Server) createProject(w http.ResponseWriter, r *http.Request) {
-	sub, ok := s.subject(w, r)
-	if !ok {
-		return
-	}
+func (h *Handler) createProject(w http.ResponseWriter, r *http.Request, _ context.Context, p *identity.Principal) {
+	sub := p.Subject()
 	var req projectReq
-	if !decodeJSON(w, r, &req) {
+	if !h.decode(w, r, &req) {
 		return
 	}
-	p, err := s.svc.CreateProject(r.Context(), sub, req.Name, req.Slug, dereq(req.Visibility))
+	proj, err := h.domain.CreateProject(r.Context(), sub, req.Name, req.Slug, dereq(req.Visibility))
 	if err != nil {
-		s.fail(w, r, err)
+		h.mapDomainError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusCreated, toProject(p))
+	httpx.WriteJSON(w, http.StatusCreated, toProject(proj))
 }
 
-func (s *Server) getProject(w http.ResponseWriter, r *http.Request) {
-	sub, ok := s.subject(w, r)
-	if !ok {
-		return
-	}
-	p, err := s.svc.GetProject(r.Context(), sub, urlParam(r, "id"))
+func (h *Handler) getProject(w http.ResponseWriter, r *http.Request, _ context.Context, p *identity.Principal) {
+	sub := p.Subject()
+	proj, err := h.domain.GetProject(r.Context(), sub, r.PathValue("id"))
 	if err != nil {
-		s.fail(w, r, err)
+		h.mapDomainError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, toProject(p))
+	httpx.WriteJSON(w, http.StatusOK, toProject(proj))
 }
 
-func (s *Server) listProjects(w http.ResponseWriter, r *http.Request) {
-	sub, ok := s.subject(w, r)
-	if !ok {
-		return
-	}
-	rows, err := s.svc.ListProjects(r.Context(), sub, queryInt(r, "limit", 50), queryInt(r, "offset", 0))
+func (h *Handler) listProjects(w http.ResponseWriter, r *http.Request, _ context.Context, p *identity.Principal) {
+	sub := p.Subject()
+	rows, err := h.domain.ListProjects(r.Context(), sub, queryInt(r, "limit", 50), queryInt(r, "offset", 0))
 	if err != nil {
-		s.fail(w, r, err)
+		h.mapDomainError(w, err)
 		return
 	}
 	items := make([]projectView, 0, len(rows))
 	for _, x := range rows {
 		items = append(items, toProject(x))
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"items": items})
+	httpx.WriteJSON(w, http.StatusOK, map[string]any{"items": items})
 }
 
-func (s *Server) updateProject(w http.ResponseWriter, r *http.Request) {
-	sub, ok := s.subject(w, r)
-	if !ok {
-		return
-	}
+func (h *Handler) updateProject(w http.ResponseWriter, r *http.Request, _ context.Context, p *identity.Principal) {
+	sub := p.Subject()
 	var req projectReq
-	if !decodeJSON(w, r, &req) {
+	if !h.decode(w, r, &req) {
 		return
 	}
-	p, err := s.svc.UpdateProject(r.Context(), sub, urlParam(r, "id"),
+	proj, err := h.domain.UpdateProject(r.Context(), sub, r.PathValue("id"),
 		nameOrEmpty(req.Name), req.Visibility)
 	if err != nil {
-		s.fail(w, r, err)
+		h.mapDomainError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, toProject(p))
+	httpx.WriteJSON(w, http.StatusOK, toProject(proj))
 }
 
-func (s *Server) deleteProject(w http.ResponseWriter, r *http.Request) {
-	sub, ok := s.subject(w, r)
-	if !ok {
-		return
-	}
-	p, err := s.svc.DeleteProject(r.Context(), sub, urlParam(r, "id"))
+func (h *Handler) deleteProject(w http.ResponseWriter, r *http.Request, _ context.Context, p *identity.Principal) {
+	sub := p.Subject()
+	proj, err := h.domain.DeleteProject(r.Context(), sub, r.PathValue("id"))
 	if err != nil {
-		s.fail(w, r, err)
+		h.mapDomainError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, toProject(p))
+	httpx.WriteJSON(w, http.StatusOK, toProject(proj))
 }
 
 func dereq(v *string) string {

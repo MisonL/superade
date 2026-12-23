@@ -66,7 +66,7 @@ func TestRunHappyPathWithCI(t *testing.T) {
 		}
 	}
 	for i, e := range evs {
-		if e.Seq != uint64(i+1) {
+		if e.Seq != int64(i+1) {
 			t.Fatalf("seq gap at %d: %d", i, e.Seq)
 		}
 	}

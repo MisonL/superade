@@ -9,6 +9,7 @@ package service
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"net/http"
 	"time"
@@ -30,7 +31,7 @@ const (
 // Service 持有依赖；零值不可用，请用 New。
 type Service struct {
 	pool     *pgxpool.Pool
-	spine    *audit.Spine
+	chain    *audit.Appender
 	gate     authz.Gate
 	verify   EvidenceVerifier
 	leaseTTL time.Duration
@@ -45,25 +46,26 @@ type Options struct {
 	Now      func() time.Time
 }
 
-// New 组装服务。pool 与 spine 必需：审计链密钥缺失时宁可拒绝启动，
-// 也不用默认密钥写出无法验证的链。
-func New(pool *pgxpool.Pool, spine *audit.Spine, opts Options) (*Service, error) {
+// New 组装服务。pool 与 chain 必需：没有链密钥就写不出可验证的事件脊柱，
+// 宁可拒绝启动，也不用默认密钥假装审计过。密钥来源见 keystore（SUPERADE_KEY_CHAIN）。
+func New(pool *pgxpool.Pool, chain *audit.Appender, opts Options) (*Service, error) {
 	if pool == nil {
 		return nil, errors.New("service: nil pool")
 	}
-	if spine == nil {
-		return nil, errors.New("service: nil audit spine (chain key required)")
+	if chain == nil || chain.Key == nil {
+		return nil, errors.New("service: nil audit appender (chain key required)")
 	}
 	s := &Service{
 		pool:     pool,
-		spine:    spine,
+		chain:    chain,
 		gate:     opts.Gate,
 		verify:   opts.Verifier,
 		leaseTTL: opts.LeaseTTL,
 		now:      opts.Now,
 	}
 	if s.gate == nil {
-		s.gate = WorkspaceGate{}
+		// 授权判定与 M4-C 同一套矩阵（authz.RBAC）：不在这里另立一套规则。
+		s.gate = authz.RBAC{}
 	}
 	if s.verify == nil {
 		s.verify = DefaultVerifier{}
@@ -114,7 +116,7 @@ func (s *Service) lockChain(ctx context.Context, tx pgx.Tx, ws string) error {
 	}
 	q := sqlc.New(tx)
 	if _, err := q.EnsureChainHead(ctx, sqlc.EnsureChainHeadParams{
-		WorkspaceID: ws, LastHash: make([]byte, audit.HashSize),
+		WorkspaceID: ws, LastHash: make([]byte, sha256.Size),
 	}); err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return newError(httpStatusInternal, "chain_head", "初始化审计链头失败: "+err.Error())
 	}
@@ -135,7 +137,7 @@ func (s *Service) appendAudit(
 	if sub.ActorType == "" {
 		return 0, errUnauthenticated()
 	}
-	seq, _, err := s.spine.AppendTx(ctx, tx, audit.Input{
+	ev, err := s.chain.Append(ctx, tx, audit.AppendInput{
 		WorkspaceID: ws,
 		ActorType:   sub.ActorType,
 		ActorID:     sub.ActorID,
@@ -145,9 +147,11 @@ func (s *Service) appendAudit(
 		RunID:       runID,
 		Reason:      reason,
 		Payload:     payload,
-		At:          s.now(),
 	})
-	return seq, err
+	if err != nil {
+		return 0, newError(httpStatusInternal, "append_audit", err.Error())
+	}
+	return ev.Seq, nil
 }
 
 // authorize 走授权入口；拒绝即 403，判定出错即 500（不静默放行）。

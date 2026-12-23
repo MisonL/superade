@@ -13,15 +13,19 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/superade/superade/internal/audit"
+	"github.com/superade/superade/internal/authz"
 	"github.com/superade/superade/internal/config"
+	"github.com/superade/superade/internal/crypto"
 	"github.com/superade/superade/internal/handler"
+	"github.com/superade/superade/internal/identity"
+	"github.com/superade/superade/internal/keystore"
 	"github.com/superade/superade/internal/service"
 	"github.com/superade/superade/internal/store"
 )
 
-// newRouter 组装健康探针与领域 API。svc 为 nil 时只服务探针
-// （没配数据库也能做容器就绪检查），但 /api/v1 会显式 503 而不是假装可用。
-func newRouter(db *pgxpool.Pool, svc *service.Service) *http.ServeMux {
+// newRouter 组装健康探针与业务 API。db 为空时只服务探针（没配数据库也能做
+// 容器就绪检查），此时 /api/v1 除 ping 外没有路由，ServeMux 自然回 404。
+func newRouter(db *pgxpool.Pool, keys *keystore.Store) (*http.ServeMux, error) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		if db == nil {
@@ -41,38 +45,75 @@ func newRouter(db *pgxpool.Pool, svc *service.Service) *http.ServeMux {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"ok":true,"service":"superade-server"}`))
 	})
-	if svc != nil {
-		mux.Handle("/api/v1/", handler.New(svc, resolverFor()).Routes())
-		return mux
+	if db != nil {
+		if keys == nil {
+			return nil, errors.New("server: keystore required when database is configured")
+		}
+		if err := mountAPI(mux, db, keys); err != nil {
+			return nil, err
+		}
 	}
-	mux.HandleFunc("/api/v1/", func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusServiceUnavailable)
-		_, _ = w.Write([]byte(`{"error":{"code":"domain_api_disabled","message":"未配置数据库或审计链密钥，领域 API 未启用"}}`))
-	})
-	return mux
+	return mux, nil
 }
 
-// resolverFor 决定身份来源：默认不信任任何请求头（全量 401），
-// 只有显式打开 SUPERADE_DEV_TRUST_HEADERS 才启用开发用 header resolver。
-func resolverFor() handler.Resolver {
-	if os.Getenv("SUPERADE_DEV_TRUST_HEADERS") == "1" {
-		log.Printf("WARN: 身份来自请求头（SUPERADE_DEV_TRUST_HEADERS=1）；生产环境请改用 MISON-9 的 JWT 鉴权")
-		return handler.HeaderResolver{}
+// mountAPI 装配 M4-C（身份/授权/human_override）与 MISON-8（issue/run 领域服务）：
+// 两边共用同一把链密钥（keystore chain）、同一个 Gate 与同一个 Handler。
+func mountAPI(mux *http.ServeMux, db *pgxpool.Pool, keys *keystore.Store) error {
+	jwtKey, err := keys.Key(keystore.KeyJWT)
+	if err != nil {
+		return err
 	}
+	chainKey, err := keys.Key(keystore.KeyChain)
+	if err != nil {
+		return err
+	}
+	dataKey, err := keys.Key(keystore.KeyData)
+	if err != nil {
+		return err
+	}
+	iss, err := identity.NewTokenIssuer(jwtKey)
+	if err != nil {
+		return err
+	}
+	env, err := crypto.NewEnvelope(dataKey, 1)
+	if err != nil {
+		return err
+	}
+	appender := &audit.Appender{Key: chainKey}
+	idsvc, err := identity.NewService(identity.Deps{Pool: db, Issuer: iss, Envelope: env, Chain: appender})
+	if err != nil {
+		return err
+	}
+	gate := authz.RBAC{}
+	override, err := service.NewOverride(db, gate, appender)
+	if err != nil {
+		return err
+	}
+	domain, err := service.New(db, appender, service.Options{})
+	if err != nil {
+		return err
+	}
+	h, err := handler.New(handler.Deps{
+		Identity: idsvc, Issuer: iss, Gate: gate, Override: override,
+		Domain: domain, Log: log.Default(),
+	})
+	if err != nil {
+		return err
+	}
+	h.Register(mux)
 	return nil
 }
 
 func main() {
 	cfg, err := config.Load()
 	if err != nil {
-		// 无数据库/无链密钥时仍可跑健康探针，但领域 API 明确关闭（见 newRouter）。
+		// 无数据库时仍可跑健康探针；有库必须有 keystore，见 newRouter。
 		log.Printf("config: %v (running health-only server; /api/v1 disabled)", err)
 		cfg = config.Config{HTTPAddr: envOr("SUPERADE_HTTP_ADDR", ":8080")}
 	}
 
 	var db *pgxpool.Pool
-	var svc *service.Service
+	var keys *keystore.Store
 	if cfg.DatabaseURL != "" {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		db, err = store.Open(ctx, cfg.DatabaseURL)
@@ -82,18 +123,17 @@ func main() {
 		}
 		defer db.Close()
 		log.Printf("database connected")
-
-		spine, err := audit.NewSpine(cfg.AuditChainKey)
+		keys, err = cfg.LoadKeys()
 		if err != nil {
-			log.Fatalf("server: audit spine: %v", err)
-		}
-		svc, err = service.New(db, spine, service.Options{})
-		if err != nil {
-			log.Fatalf("server: service: %v", err)
+			log.Fatalf("server: keystore: %v", err)
 		}
 	}
 
-	srv := &http.Server{Addr: cfg.HTTPAddr, Handler: newRouter(db, svc), ReadHeaderTimeout: 5 * time.Second}
+	router, err := newRouter(db, keys)
+	if err != nil {
+		log.Fatalf("server: routes: %v", err)
+	}
+	srv := &http.Server{Addr: cfg.HTTPAddr, Handler: router, ReadHeaderTimeout: 5 * time.Second}
 	go func() {
 		log.Printf("server listening on %s", cfg.HTTPAddr)
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {

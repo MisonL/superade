@@ -88,24 +88,21 @@ func newHarness(t *testing.T) *harness {
 	h := &harness{
 		t: t, pool: pool, q: sqlc.New(pool),
 		clock: &fakeClock{t: time.Now().UTC().Truncate(time.Microsecond)},
-		user:  authz.Subject{ActorType: string(domain.ActorUser), ActorID: "user-1"},
+		user:  authz.Subject{ActorType: string(domain.ActorUser), ActorID: "user-1", ExplicitRole: "owner"},
 		admin: authz.Subject{ActorType: string(domain.ActorUser), ActorID: "user-admin", IsAdmin: true, IsOwner: true},
 	}
 	h.svc = h.service(nil)
 	h.bootstrap()
 	h.agent1 = authz.Subject{ActorType: string(domain.ActorAgent), ActorID: "agent-1", WorkspaceID: h.ws}
 	h.agent2 = authz.Subject{ActorType: string(domain.ActorAgent), ActorID: "agent-2", WorkspaceID: h.ws}
-	h.unknown = authz.Subject{ActorType: string(domain.ActorUser), ActorID: "user-1", WorkspaceID: "ws_not_exist"}
+	h.unknown = authz.Subject{ActorType: string(domain.ActorUser), ActorID: "user-1",
+		WorkspaceID: "ws_not_exist", ExplicitRole: "owner"}
 	return h
 }
 
 // service 复用同一连接池换一套依赖（可控时钟 / 自定义 verifier）。
 func (h *harness) service(verifier EvidenceVerifier) *Service {
-	spine, err := audit.NewSpine([]byte(testChainKey))
-	if err != nil {
-		h.t.Fatalf("spine: %v", err)
-	}
-	svc, err := New(h.pool, spine, Options{
+	svc, err := New(h.pool, h.appender(), Options{
 		Verifier: verifier,
 		LeaseTTL: 45 * time.Second,
 		Now:      h.clock.Now,
@@ -239,43 +236,45 @@ func (h *harness) done(sub authz.Subject, runID string, epoch *int64, ev *Eviden
 }
 
 // events 读回整条链并校验（哈希 + prev_hash 衔接），失败即 fatal。
-func (h *harness) events(ws string) []audit.StoredEvent {
+func (h *harness) appender() *audit.Appender {
 	h.t.Helper()
-	events := h.readEvents(ws)
-	s, err := audit.NewSpine([]byte(testChainKey))
-	if err != nil {
-		h.t.Fatal(err)
-	}
-	if err := s.VerifyStored(make([]byte, audit.HashSize), 0, events); err != nil {
-		h.t.Fatalf("chain verify failed: %v", err)
-	}
-	return events
+	return &audit.Appender{Key: []byte(testChainKey)}
 }
 
-func (h *harness) readEvents(ws string) []audit.StoredEvent {
+// events 读回该空间的审计链（顺带全量校验：链断了直接让测试失败）。
+func (h *harness) events(ws string) []sqlc.Event {
 	h.t.Helper()
-	s, err := audit.NewSpine([]byte(testChainKey))
+	h.verifyChain(ws)
+	return h.readEvents(ws)
+}
+
+func (h *harness) verifyChain(ws string) {
+	h.t.Helper()
+	n, err := h.appender().VerifyWorkspace(context.Background(), h.q, ws, 0, 0)
 	if err != nil {
-		h.t.Fatal(err)
+		h.t.Fatalf("chain verify failed (%d events checked): %v", n, err)
 	}
-	ctx := context.Background()
-	tx, err := h.pool.Begin(ctx)
-	if err != nil {
-		h.t.Fatal(err)
-	}
-	defer tx.Rollback(context.Background()) //nolint:errcheck
-	events, err := s.VerifyTx(ctx, tx, ws, 0, 1000)
+}
+
+// verifyChainErr 给负向用例用：篡改后校验必须返回错误（而不是让测试直接 fatal）。
+func (h *harness) verifyChainErr(ws string) error {
+	_, err := h.appender().VerifyWorkspace(context.Background(), h.q, ws, 0, 0)
+	return err
+}
+
+func (h *harness) readEvents(ws string) []sqlc.Event {
+	h.t.Helper()
+	rows, err := h.q.ListAuditEvents(context.Background(), sqlc.ListAuditEventsParams{
+		WorkspaceID: ws, Seq: 0, Limit: 5000,
+	})
 	if err != nil {
 		h.t.Fatalf("read events: %v", err)
 	}
-	if err := tx.Commit(ctx); err != nil {
-		h.t.Fatal(err)
-	}
-	return events
+	return rows
 }
 
 // verbs 把链里的事件 verb 按顺序取出来，便于断言"每次写都留了痕"。
-func verbs(events []audit.StoredEvent) []string {
+func verbs(events []sqlc.Event) []string {
 	out := make([]string, 0, len(events))
 	for _, e := range events {
 		out = append(out, e.Verb)

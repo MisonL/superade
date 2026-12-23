@@ -45,6 +45,16 @@ type AuditCheckpoint struct {
 	AnchoredAt  time.Time `json:"anchored_at"`
 }
 
+type AuthSession struct {
+	ID        string     `json:"id"`
+	UserID    string     `json:"user_id"`
+	Family    string     `json:"family"`
+	TokenHash []byte     `json:"token_hash"`
+	CreatedAt time.Time  `json:"created_at"`
+	ExpiresAt time.Time  `json:"expires_at"`
+	RevokedAt *time.Time `json:"revoked_at"`
+}
+
 type Blocker struct {
 	WorkspaceID string `json:"workspace_id"`
 	IssueID     string `json:"issue_id"`
@@ -149,13 +159,15 @@ type Integration struct {
 }
 
 type Invitation struct {
-	ID          string    `json:"id"`
-	WorkspaceID string    `json:"workspace_id"`
-	Email       string    `json:"email"`
-	Role        string    `json:"role"`
-	Token       string    `json:"token"`
-	Status      string    `json:"status"`
-	CreatedAt   time.Time `json:"created_at"`
+	ID          string     `json:"id"`
+	WorkspaceID string     `json:"workspace_id"`
+	Email       string     `json:"email"`
+	Role        string     `json:"role"`
+	Token       string     `json:"token"`
+	Status      string     `json:"status"`
+	CreatedAt   time.Time  `json:"created_at"`
+	InvitedBy   *string    `json:"invited_by"`
+	ExpiresAt   *time.Time `json:"expires_at"`
 }
 
 type Issue struct {

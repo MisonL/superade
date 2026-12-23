@@ -19,15 +19,23 @@ Phase 1 进行中。已落地：核心领域模型、授权入口、事件脊柱
 - **租约与 fencing**：占用态的 agent 写入必须带 `lease_epoch`（TTL 45s，`/runs/{id}/lease/renew` 续租），
   旧代次一律 409 `fenced`；过期租约由 `POST /api/v1/runs/recover-expired` 按状态机回收
   （`claimed|preparing -> queued`、`working|interrupted -> orphaned`、`cancelling -> cancelled`）。
-- **审计脊柱**：每次写都在同一事务里追加事件并校验链（`hash = HMAC-SHA256(chain_key, canonical_RFC8785(...))`），
-  以 workspace 的 `chain_head` 行锁串行化 —— 它同时保证 `issue.number` 不发号重复。
+- **审计脊柱**：每次写都在同一事务里追加事件（`hash = HMAC-SHA256(chain_key, prev_hash || 事件 JSON)`，
+  payload 先过 `jsonb::text` 规范化，保证写侧与读回侧字节一致），并以 workspace 的 `chain_head` 行锁
+  串行化 —— 它同时保证 `issue.number` 不发号重复。
 - **评论触发**：意图（`assign`/`steer`/`block`/`wake`/`notify`/`pass_on`…）在服务端映射成动作，
   结果落 `trigger_outcome`（`queued`/`coalesced`/`deferred`/`blocked`/`steered`/`passed_on`），与评论同事务。
 
-启动 server 需要 `SUPERADE_AUDIT_CHAIN_KEY`（无默认值，缺了拒绝启动而不是用公开密钥把链做成摆设）；
-本地想先用请求头冒充身份跑通链路，另设 `SUPERADE_DEV_TRUST_HEADERS=1`（生产留空，默认一律 401）。
+身份与作用域沿用 M4-C：`Authorization: Bearer <JWT>` + `X-Workspace-ID`，判定统一走 `authz.RBAC`
+（`done`/`merge`/`review`/`delete` 在矩阵里就是 user-only）；成功体 `{"data":...}`，错误体
+`{"error":{code,message,details}}`。空间的创建/列举仍走 identity 路由（它会同时写 membership），
+领域侧只保留 `PATCH`/`DELETE /workspaces/{id}`，避免出现"建了空间却没人是成员"。
+issue 状态目录惰性补齐，因此不管空间是谁建的都能直接建需求。
 
-    SUPERADE_DATABASE_URL=... SUPERADE_AUDIT_CHAIN_KEY=$(openssl rand -hex 32) make run-server
+server 需要 keystore 的三把密钥（`SUPERADE_KEY_FILE` 或 `SUPERADE_KEY_JWT/CHAIN/DATA`）：配了数据库
+却缺 `chain` 密钥时拒绝启动，而不是用一把公开默认密钥把审计链做成摆设。
+
+    SUPERADE_DATABASE_URL=... SUPERADE_KEY_FILE=./data/master.key make run-server
+    scripts/first-run.sh   # 首启引导：建 owner 与个人空间
 
 集成测试（迁移往返 + 状态机/租约/审计链落库 + REST 契约）需要 PostgreSQL 17：
 

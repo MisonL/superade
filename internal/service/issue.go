@@ -340,6 +340,11 @@ func (s *Service) ListIssueStatuses(ctx context.Context, sub authz.Subject) ([]s
 }
 
 func checkIssueStatus(ctx context.Context, q *sqlc.Queries, ws, status string, sub authz.Subject) error {
+	// 状态目录可能还没铺（空间由 identity 侧创建）：先幂等补齐再判定，
+	// 否则第一个建需求的请求会因为目录缺失被误判成 unknown_status。
+	if err := ensureIssueStatuses(ctx, q, ws); err != nil {
+		return err
+	}
 	st, err := q.GetIssueStatus(ctx, sqlc.GetIssueStatusParams{WorkspaceID: ws, Key: status})
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {

@@ -701,6 +701,54 @@ func (q *Queries) RenewLease(ctx context.Context, arg RenewLeaseParams) (Lease, 
 	return i, err
 }
 
+const setRunEvidenceOverride = `-- name: SetRunEvidenceOverride :one
+UPDATE run
+SET evidence_verified_by = 'human_override',
+    evidence_head_sha = COALESCE($3, evidence_head_sha),
+    updated_at = now()
+WHERE workspace_id = $1 AND id = $2
+RETURNING id, workspace_id, issue_id, agent_id, unit_id, state, attempt, head_sha, ci_mode, evidence_verified_by, evidence_head_sha, review_requested_at, idempotency_key, created_at, updated_at, runtime_id, trigger_comment_id, max_attempts, last_error_code, defer_reason, next_attempt_at, scheduled_at, evidence, started_at, ended_at
+`
+
+type SetRunEvidenceOverrideParams struct {
+	WorkspaceID     string  `json:"workspace_id"`
+	ID              string  `json:"id"`
+	EvidenceHeadSha *string `json:"evidence_head_sha"`
+}
+
+func (q *Queries) SetRunEvidenceOverride(ctx context.Context, arg SetRunEvidenceOverrideParams) (Run, error) {
+	row := q.db.QueryRow(ctx, setRunEvidenceOverride, arg.WorkspaceID, arg.ID, arg.EvidenceHeadSha)
+	var i Run
+	err := row.Scan(
+		&i.ID,
+		&i.WorkspaceID,
+		&i.IssueID,
+		&i.AgentID,
+		&i.UnitID,
+		&i.State,
+		&i.Attempt,
+		&i.HeadSha,
+		&i.CiMode,
+		&i.EvidenceVerifiedBy,
+		&i.EvidenceHeadSha,
+		&i.ReviewRequestedAt,
+		&i.IdempotencyKey,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+		&i.RuntimeID,
+		&i.TriggerCommentID,
+		&i.MaxAttempts,
+		&i.LastErrorCode,
+		&i.DeferReason,
+		&i.NextAttemptAt,
+		&i.ScheduledAt,
+		&i.Evidence,
+		&i.StartedAt,
+		&i.EndedAt,
+	)
+	return i, err
+}
+
 const transitionRunState = `-- name: TransitionRunState :one
 UPDATE run
 SET state = $4,

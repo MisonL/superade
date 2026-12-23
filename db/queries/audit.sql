@@ -32,3 +32,6 @@ LIMIT $3;
 
 -- name: GetChainHead :one
 SELECT * FROM chain_head WHERE workspace_id = $1;
+
+-- name: CanonicalJSON :one
+SELECT ($1::jsonb)::text AS canonical;

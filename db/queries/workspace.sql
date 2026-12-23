@@ -1,8 +1,10 @@
 -- workspace / project 的领域查询（均带 workspace_id，MISON-8）。
 
 -- name: CreateWorkspace :one
+-- settings 走 narg + COALESCE：调用方不传（身份侧建空间就是这么调的）时落库取默认 {}，
+-- 而不是把 Go 的 nil 当 JSON null 写进去撞 NOT NULL。
 INSERT INTO workspace (id, slug, display_name, settings)
-VALUES ($1, $2, $3, $4)
+VALUES ($1, $2, $3, COALESCE(sqlc.narg('settings')::jsonb, '{}'::jsonb))
 RETURNING *;
 
 -- name: GetWorkspace :one

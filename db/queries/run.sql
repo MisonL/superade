@@ -137,3 +137,11 @@ FOR UPDATE OF l;
 
 -- name: NextRunEventSeq :one
 SELECT COALESCE(MAX(seq), 0) + 1 FROM run_event WHERE run_id = $1;
+
+-- name: SetRunEvidenceOverride :one
+UPDATE run
+SET evidence_verified_by = 'human_override',
+    evidence_head_sha = COALESCE($3, evidence_head_sha),
+    updated_at = now()
+WHERE workspace_id = $1 AND id = $2
+RETURNING *;

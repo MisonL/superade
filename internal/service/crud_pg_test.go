@@ -4,7 +4,6 @@ import (
 	"context"
 	"testing"
 
-	"github.com/superade/superade/internal/audit"
 	"github.com/superade/superade/internal/authz"
 	"github.com/superade/superade/internal/domain"
 )
@@ -165,9 +164,7 @@ func TestAuditChainDetectsTamper(t *testing.T) {
 		`UPDATE event SET actor_id = 'attacker' WHERE workspace_id = $1 AND seq = 2`, h.ws); err != nil {
 		t.Fatalf("tamper: %v", err)
 	}
-	events := h.readEvents(h.ws)
-	spine := mustSpine(t)
-	if err := spine.VerifyStored(make([]byte, 32), 0, events); err == nil {
+	if err := h.verifyChainErr(h.ws); err == nil {
 		t.Fatal("tampered chain must fail verification")
 	}
 }
@@ -201,13 +198,8 @@ func TestAuditChainPerWorkspace(t *testing.T) {
 			t.Fatalf("ws2 chain should start with its own creation: %+v", e)
 		}
 	}
-	spine := mustSpine(t)
-	if err := spine.VerifyStored(make([]byte, 32), 0, e1); err != nil {
-		t.Fatalf("chain 1: %v", err)
-	}
-	if err := spine.VerifyStored(make([]byte, 32), 0, e2); err != nil {
-		t.Fatalf("chain 2: %v", err)
-	}
+	h.verifyChain(h.ws)
+	h.verifyChain(ws2.ID)
 }
 
 // TestCrossWorkspaceIsolation 覆盖"无法跨 workspace 读取"。
@@ -239,11 +231,3 @@ func TestCrossWorkspaceIsolation(t *testing.T) {
 }
 
 // mustSpine 用同一把测试密钥重建校验器（校验只读，不需要链头锁）。
-func mustSpine(t *testing.T) *audit.Spine {
-	t.Helper()
-	s, err := audit.NewSpine([]byte(testChainKey))
-	if err != nil {
-		t.Fatal(err)
-	}
-	return s
-}

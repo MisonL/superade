@@ -67,6 +67,17 @@ func (q *Queries) AppendAuditEvent(ctx context.Context, arg AppendAuditEventPara
 	return i, err
 }
 
+const canonicalJSON = `-- name: CanonicalJSON :one
+SELECT ($1::jsonb)::text AS canonical
+`
+
+func (q *Queries) CanonicalJSON(ctx context.Context, dollar_1 []byte) (string, error) {
+	row := q.db.QueryRow(ctx, canonicalJSON, dollar_1)
+	var canonical string
+	err := row.Scan(&canonical)
+	return canonical, err
+}
+
 const ensureChainHead = `-- name: EnsureChainHead :one
 
 INSERT INTO chain_head (workspace_id, last_seq, last_hash)

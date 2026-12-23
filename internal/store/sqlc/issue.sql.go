@@ -162,10 +162,10 @@ func (q *Queries) CreateIssue(ctx context.Context, arg CreateIssueParams) (Issue
 	return i, err
 }
 
-const createIssueStatus = `-- name: CreateIssueStatus :one
+const createIssueStatus = `-- name: CreateIssueStatus :exec
 INSERT INTO issue_status (id, workspace_id, key, name, category)
 VALUES ($1, $2, $3, $4, $5)
-RETURNING id, workspace_id, key, name, category
+ON CONFLICT (workspace_id, key) DO NOTHING
 `
 
 type CreateIssueStatusParams struct {
@@ -176,23 +176,17 @@ type CreateIssueStatusParams struct {
 	Category    string `json:"category"`
 }
 
-func (q *Queries) CreateIssueStatus(ctx context.Context, arg CreateIssueStatusParams) (IssueStatus, error) {
-	row := q.db.QueryRow(ctx, createIssueStatus,
+// 幂等铺默认状态集：workspace 可能由 M4-C 的 identity 建（它不知道 issue_status 目录），
+// 也可能由领域侧建，所以 seeding 必须能重复执行且并发安全。
+func (q *Queries) CreateIssueStatus(ctx context.Context, arg CreateIssueStatusParams) error {
+	_, err := q.db.Exec(ctx, createIssueStatus,
 		arg.ID,
 		arg.WorkspaceID,
 		arg.Key,
 		arg.Name,
 		arg.Category,
 	)
-	var i IssueStatus
-	err := row.Scan(
-		&i.ID,
-		&i.WorkspaceID,
-		&i.Key,
-		&i.Name,
-		&i.Category,
-	)
-	return i, err
+	return err
 }
 
 const createReviewDecision = `-- name: CreateReviewDecision :one

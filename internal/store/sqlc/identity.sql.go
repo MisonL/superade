@@ -7,20 +7,101 @@ package sqlc
 
 import (
 	"context"
+	"time"
 )
 
+const acceptInvitationCAS = `-- name: AcceptInvitationCAS :one
+UPDATE invitation SET status = 'accepted'
+WHERE token = $1 AND status = 'pending'
+  AND (expires_at IS NULL OR expires_at > now())
+RETURNING id, workspace_id, email, role, token, status, created_at, invited_by, expires_at
+`
+
+func (q *Queries) AcceptInvitationCAS(ctx context.Context, token string) (Invitation, error) {
+	row := q.db.QueryRow(ctx, acceptInvitationCAS, token)
+	var i Invitation
+	err := row.Scan(
+		&i.ID,
+		&i.WorkspaceID,
+		&i.Email,
+		&i.Role,
+		&i.Token,
+		&i.Status,
+		&i.CreatedAt,
+		&i.InvitedBy,
+		&i.ExpiresAt,
+	)
+	return i, err
+}
+
+const countOwners = `-- name: CountOwners :one
+SELECT count(*) FROM membership
+WHERE workspace_id = $1 AND role = 'owner'
+`
+
+func (q *Queries) CountOwners(ctx context.Context, workspaceID string) (int64, error) {
+	row := q.db.QueryRow(ctx, countOwners, workspaceID)
+	var count int64
+	err := row.Scan(&count)
+	return count, err
+}
+
+const countUsers = `-- name: CountUsers :one
+SELECT count(*) FROM users
+`
+
+func (q *Queries) CountUsers(ctx context.Context) (int64, error) {
+	row := q.db.QueryRow(ctx, countUsers)
+	var count int64
+	err := row.Scan(&count)
+	return count, err
+}
+
+const createCredential = `-- name: CreateCredential :one
+INSERT INTO credential (id, user_id, kind, secret_id)
+VALUES ($1, $2, $3, $4)
+RETURNING id, user_id, kind, secret_id, created_at
+`
+
+type CreateCredentialParams struct {
+	ID       string  `json:"id"`
+	UserID   string  `json:"user_id"`
+	Kind     string  `json:"kind"`
+	SecretID *string `json:"secret_id"`
+}
+
+func (q *Queries) CreateCredential(ctx context.Context, arg CreateCredentialParams) (Credential, error) {
+	row := q.db.QueryRow(ctx, createCredential,
+		arg.ID,
+		arg.UserID,
+		arg.Kind,
+		arg.SecretID,
+	)
+	var i Credential
+	err := row.Scan(
+		&i.ID,
+		&i.UserID,
+		&i.Kind,
+		&i.SecretID,
+		&i.CreatedAt,
+	)
+	return i, err
+}
+
 const createInvitation = `-- name: CreateInvitation :one
-INSERT INTO invitation (id, workspace_id, email, role, token)
-VALUES ($1, $2, $3, $4, $5)
-RETURNING id, workspace_id, email, role, token, status, created_at
+INSERT INTO invitation (id, workspace_id, email, role, token, invited_by, expires_at)
+VALUES ($1, $2, $3, $4, $5, $6, $7)
+RETURNING id, workspace_id, email, role, token, status, created_at, invited_by, expires_at
 `
 
 type CreateInvitationParams struct {
-	ID          string `json:"id"`
-	WorkspaceID string `json:"workspace_id"`
-	Email       string `json:"email"`
-	Role        string `json:"role"`
-	Token       string `json:"token"`
+	ID          string     `json:"id"`
+	WorkspaceID string     `json:"workspace_id"`
+	Email       string     `json:"email"`
+	Role        string     `json:"role"`
+	Token       string     `json:"token"`
+	InvitedBy   *string    `json:"invited_by"`
+	ExpiresAt   *time.Time `json:"expires_at"`
 }
 
 func (q *Queries) CreateInvitation(ctx context.Context, arg CreateInvitationParams) (Invitation, error) {
@@ -30,6 +111,8 @@ func (q *Queries) CreateInvitation(ctx context.Context, arg CreateInvitationPara
 		arg.Email,
 		arg.Role,
 		arg.Token,
+		arg.InvitedBy,
+		arg.ExpiresAt,
 	)
 	var i Invitation
 	err := row.Scan(
@@ -40,6 +123,8 @@ func (q *Queries) CreateInvitation(ctx context.Context, arg CreateInvitationPara
 		&i.Token,
 		&i.Status,
 		&i.CreatedAt,
+		&i.InvitedBy,
+		&i.ExpiresAt,
 	)
 	return i, err
 }
@@ -99,8 +184,79 @@ func (q *Queries) CreateUser(ctx context.Context, arg CreateUserParams) (User, e
 	return i, err
 }
 
+const createUserIfAbsent = `-- name: CreateUserIfAbsent :one
+INSERT INTO users (id, email, name)
+VALUES ($1, $2, $3)
+ON CONFLICT (email) DO NOTHING
+RETURNING id, email, name, created_at
+`
+
+type CreateUserIfAbsentParams struct {
+	ID    string `json:"id"`
+	Email string `json:"email"`
+	Name  string `json:"name"`
+}
+
+func (q *Queries) CreateUserIfAbsent(ctx context.Context, arg CreateUserIfAbsentParams) (User, error) {
+	row := q.db.QueryRow(ctx, createUserIfAbsent, arg.ID, arg.Email, arg.Name)
+	var i User
+	err := row.Scan(
+		&i.ID,
+		&i.Email,
+		&i.Name,
+		&i.CreatedAt,
+	)
+	return i, err
+}
+
+const deleteMembership = `-- name: DeleteMembership :one
+DELETE FROM membership
+WHERE workspace_id = $1 AND user_id = $2
+RETURNING id
+`
+
+type DeleteMembershipParams struct {
+	WorkspaceID string `json:"workspace_id"`
+	UserID      string `json:"user_id"`
+}
+
+func (q *Queries) DeleteMembership(ctx context.Context, arg DeleteMembershipParams) (string, error) {
+	row := q.db.QueryRow(ctx, deleteMembership, arg.WorkspaceID, arg.UserID)
+	var id string
+	err := row.Scan(&id)
+	return id, err
+}
+
+const getAgentInWorkspace = `-- name: GetAgentInWorkspace :one
+SELECT id, workspace_id, name, runtime_id, model, instructions, visibility, invoke_acl, created_at, deleted_at FROM agent
+WHERE id = $1 AND workspace_id = $2 AND deleted_at IS NULL
+`
+
+type GetAgentInWorkspaceParams struct {
+	ID          string `json:"id"`
+	WorkspaceID string `json:"workspace_id"`
+}
+
+func (q *Queries) GetAgentInWorkspace(ctx context.Context, arg GetAgentInWorkspaceParams) (Agent, error) {
+	row := q.db.QueryRow(ctx, getAgentInWorkspace, arg.ID, arg.WorkspaceID)
+	var i Agent
+	err := row.Scan(
+		&i.ID,
+		&i.WorkspaceID,
+		&i.Name,
+		&i.RuntimeID,
+		&i.Model,
+		&i.Instructions,
+		&i.Visibility,
+		&i.InvokeAcl,
+		&i.CreatedAt,
+		&i.DeletedAt,
+	)
+	return i, err
+}
+
 const getInvitationByToken = `-- name: GetInvitationByToken :one
-SELECT id, workspace_id, email, role, token, status, created_at FROM invitation WHERE token = $1
+SELECT id, workspace_id, email, role, token, status, created_at, invited_by, expires_at FROM invitation WHERE token = $1
 `
 
 func (q *Queries) GetInvitationByToken(ctx context.Context, token string) (Invitation, error) {
@@ -114,6 +270,8 @@ func (q *Queries) GetInvitationByToken(ctx context.Context, token string) (Invit
 		&i.Token,
 		&i.Status,
 		&i.CreatedAt,
+		&i.InvitedBy,
+		&i.ExpiresAt,
 	)
 	return i, err
 }
@@ -136,6 +294,50 @@ func (q *Queries) GetMembership(ctx context.Context, arg GetMembershipParams) (M
 		&i.WorkspaceID,
 		&i.UserID,
 		&i.Role,
+		&i.CreatedAt,
+	)
+	return i, err
+}
+
+const getMembershipForUpdate = `-- name: GetMembershipForUpdate :one
+SELECT id, workspace_id, user_id, role, created_at FROM membership
+WHERE workspace_id = $1 AND user_id = $2
+FOR UPDATE
+`
+
+type GetMembershipForUpdateParams struct {
+	WorkspaceID string `json:"workspace_id"`
+	UserID      string `json:"user_id"`
+}
+
+func (q *Queries) GetMembershipForUpdate(ctx context.Context, arg GetMembershipForUpdateParams) (Membership, error) {
+	row := q.db.QueryRow(ctx, getMembershipForUpdate, arg.WorkspaceID, arg.UserID)
+	var i Membership
+	err := row.Scan(
+		&i.ID,
+		&i.WorkspaceID,
+		&i.UserID,
+		&i.Role,
+		&i.CreatedAt,
+	)
+	return i, err
+}
+
+const getPasswordCredential = `-- name: GetPasswordCredential :one
+SELECT id, user_id, kind, secret_id, created_at FROM credential
+WHERE user_id = $1 AND kind = 'password'
+ORDER BY created_at DESC
+LIMIT 1
+`
+
+func (q *Queries) GetPasswordCredential(ctx context.Context, userID string) (Credential, error) {
+	row := q.db.QueryRow(ctx, getPasswordCredential, userID)
+	var i Credential
+	err := row.Scan(
+		&i.ID,
+		&i.UserID,
+		&i.Kind,
+		&i.SecretID,
 		&i.CreatedAt,
 	)
 	return i, err
@@ -173,6 +375,38 @@ func (q *Queries) GetUserByEmail(ctx context.Context, email string) (User, error
 	return i, err
 }
 
+const listMembershipsByUser = `-- name: ListMembershipsByUser :many
+SELECT id, workspace_id, user_id, role, created_at FROM membership
+WHERE user_id = $1
+ORDER BY created_at
+`
+
+func (q *Queries) ListMembershipsByUser(ctx context.Context, userID string) ([]Membership, error) {
+	rows, err := q.db.Query(ctx, listMembershipsByUser, userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []Membership{}
+	for rows.Next() {
+		var i Membership
+		if err := rows.Scan(
+			&i.ID,
+			&i.WorkspaceID,
+			&i.UserID,
+			&i.Role,
+			&i.CreatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listMembershipsByWorkspace = `-- name: ListMembershipsByWorkspace :many
 SELECT id, workspace_id, user_id, role, created_at FROM membership
 WHERE workspace_id = $1
@@ -205,11 +439,94 @@ func (q *Queries) ListMembershipsByWorkspace(ctx context.Context, workspaceID st
 	return items, nil
 }
 
+const listPendingInvitations = `-- name: ListPendingInvitations :many
+SELECT id, workspace_id, email, role, token, status, created_at, invited_by, expires_at FROM invitation
+WHERE workspace_id = $1 AND status = 'pending'
+ORDER BY created_at
+`
+
+func (q *Queries) ListPendingInvitations(ctx context.Context, workspaceID string) ([]Invitation, error) {
+	rows, err := q.db.Query(ctx, listPendingInvitations, workspaceID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []Invitation{}
+	for rows.Next() {
+		var i Invitation
+		if err := rows.Scan(
+			&i.ID,
+			&i.WorkspaceID,
+			&i.Email,
+			&i.Role,
+			&i.Token,
+			&i.Status,
+			&i.CreatedAt,
+			&i.InvitedBy,
+			&i.ExpiresAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listReachPoliciesByAgent = `-- name: ListReachPoliciesByAgent :many
+SELECT id, workspace_id, agent_id, repo_id, env_scope, allow_commands, deny_commands FROM agent_reach_policy
+WHERE workspace_id = $1 AND agent_id = $2
+`
+
+type ListReachPoliciesByAgentParams struct {
+	WorkspaceID string `json:"workspace_id"`
+	AgentID     string `json:"agent_id"`
+}
+
+func (q *Queries) ListReachPoliciesByAgent(ctx context.Context, arg ListReachPoliciesByAgentParams) ([]AgentReachPolicy, error) {
+	rows, err := q.db.Query(ctx, listReachPoliciesByAgent, arg.WorkspaceID, arg.AgentID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []AgentReachPolicy{}
+	for rows.Next() {
+		var i AgentReachPolicy
+		if err := rows.Scan(
+			&i.ID,
+			&i.WorkspaceID,
+			&i.AgentID,
+			&i.RepoID,
+			&i.EnvScope,
+			&i.AllowCommands,
+			&i.DenyCommands,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const lockBootstrapAdvisory = `-- name: LockBootstrapAdvisory :exec
+SELECT pg_advisory_xact_lock(hashtext('superade_bootstrap'))
+`
+
+func (q *Queries) LockBootstrapAdvisory(ctx context.Context) error {
+	_, err := q.db.Exec(ctx, lockBootstrapAdvisory)
+	return err
+}
+
 const updateInvitationStatus = `-- name: UpdateInvitationStatus :one
 UPDATE invitation
 SET status = $2
 WHERE id = $1
-RETURNING id, workspace_id, email, role, token, status, created_at
+RETURNING id, workspace_id, email, role, token, status, created_at, invited_by, expires_at
 `
 
 type UpdateInvitationStatusParams struct {
@@ -227,6 +544,65 @@ func (q *Queries) UpdateInvitationStatus(ctx context.Context, arg UpdateInvitati
 		&i.Role,
 		&i.Token,
 		&i.Status,
+		&i.CreatedAt,
+		&i.InvitedBy,
+		&i.ExpiresAt,
+	)
+	return i, err
+}
+
+const updateMembershipRole = `-- name: UpdateMembershipRole :one
+UPDATE membership SET role = $3
+WHERE workspace_id = $1 AND user_id = $2
+RETURNING id, workspace_id, user_id, role, created_at
+`
+
+type UpdateMembershipRoleParams struct {
+	WorkspaceID string `json:"workspace_id"`
+	UserID      string `json:"user_id"`
+	Role        string `json:"role"`
+}
+
+func (q *Queries) UpdateMembershipRole(ctx context.Context, arg UpdateMembershipRoleParams) (Membership, error) {
+	row := q.db.QueryRow(ctx, updateMembershipRole, arg.WorkspaceID, arg.UserID, arg.Role)
+	var i Membership
+	err := row.Scan(
+		&i.ID,
+		&i.WorkspaceID,
+		&i.UserID,
+		&i.Role,
+		&i.CreatedAt,
+	)
+	return i, err
+}
+
+const upsertMembership = `-- name: UpsertMembership :one
+INSERT INTO membership (id, workspace_id, user_id, role)
+VALUES ($1, $2, $3, $4)
+ON CONFLICT (workspace_id, user_id) DO NOTHING
+RETURNING id, workspace_id, user_id, role, created_at
+`
+
+type UpsertMembershipParams struct {
+	ID          string `json:"id"`
+	WorkspaceID string `json:"workspace_id"`
+	UserID      string `json:"user_id"`
+	Role        string `json:"role"`
+}
+
+func (q *Queries) UpsertMembership(ctx context.Context, arg UpsertMembershipParams) (Membership, error) {
+	row := q.db.QueryRow(ctx, upsertMembership,
+		arg.ID,
+		arg.WorkspaceID,
+		arg.UserID,
+		arg.Role,
+	)
+	var i Membership
+	err := row.Scan(
+		&i.ID,
+		&i.WorkspaceID,
+		&i.UserID,
+		&i.Role,
 		&i.CreatedAt,
 	)
 	return i, err

@@ -70,12 +70,8 @@ func (s *Service) CreateWorkspace(ctx context.Context, sub authz.Subject, in Cre
 			}
 			return newError(httpStatusInternal, "create_workspace", "建 workspace 失败: "+err.Error())
 		}
-		for _, st := range defaultIssueStatuses {
-			if _, err := q.CreateIssueStatus(ctx, sqlc.CreateIssueStatusParams{
-				ID: ids.New(), WorkspaceID: ws.ID, Key: st.key, Name: st.name, Category: st.category,
-			}); err != nil {
-				return newError(httpStatusInternal, "seed_status", "铺默认状态集失败: "+err.Error())
-			}
+		if err := ensureIssueStatuses(ctx, q, ws.ID); err != nil {
+			return err
 		}
 		if _, err := s.appendAudit(ctx, tx, ws.ID, sub,
 			"workspace.create", "workspace", ws.ID, "", "",
@@ -89,6 +85,22 @@ func (s *Service) CreateWorkspace(ctx context.Context, sub authz.Subject, in Cre
 		return sqlc.Workspace{}, err
 	}
 	return out, nil
+}
+
+// ensureIssueStatuses 在调用方事务内铺默认状态目录（幂等）。
+//
+// 它是"每个空间都有一致的状态集"的兜底：空间的创建入口不止一个（M4-C 的 identity
+// 也会建空间），把 seeding 绑在某一个入口上就会漏。这是内部目录数据而非用户动作，
+// 因此不进审计链——业务写仍一律同事务留痕。
+func ensureIssueStatuses(ctx context.Context, q *sqlc.Queries, wsID string) error {
+	for _, st := range defaultIssueStatuses {
+		if err := q.CreateIssueStatus(ctx, sqlc.CreateIssueStatusParams{
+			ID: ids.New(), WorkspaceID: wsID, Key: st.key, Name: st.name, Category: st.category,
+		}); err != nil {
+			return newError(httpStatusInternal, "seed_status", "铺默认状态集失败: "+err.Error())
+		}
+	}
+	return nil
 }
 
 // GetWorkspace 读空间。作用域外的空间按不存在处理，不泄露存在性。

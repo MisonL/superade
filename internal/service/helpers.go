@@ -57,10 +57,3 @@ func optStrOr(v, fallback string) *string {
 	}
 	return optStr(v)
 }
-
-func derefStr(s *string) string {
-	if s == nil {
-		return ""
-	}
-	return *s
-}

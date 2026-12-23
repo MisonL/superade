@@ -7,11 +7,12 @@ import (
 
 // Subject 是被判定的调用者：actor 类型 + 身份 + 当前 workspace。
 type Subject struct {
-	ActorType   string // user | agent | system
-	ActorID     string
-	WorkspaceID string
-	IsAdmin     bool
-	IsOwner     bool // project owner（用于 human_override）
+	ActorType    string // user | agent | system
+	ActorID      string
+	WorkspaceID  string
+	IsAdmin      bool
+	IsOwner      bool   // project owner（用于 human_override）
+	ExplicitRole string // membership 角色原值（owner|admin|member|readonly），middleware 回源填充
 }
 
 // Action 是被判定的操作。

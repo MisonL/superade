@@ -130,10 +130,12 @@ SELECT * FROM review_decision
 WHERE workspace_id = $1 AND run_id = $2
 ORDER BY decided_at;
 
--- name: CreateIssueStatus :one
+-- name: CreateIssueStatus :exec
+-- 幂等铺默认状态集：workspace 可能由 M4-C 的 identity 建（它不知道 issue_status 目录），
+-- 也可能由领域侧建，所以 seeding 必须能重复执行且并发安全。
 INSERT INTO issue_status (id, workspace_id, key, name, category)
 VALUES ($1, $2, $3, $4, $5)
-RETURNING *;
+ON CONFLICT (workspace_id, key) DO NOTHING;
 
 -- name: GetIssueStatus :one
 SELECT * FROM issue_status
