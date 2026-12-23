@@ -1,0 +1,140 @@
+package authz
+
+import (
+	"context"
+	"fmt"
+)
+
+// 动作词汇表（SPEC-P1-03 §1/§6 端点级鉴权的收敛点）。新增动作必须在此登记，
+// 否则 Gate 默认拒绝（fail closed）。
+const (
+	VerbRead            = "read"
+	VerbWrite           = "write"
+	VerbCreate          = "create"
+	VerbUpdate          = "update"
+	VerbDelete          = "delete"
+	VerbInvite          = "invite"
+	VerbRoleManage      = "role.manage"
+	VerbMemberRemove    = "member.remove"
+	VerbWorkspaceCreate = "workspace.create"
+	VerbDone            = "done"
+	VerbMerge           = "merge"
+	VerbReview          = "review"
+	VerbOverride        = "override"
+	VerbAgentToken      = "agent.token_issue"
+	VerbInvoke          = "invoke"
+)
+
+// rolesFor 是 verb -> 允许的 membership 角色。
+// done/merge/review 额外要求 actor_type=user（见 ruleUserOnly），agent 即使持 token 也不行。
+var rolesFor = map[string]map[string]bool{
+	VerbRead:            {"owner": true, "admin": true, "member": true, "readonly": true},
+	VerbWrite:           {"owner": true, "admin": true, "member": true},
+	VerbCreate:          {"owner": true, "admin": true, "member": true},
+	VerbUpdate:          {"owner": true, "admin": true, "member": true},
+	VerbDelete:          {"owner": true, "admin": true},
+	VerbInvite:          {"owner": true, "admin": true},
+	VerbRoleManage:      {"owner": true, "admin": true},
+	VerbMemberRemove:    {"owner": true, "admin": true},
+	VerbWorkspaceCreate: {}, // 不看 membership；见 Decide 特殊分支
+	VerbDone:            {"owner": true, "admin": true, "member": true},
+	VerbMerge:           {"owner": true, "admin": true, "member": true},
+	VerbReview:          {"owner": true, "admin": true, "member": true},
+	VerbOverride:        {"owner": true, "admin": true},
+	VerbAgentToken:      {"owner": true, "admin": true},
+	VerbInvoke:          {"owner": true, "admin": true, "member": true},
+}
+
+// actorsFor 是 verb -> 允许的 actor 类型。缺省 = user/agent/system 均可（角色表继续收紧）。
+var actorsFor = map[string]map[string]bool{
+	VerbDone:            {"user": true},
+	VerbMerge:           {"user": true},
+	VerbReview:          {"user": true},
+	VerbOverride:        {"user": true},
+	VerbInvite:          {"user": true},
+	VerbRoleManage:      {"user": true},
+	VerbMemberRemove:    {"user": true},
+	VerbWorkspaceCreate: {"user": true},
+	VerbDelete:          {"user": true},
+	VerbAgentToken:      {"user": true},
+}
+
+// RBAC 是 M1 最小权限矩阵的 Gate 实现（ADR-014 §2：判定收口单一入口）。
+// P3 的 SSO/SCIM 只影响 Subject 的来源，不改这里的判定逻辑。
+type RBAC struct{}
+
+var _ Gate = RBAC{}
+
+// Decide 按「actor 类型 -> workspace 边界 -> 角色 -> 特例规则」四层判定。
+// 未知 verb 一律拒绝。
+func (RBAC) Decide(_ context.Context, s Subject, a Action) (Decision, error) {
+	if a.Verb == "" {
+		return Decision{}, fmt.Errorf("authz: empty verb")
+	}
+	allowedActors, known := actorsForDefault(a.Verb)
+	if !known {
+		return deny("unknown verb"), nil
+	}
+	if !allowedActors[s.ActorType] {
+		return deny("actor type " + s.ActorType + " not allowed for " + a.Verb), nil
+	}
+	if a.Verb == VerbWorkspaceCreate {
+		// 建 workspace 不依赖既有成员关系；登录用户即可（个人档多空间场景）。
+		return allow("workspace creator"), nil
+	}
+	// 多租户纵深防御：主体与目标 workspace 不一致直接拒。
+	if s.ActorType == "agent" && s.WorkspaceID == "" {
+		return deny("agent subject without workspace scope"), nil
+	}
+	if a.WorkspaceID != "" && s.WorkspaceID != a.WorkspaceID {
+		return deny("cross-workspace"), nil
+	}
+	roles := rolesFor[a.Verb]
+	if roles != nil && !roles[s.Role()] {
+		return deny("role " + s.Role() + " insufficient for " + a.Verb), nil
+	}
+	switch a.Verb {
+	case VerbOverride:
+		if err := RequireOverride(s); err != nil {
+			return deny("override requires workspace admin/owner"), nil
+		}
+	case VerbDone, VerbMerge, VerbReview:
+		if err := RequireDone(s); err != nil {
+			return deny(a.Verb + " requires human actor"), nil
+		}
+	}
+	return allow("rbac matrix"), nil
+}
+
+func actorsForDefault(verb string) (map[string]bool, bool) {
+	if _, known := rolesFor[verb]; !known {
+		return nil, false
+	}
+	if m, ok := actorsFor[verb]; ok {
+		return m, true
+	}
+	return map[string]bool{"user": true, "agent": true, "system": true}, true
+}
+
+func allow(reason string) Decision { return Decision{Allowed: true, Reason: reason} }
+func deny(reason string) Decision  { return Decision{Allowed: false, Reason: "denied: " + reason} }
+
+// Role 把 Subject 归一成矩阵里的角色字符串。
+// middleware 从 membership 表回填 ExplicitRole；agent/system 无成员关系，
+// 按 member 级基线参与矩阵（可达范围另有 agent_reach_policy / invoke ACL 收紧）。
+func (s Subject) Role() string {
+	switch s.ActorType {
+	case "agent", "system":
+		return "member"
+	case "user":
+		switch {
+		case s.IsOwner:
+			return "owner"
+		case s.IsAdmin:
+			return "admin"
+		case s.ExplicitRole != "":
+			return s.ExplicitRole
+		}
+	}
+	return ""
+}

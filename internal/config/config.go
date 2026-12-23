@@ -2,7 +2,10 @@ package config
 
 import (
 	"errors"
+	"fmt"
 	"os"
+
+	"github.com/superade/superade/internal/keystore"
 )
 
 type Config struct {
@@ -27,10 +30,28 @@ func Load() (Config, error) {
 	if c.DatabaseURL == "" {
 		return c, errors.New("config: SUPERADE_DATABASE_URL is required")
 	}
-	if c.KeyProvider == "file" && c.KeyFile == "" {
-		return c, errors.New("config: SUPERADE_KEY_FILE is required when provider=file")
+	if c.KeyProvider == "file" && c.KeyFile == "" && os.Getenv("SUPERADE_KEY_JWT") == "" {
+		return c, errors.New("config: SUPERADE_KEY_FILE (or SUPERADE_KEY_* env) is required when provider=file")
 	}
 	return c, nil
+}
+
+// LoadKeys 按 provider 装载服务端密钥（jwt/chain/data 三把）。
+// kms 属 P3 外部 KMS（ADR-014 治理后置），此处显式拒绝而非静默换默认 key。
+func (c Config) LoadKeys() (*keystore.Store, error) {
+	switch c.KeyProvider {
+	case "file":
+		if c.KeyFile != "" {
+			return keystore.LoadFile(c.KeyFile)
+		}
+		return keystore.LoadEnv()
+	case "env":
+		return keystore.LoadEnv()
+	case "kms":
+		return nil, fmt.Errorf("config: key provider kms not implemented in P1a")
+	default:
+		return nil, fmt.Errorf("config: unknown key provider %q", c.KeyProvider)
+	}
 }
 
 func getenv(k, def string) string {

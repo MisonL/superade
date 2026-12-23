@@ -12,11 +12,18 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/superade/superade/internal/audit"
+	"github.com/superade/superade/internal/authz"
 	"github.com/superade/superade/internal/config"
+	"github.com/superade/superade/internal/crypto"
+	"github.com/superade/superade/internal/handler"
+	"github.com/superade/superade/internal/identity"
+	"github.com/superade/superade/internal/keystore"
+	"github.com/superade/superade/internal/service"
 	"github.com/superade/superade/internal/store"
 )
 
-func newRouter(db *pgxpool.Pool) *http.ServeMux {
+func newRouter(db *pgxpool.Pool, keys *keystore.Store) (*http.ServeMux, error) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		if db == nil {
@@ -36,7 +43,57 @@ func newRouter(db *pgxpool.Pool) *http.ServeMux {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"ok":true,"service":"superade-server"}`))
 	})
-	return mux
+	if db != nil {
+		if keys == nil {
+			return nil, errors.New("server: keystore required when database is configured")
+		}
+		if err := mountIdentityAPI(mux, db, keys); err != nil {
+			return nil, err
+		}
+	}
+	return mux, nil
+}
+
+// mountIdentityAPI 装配 M4-C：身份服务 + 授权 Gate + human_override 用例 + 路由。
+func mountIdentityAPI(mux *http.ServeMux, db *pgxpool.Pool, keys *keystore.Store) error {
+	jwtKey, err := keys.Key(keystore.KeyJWT)
+	if err != nil {
+		return err
+	}
+	chainKey, err := keys.Key(keystore.KeyChain)
+	if err != nil {
+		return err
+	}
+	dataKey, err := keys.Key(keystore.KeyData)
+	if err != nil {
+		return err
+	}
+	iss, err := identity.NewTokenIssuer(jwtKey)
+	if err != nil {
+		return err
+	}
+	env, err := crypto.NewEnvelope(dataKey, 1)
+	if err != nil {
+		return err
+	}
+	appender := &audit.Appender{Key: chainKey}
+	idsvc, err := identity.NewService(identity.Deps{Pool: db, Issuer: iss, Envelope: env, Chain: appender})
+	if err != nil {
+		return err
+	}
+	gate := authz.RBAC{}
+	override, err := service.NewOverride(db, gate, appender)
+	if err != nil {
+		return err
+	}
+	h, err := handler.New(handler.Deps{
+		Identity: idsvc, Issuer: iss, Gate: gate, Override: override, Log: log.Default(),
+	})
+	if err != nil {
+		return err
+	}
+	h.Register(mux)
+	return nil
 }
 
 func main() {
@@ -48,6 +105,7 @@ func main() {
 	}
 
 	var db *pgxpool.Pool
+	var keys *keystore.Store
 	if cfg.DatabaseURL != "" {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		db, err = store.Open(ctx, cfg.DatabaseURL)
@@ -57,9 +115,17 @@ func main() {
 		}
 		defer db.Close()
 		log.Printf("database connected")
+		keys, err = cfg.LoadKeys()
+		if err != nil {
+			log.Fatalf("server: keystore: %v", err)
+		}
 	}
 
-	srv := &http.Server{Addr: cfg.HTTPAddr, Handler: newRouter(db), ReadHeaderTimeout: 5 * time.Second}
+	router, err := newRouter(db, keys)
+	if err != nil {
+		log.Fatalf("server: routes: %v", err)
+	}
+	srv := &http.Server{Addr: cfg.HTTPAddr, Handler: router, ReadHeaderTimeout: 5 * time.Second}
 	go func() {
 		log.Printf("server listening on %s", cfg.HTTPAddr)
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {

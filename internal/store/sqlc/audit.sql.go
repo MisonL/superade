@@ -67,6 +67,17 @@ func (q *Queries) AppendAuditEvent(ctx context.Context, arg AppendAuditEventPara
 	return i, err
 }
 
+const canonicalJSON = `-- name: CanonicalJSON :one
+SELECT ($1::jsonb)::text AS canonical
+`
+
+func (q *Queries) CanonicalJSON(ctx context.Context, dollar_1 []byte) (string, error) {
+	row := q.db.QueryRow(ctx, canonicalJSON, dollar_1)
+	var canonical string
+	err := row.Scan(&canonical)
+	return canonical, err
+}
+
 const listAuditEvents = `-- name: ListAuditEvents :many
 SELECT workspace_id, seq, ts, actor_type, actor_id, verb, object_type, object_id, run_id, reason, payload, prev_hash, hash FROM event
 WHERE workspace_id = $1 AND seq > $2

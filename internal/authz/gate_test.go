@@ -1,0 +1,100 @@
+package authz
+
+import (
+	"context"
+	"testing"
+)
+
+func userSub(role string) Subject {
+	s := Subject{ActorType: "user", ActorID: "u1", WorkspaceID: "ws1", ExplicitRole: role}
+	s.IsAdmin = role == "admin" || role == "owner"
+	s.IsOwner = role == "owner"
+	return s
+}
+
+func agentSub() Subject {
+	return Subject{ActorType: "agent", ActorID: "a1", WorkspaceID: "ws1"}
+}
+
+func act(verb string) Action {
+	return Action{Verb: verb, ObjectType: "run", ObjectID: "r1", WorkspaceID: "ws1"}
+}
+
+func mustAllow(t *testing.T, g Gate, s Subject, a Action) {
+	t.Helper()
+	d, err := g.Decide(context.Background(), s, a)
+	if err != nil {
+		t.Fatalf("Decide(%s): err %v", a.Verb, err)
+	}
+	if !d.Allowed {
+		t.Fatalf("Decide(%s, actor=%s role=%s) denied: %s", a.Verb, s.ActorType, s.Role(), d.Reason)
+	}
+}
+
+func mustDeny(t *testing.T, g Gate, s Subject, a Action) {
+	t.Helper()
+	d, err := g.Decide(context.Background(), s, a)
+	if err != nil {
+		t.Fatalf("Decide(%s): err %v", a.Verb, err)
+	}
+	if d.Allowed {
+		t.Fatalf("Decide(%s, actor=%s role=%s) expected denial", a.Verb, s.ActorType, s.Role())
+	}
+}
+
+// 验收点：agent token 调 done/merge/review 必须 403（SPEC-P1-03 §1 端点级鉴权）。
+func TestAgentDeniedTerminalVerbs(t *testing.T) {
+	g := RBAC{}
+	for _, v := range []string{VerbDone, VerbMerge, VerbReview, VerbOverride, VerbInvite, VerbDelete, VerbAgentToken, VerbRoleManage} {
+		mustDeny(t, g, agentSub(), act(v))
+	}
+	mustAllow(t, g, agentSub(), act(VerbWrite))
+	mustAllow(t, g, agentSub(), act(VerbRead))
+}
+
+// 人类成员可 done/merge/review（M1 不变量：仅经人推进到终态）。
+func TestUserTerminalVerbs(t *testing.T) {
+	g := RBAC{}
+	for _, role := range []string{"owner", "admin", "member"} {
+		mustAllow(t, g, userSub(role), act(VerbDone))
+		mustAllow(t, g, userSub(role), act(VerbMerge))
+	}
+	// readonly 无写权，也不能合并。
+	mustDeny(t, g, userSub("readonly"), act(VerbDone))
+	mustDeny(t, g, userSub("readonly"), act(VerbWrite))
+	mustAllow(t, g, userSub("readonly"), act(VerbRead))
+}
+
+// human_override 仅 admin/owner（项目锁定决策）。
+func TestOverrideGate(t *testing.T) {
+	g := RBAC{}
+	mustAllow(t, g, userSub("owner"), act(VerbOverride))
+	mustAllow(t, g, userSub("admin"), act(VerbOverride))
+	mustDeny(t, g, userSub("member"), act(VerbOverride))
+	mustDeny(t, g, agentSub(), act(VerbOverride))
+}
+
+// 未知 verb 默认拒绝（fail closed）。
+func TestUnknownVerbDenies(t *testing.T) {
+	g := RBAC{}
+	mustDeny(t, g, userSub("owner"), act("launch_missiles"))
+	if _, err := g.Decide(context.Background(), userSub("owner"), Action{ObjectType: "x"}); err == nil {
+		t.Fatal("empty verb must error")
+	}
+}
+
+// 跨 workspace 纵深拒绝。
+func TestCrossWorkspaceDenies(t *testing.T) {
+	g := RBAC{}
+	s := userSub("owner")
+	mustDeny(t, g, s, Action{Verb: VerbRead, ObjectType: "issue", ObjectID: "i1", WorkspaceID: "ws2"})
+	a := agentSub()
+	mustDeny(t, g, a, Action{Verb: VerbWrite, ObjectType: "issue", ObjectID: "i1", WorkspaceID: "ws2"})
+}
+
+func TestWorkspaceCreateForAnyUser(t *testing.T) {
+	g := RBAC{}
+	s := Subject{ActorType: "user", ActorID: "u1"} // 无任何 membership
+	mustAllow(t, g, s, Action{Verb: VerbWorkspaceCreate, ObjectType: "workspace"})
+	mustDeny(t, g, agentSub(), Action{Verb: VerbWorkspaceCreate, ObjectType: "workspace", WorkspaceID: "ws1"})
+}

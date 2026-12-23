@@ -31,3 +31,11 @@ RETURNING *;
 SELECT * FROM run_event
 WHERE run_id = $1
 ORDER BY seq;
+
+-- name: SetRunEvidenceOverride :one
+UPDATE run
+SET evidence_verified_by = 'human_override',
+    evidence_head_sha = COALESCE($3, evidence_head_sha),
+    updated_at = now()
+WHERE workspace_id = $1 AND id = $2
+RETURNING *;
