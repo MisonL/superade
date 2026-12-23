@@ -9,20 +9,40 @@ import (
 )
 
 type Querier interface {
+	AcceptInvitationCAS(ctx context.Context, token string) (Invitation, error)
 	AppendAuditEvent(ctx context.Context, arg AppendAuditEventParams) (Event, error)
 	AppendRunEvent(ctx context.Context, arg AppendRunEventParams) (RunEvent, error)
+	CanonicalJSON(ctx context.Context, dollar_1 []byte) (string, error)
+	CountOwners(ctx context.Context, workspaceID string) (int64, error)
+	CountUsers(ctx context.Context) (int64, error)
+	// refresh 会话（0002）。token_hash = sha256(明文 token)；明文不落库。
+	// 旋转：每次 refresh 撤旧发新、family 保持；family 内发现已撤销 token 被重放 => 整族撤销。
+	CreateAuthSession(ctx context.Context, arg CreateAuthSessionParams) (AuthSession, error)
 	CreateComment(ctx context.Context, arg CreateCommentParams) (Comment, error)
+	CreateCredential(ctx context.Context, arg CreateCredentialParams) (Credential, error)
+	// 信封加密最小集（SPEC-P1-03 §9：密钥只存 secret_ref + 信封加密）。
+	// key 材料在 keystore（文件/环境变量），encryption_key 表只存版本元数据。
+	CreateEncryptionKey(ctx context.Context, arg CreateEncryptionKeyParams) (EncryptionKey, error)
 	CreateInvitation(ctx context.Context, arg CreateInvitationParams) (Invitation, error)
 	CreateIssue(ctx context.Context, arg CreateIssueParams) (Issue, error)
 	CreateMembership(ctx context.Context, arg CreateMembershipParams) (Membership, error)
 	CreateRun(ctx context.Context, arg CreateRunParams) (Run, error)
+	CreateSecret(ctx context.Context, arg CreateSecretParams) (Secret, error)
 	CreateUser(ctx context.Context, arg CreateUserParams) (User, error)
+	CreateUserIfAbsent(ctx context.Context, arg CreateUserIfAbsentParams) (User, error)
 	CreateWorkspace(ctx context.Context, arg CreateWorkspaceParams) (Workspace, error)
+	DeleteMembership(ctx context.Context, arg DeleteMembershipParams) (string, error)
+	GetAgentInWorkspace(ctx context.Context, arg GetAgentInWorkspaceParams) (Agent, error)
+	GetAuthSessionByTokenHash(ctx context.Context, tokenHash []byte) (AuthSession, error)
+	GetEncryptionKey(ctx context.Context, arg GetEncryptionKeyParams) (EncryptionKey, error)
 	GetInvitationByToken(ctx context.Context, token string) (Invitation, error)
 	GetIssue(ctx context.Context, arg GetIssueParams) (Issue, error)
 	GetMembership(ctx context.Context, arg GetMembershipParams) (Membership, error)
+	GetMembershipForUpdate(ctx context.Context, arg GetMembershipForUpdateParams) (Membership, error)
+	GetPasswordCredential(ctx context.Context, userID string) (Credential, error)
 	GetRun(ctx context.Context, arg GetRunParams) (Run, error)
 	GetRunByIdempotencyKey(ctx context.Context, arg GetRunByIdempotencyKeyParams) (Run, error)
+	GetSecretByID(ctx context.Context, id string) (Secret, error)
 	GetUser(ctx context.Context, id string) (User, error)
 	GetUserByEmail(ctx context.Context, email string) (User, error)
 	GetWorkspace(ctx context.Context, id string) (Workspace, error)
@@ -30,15 +50,24 @@ type Querier interface {
 	ListAuditEvents(ctx context.Context, arg ListAuditEventsParams) ([]Event, error)
 	ListCommentsByIssue(ctx context.Context, arg ListCommentsByIssueParams) ([]Comment, error)
 	ListIssuesByProject(ctx context.Context, arg ListIssuesByProjectParams) ([]Issue, error)
+	ListMembershipsByUser(ctx context.Context, userID string) ([]Membership, error)
 	ListMembershipsByWorkspace(ctx context.Context, workspaceID string) ([]Membership, error)
+	ListPendingInvitations(ctx context.Context, workspaceID string) ([]Invitation, error)
+	ListReachPoliciesByAgent(ctx context.Context, arg ListReachPoliciesByAgentParams) ([]AgentReachPolicy, error)
 	ListRunEvents(ctx context.Context, runID string) ([]RunEvent, error)
 	ListRunsByIssue(ctx context.Context, arg ListRunsByIssueParams) ([]Run, error)
 	ListWorkspaces(ctx context.Context) ([]Workspace, error)
+	LockBootstrapAdvisory(ctx context.Context) error
 	LockChainHead(ctx context.Context, workspaceID string) (ChainHead, error)
+	RevokeAuthSession(ctx context.Context, id string) error
+	RevokeAuthSessionFamily(ctx context.Context, family string) error
+	SetRunEvidenceOverride(ctx context.Context, arg SetRunEvidenceOverrideParams) (Run, error)
 	UpdateInvitationStatus(ctx context.Context, arg UpdateInvitationStatusParams) (Invitation, error)
 	UpdateIssueStatus(ctx context.Context, arg UpdateIssueStatusParams) (Issue, error)
+	UpdateMembershipRole(ctx context.Context, arg UpdateMembershipRoleParams) (Membership, error)
 	UpdateRunState(ctx context.Context, arg UpdateRunStateParams) (Run, error)
 	UpsertChainHead(ctx context.Context, arg UpsertChainHeadParams) (ChainHead, error)
+	UpsertMembership(ctx context.Context, arg UpsertMembershipParams) (Membership, error)
 }
 
 var _ Querier = (*Queries)(nil)

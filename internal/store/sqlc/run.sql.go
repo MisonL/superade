@@ -236,6 +236,44 @@ func (q *Queries) ListRunsByIssue(ctx context.Context, arg ListRunsByIssueParams
 	return items, nil
 }
 
+const setRunEvidenceOverride = `-- name: SetRunEvidenceOverride :one
+UPDATE run
+SET evidence_verified_by = 'human_override',
+    evidence_head_sha = COALESCE($3, evidence_head_sha),
+    updated_at = now()
+WHERE workspace_id = $1 AND id = $2
+RETURNING id, workspace_id, issue_id, agent_id, unit_id, state, attempt, head_sha, ci_mode, evidence_verified_by, evidence_head_sha, review_requested_at, idempotency_key, created_at, updated_at
+`
+
+type SetRunEvidenceOverrideParams struct {
+	WorkspaceID     string  `json:"workspace_id"`
+	ID              string  `json:"id"`
+	EvidenceHeadSha *string `json:"evidence_head_sha"`
+}
+
+func (q *Queries) SetRunEvidenceOverride(ctx context.Context, arg SetRunEvidenceOverrideParams) (Run, error) {
+	row := q.db.QueryRow(ctx, setRunEvidenceOverride, arg.WorkspaceID, arg.ID, arg.EvidenceHeadSha)
+	var i Run
+	err := row.Scan(
+		&i.ID,
+		&i.WorkspaceID,
+		&i.IssueID,
+		&i.AgentID,
+		&i.UnitID,
+		&i.State,
+		&i.Attempt,
+		&i.HeadSha,
+		&i.CiMode,
+		&i.EvidenceVerifiedBy,
+		&i.EvidenceHeadSha,
+		&i.ReviewRequestedAt,
+		&i.IdempotencyKey,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+	)
+	return i, err
+}
+
 const updateRunState = `-- name: UpdateRunState :one
 UPDATE run
 SET state = $3, updated_at = now()
