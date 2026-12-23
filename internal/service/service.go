@@ -1,0 +1,179 @@
+// Package service 是用例编排层（SPEC-P1-04 §3）：把 domain 状态机、审计事件脊柱、
+// 多租户边界与 sqlc 持久层粘在一起。所有写操作遵循同一条规矩：
+//
+//	锁 workspace 链头 → 业务写 → 同事务 append 审计 → 提交
+//
+// 因此不存在"改了业务没留痕"或"留了痕但业务回滚"的中间态；链头 FOR UPDATE
+// 同时把同一 workspace 的写入串行化，保证 seq 连续、无空洞。
+package service
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/superade/superade/internal/audit"
+	"github.com/superade/superade/internal/authz"
+	"github.com/superade/superade/internal/store/sqlc"
+)
+
+// 默认租约参数（SPEC-P1-03 §7：TTL 45s、续租 20s）。
+const (
+	defaultLeaseTTL = 45 * time.Second
+	maxLeaseTTL     = 10 * time.Minute
+)
+
+// Service 持有依赖；零值不可用，请用 New。
+type Service struct {
+	pool     *pgxpool.Pool
+	spine    *audit.Spine
+	gate     authz.Gate
+	verify   EvidenceVerifier
+	leaseTTL time.Duration
+	now      func() time.Time
+}
+
+// Options 是可选依赖；缺省即安全默认（证据核验默认拒绝、租约 45s）。
+type Options struct {
+	Gate     authz.Gate
+	Verifier EvidenceVerifier
+	LeaseTTL time.Duration
+	Now      func() time.Time
+}
+
+// New 组装服务。pool 与 spine 必需：审计链密钥缺失时宁可拒绝启动，
+// 也不用默认密钥写出无法验证的链。
+func New(pool *pgxpool.Pool, spine *audit.Spine, opts Options) (*Service, error) {
+	if pool == nil {
+		return nil, errors.New("service: nil pool")
+	}
+	if spine == nil {
+		return nil, errors.New("service: nil audit spine (chain key required)")
+	}
+	s := &Service{
+		pool:     pool,
+		spine:    spine,
+		gate:     opts.Gate,
+		verify:   opts.Verifier,
+		leaseTTL: opts.LeaseTTL,
+		now:      opts.Now,
+	}
+	if s.gate == nil {
+		s.gate = WorkspaceGate{}
+	}
+	if s.verify == nil {
+		s.verify = DefaultVerifier{}
+	}
+	if s.leaseTTL <= 0 {
+		s.leaseTTL = defaultLeaseTTL
+	}
+	if s.leaseTTL > maxLeaseTTL {
+		s.leaseTTL = maxLeaseTTL
+	}
+	if s.now == nil {
+		s.now = time.Now
+	}
+	return s, nil
+}
+
+// tx 开一个事务并把业务写交给 fn；出错回滚，成功提交。
+func (s *Service) tx(ctx context.Context, fn func(tx pgx.Tx, q *sqlc.Queries) error) error {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return newError(httpStatusInternal, "tx_begin", "开启事务失败: "+err.Error())
+	}
+	if err := fn(tx, sqlc.New(tx)); err != nil {
+		_ = tx.Rollback(ctx)
+		return err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return newError(httpStatusInternal, "tx_commit", "提交事务失败: "+err.Error())
+	}
+	return nil
+}
+
+// wsTx 在 tx 之上先锁住该 workspace 的审计链头：
+// 既是链串行化的手段，也是同 workspace 写入的顺序锁（issue number 分配依赖它）。
+func (s *Service) wsTx(ctx context.Context, ws string, fn func(tx pgx.Tx, q *sqlc.Queries) error) error {
+	return s.tx(ctx, func(tx pgx.Tx, q *sqlc.Queries) error {
+		if err := s.lockChain(ctx, tx, ws); err != nil {
+			return err
+		}
+		return fn(tx, q)
+	})
+}
+
+// lockChain 确保链头存在并加行锁。创世链头 last_hash 为 32 字节全零（SPEC-P1-02 §8）。
+func (s *Service) lockChain(ctx context.Context, tx pgx.Tx, ws string) error {
+	if ws == "" {
+		return errUnauthenticated()
+	}
+	q := sqlc.New(tx)
+	if _, err := q.EnsureChainHead(ctx, sqlc.EnsureChainHeadParams{
+		WorkspaceID: ws, LastHash: make([]byte, audit.HashSize),
+	}); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return newError(httpStatusInternal, "chain_head", "初始化审计链头失败: "+err.Error())
+	}
+	if _, err := q.LockChainHead(ctx, ws); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return newError(httpStatusInternal, "chain_head", "审计链头缺失: "+ws)
+		}
+		return newError(httpStatusInternal, "chain_head", "锁定审计链头失败: "+err.Error())
+	}
+	return nil
+}
+
+// appendAudit 在同一事务里追加一条审计事件。sub 提供 actor，ws 提供链分区。
+func (s *Service) appendAudit(
+	ctx context.Context, tx pgx.Tx, ws string, sub authz.Subject,
+	verb, objType, objID, runID, reason string, payload any,
+) (int64, error) {
+	if sub.ActorType == "" {
+		return 0, errUnauthenticated()
+	}
+	seq, _, err := s.spine.AppendTx(ctx, tx, audit.Input{
+		WorkspaceID: ws,
+		ActorType:   sub.ActorType,
+		ActorID:     sub.ActorID,
+		Verb:        verb,
+		ObjectType:  objType,
+		ObjectID:    objID,
+		RunID:       runID,
+		Reason:      reason,
+		Payload:     payload,
+		At:          s.now(),
+	})
+	return seq, err
+}
+
+// authorize 走授权入口；拒绝即 403，判定出错即 500（不静默放行）。
+func (s *Service) authorize(ctx context.Context, sub authz.Subject, verb, objType, objID string) error {
+	d, err := s.gate.Decide(ctx, sub, authz.Action{
+		Verb: verb, ObjectType: objType, ObjectID: objID, WorkspaceID: sub.WorkspaceID,
+	})
+	if err != nil {
+		return newError(httpStatusInternal, "authz", "授权判定失败: "+err.Error())
+	}
+	if !d.Allowed {
+		return errForbidden("permission_denied", d.Reason)
+	}
+	return nil
+}
+
+// requireScope 校验调用者身份并返回 workspace。跨租户在这里就被挡掉：
+// 后续所有查询都带 workspace_id，不依赖调用方传对参数。
+func (s *Service) requireScope(sub authz.Subject) (string, error) {
+	if sub.ActorType == "" || sub.ActorID == "" {
+		return "", errUnauthenticated()
+	}
+	if sub.WorkspaceID == "" {
+		return "", newError(http.StatusBadRequest, "workspace_required", "缺少 workspace 作用域")
+	}
+	return sub.WorkspaceID, nil
+}
+
+const httpStatusInternal = 500
