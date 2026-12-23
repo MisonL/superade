@@ -185,6 +185,7 @@ CREATE TABLE skill (
   workspace_id    TEXT NOT NULL REFERENCES workspace(id),
   name            TEXT NOT NULL,
   revision        INTEGER NOT NULL DEFAULT 1,
+  UNIQUE (workspace_id, id),
   UNIQUE (workspace_id, name)
 );
 
