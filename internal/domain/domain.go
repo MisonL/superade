@@ -30,6 +30,7 @@ const (
 	RunOrphaned    = "orphaned"
 	RunFailed      = "failed"
 	RunMerged      = "merged"
+	RunCoalesced   = "coalesced"
 )
 
 // Issue / Actor / Evidence 等最小类型，供上层与测试使用。
@@ -49,6 +50,33 @@ type Evidence struct {
 	HasTest     bool
 	LogHash     string
 	CIRef       string
-	VerifiedBy  string // vcs_ci | daemon_isolated | human_override
+	VerifiedBy  string // ci | daemon | human_override（SPEC-P1-02 §6）
 	CollectedAt time.Time
+}
+
+// 证据核验来源（SPEC-P1-03 §4）：P1a 只有 ci 能放行 review；
+// daemon 只是降级标记，human_override 需要 admin 且必须写审计。
+const (
+	VerifiedByCI     = "ci"
+	VerifiedByDaemon = "daemon"
+	VerifiedByHuman  = "human_override"
+)
+
+// CIVerified 报告证据是否由可信 CI 源核验（唯一可放行进 review 的来源）。
+func (e Evidence) CIVerified() bool {
+	return e.VerifiedBy == VerifiedByCI && e.HeadSHA != ""
+}
+
+// Lease 是一次运行时租约。epoch 单调递增：旧 epoch 的写入必须被拒（fencing），
+// 这样断线重连的双 daemon 不会互相覆盖。
+type Lease struct {
+	RunID     string
+	Epoch     int64
+	RuntimeID string
+	ExpiresAt time.Time
+}
+
+// Usable 报告该租约在 now 时刻是否仍属于有效持有者。
+func (l Lease) Usable(now time.Time) bool {
+	return l.Epoch >= 1 && l.ExpiresAt.After(now)
 }
