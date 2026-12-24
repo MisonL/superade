@@ -24,6 +24,7 @@ import (
 	"github.com/superade/superade/internal/httpx"
 	"github.com/superade/superade/internal/identity"
 	"github.com/superade/superade/internal/ids"
+	"github.com/superade/superade/internal/observability"
 	"github.com/superade/superade/internal/service"
 	"github.com/superade/superade/internal/store/sqlc"
 )
@@ -208,7 +209,7 @@ func (h *Handler) handleDaemonWS(w http.ResponseWriter, r *http.Request) {
 	}
 	ws, err := h.hub.up.Upgrade(w, r, nil)
 	if err != nil {
-		h.log.Printf("daemon ws upgrade: %v", err)
+		observability.Logger(r.Context()).ErrorContext(r.Context(), "daemon ws upgrade", "err", err)
 		return
 	}
 	h.serveDaemon(ctx, ws, p)
@@ -507,7 +508,7 @@ func (h *Handler) dispatchDaemonMsg(ctx context.Context, c *daemonConn, env prot
 func (h *Handler) sendRunPrepare(ctx context.Context, c *daemonConn, run sqlc.Run, lease sqlc.Lease) {
 	rp, err := h.domain.RunPrompt(ctx, c.sub, run.ID)
 	if err != nil {
-		h.log.Printf("daemon: run.prepare prompt %s: %v", run.ID, err)
+		observability.Logger(ctx).ErrorContext(ctx, "daemon: run.prepare prompt", "run_id", run.ID, "err", err)
 		return
 	}
 	harness := ""
@@ -527,7 +528,7 @@ func (h *Handler) sendRunPrepare(ctx context.Context, c *daemonConn, run sqlc.Ru
 func (h *Handler) sendRunStart(ctx context.Context, c *daemonConn, run sqlc.Run, epoch int64) {
 	rp, err := h.domain.RunPrompt(ctx, c.sub, run.ID)
 	if err != nil {
-		h.log.Printf("daemon: run.start prompt %s: %v", run.ID, err)
+		observability.Logger(ctx).ErrorContext(ctx, "daemon: run.start prompt", "run_id", run.ID, "err", err)
 		return
 	}
 	_ = c.push(protocol.TypeRunStart, protocol.RunStartPayload{

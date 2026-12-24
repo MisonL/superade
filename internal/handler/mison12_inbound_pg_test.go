@@ -28,6 +28,7 @@ import (
 	"github.com/superade/superade/internal/crypto"
 	"github.com/superade/superade/internal/handler"
 	"github.com/superade/superade/internal/identity"
+	"github.com/superade/superade/internal/observability"
 	"github.com/superade/superade/internal/service"
 	"github.com/superade/superade/internal/store"
 	"github.com/superade/superade/internal/store/sqlc"
@@ -107,7 +108,8 @@ func newFixture12(t *testing.T, webhookBase string) *fixture12 {
 	if err != nil {
 		t.Fatal(err)
 	}
-	chain := &audit.Appender{Key: []byte(strings.Repeat("C", 32))}
+	m := observability.NewMetrics()
+	chain := &audit.Appender{Key: []byte(strings.Repeat("C", 32)), OnAppend: m.ObserveAuditAppend}
 	idsvc, err := identity.NewService(identity.Deps{Pool: pool, Issuer: iss, Envelope: env, Chain: chain})
 	if err != nil {
 		t.Fatal(err)
@@ -123,19 +125,20 @@ func newFixture12(t *testing.T, webhookBase string) *fixture12 {
 		VCS:            fake,
 		Secrets:        &service.EnvelopeSecrets{Env: env},
 		WebhookBaseURL: webhookBase,
+		Metrics:        m,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	h, err := handler.New(handler.Deps{Identity: idsvc, Issuer: iss, Gate: gate, Override: ov, Domain: domain})
+	h, err := handler.New(handler.Deps{Identity: idsvc, Issuer: iss, Gate: gate, Override: ov, Domain: domain, Metrics: m})
 	if err != nil {
 		t.Fatal(err)
 	}
 	mux := http.NewServeMux()
 	h.Register(mux)
-	srv := httptest.NewServer(mux)
+	srv := httptest.NewServer(observability.Wrap(mux, m))
 	t.Cleanup(srv.Close)
-	base := &fixture{t: t, srv: srv, pool: pool, iss: iss, chain: chain, q: sqlc.New(pool), h: h}
+	base := &fixture{t: t, srv: srv, pool: pool, iss: iss, chain: chain, q: sqlc.New(pool), h: h, metrics: m}
 	// 借用基础 fixture 的 call 需要 srv/fixture 字段一致。
 	return &fixture12{fixture: base, fake: fake, env: env}
 }

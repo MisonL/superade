@@ -8,8 +8,10 @@ import (
 	"strconv"
 	"strings"
 
+	"context"
 	"github.com/superade/superade/internal/authz"
 	"github.com/superade/superade/internal/httpx"
+	"github.com/superade/superade/internal/observability"
 	"github.com/superade/superade/internal/service"
 )
 
@@ -93,7 +95,7 @@ func (h *Handler) decode(w http.ResponseWriter, r *http.Request, dst any) bool {
 // mapServiceError 把 MISON-8 的领域错误按原状态码与稳定 code 写出：
 // 客户端要靠 illegal_transition / fenced / missing_evidence 这类 code 分支，
 // 不能被泛化成 internal_error。
-func (h *Handler) mapServiceError(w http.ResponseWriter, err error) bool {
+func (h *Handler) mapServiceError(ctx context.Context, w http.ResponseWriter, err error) bool {
 	var de *service.Error
 	if !errors.As(err, &de) {
 		return false
@@ -103,7 +105,8 @@ func (h *Handler) mapServiceError(w http.ResponseWriter, err error) bool {
 		status = http.StatusInternalServerError
 	}
 	if status >= 500 {
-		h.log.Printf("handler: internal: %s: %s", de.Code, de.Message)
+		observability.Logger(ctx).ErrorContext(ctx, "handler: internal",
+			"code", de.Code, "err", de.Message, "details", de.Details)
 	}
 	httpx.WriteError(w, status, de.Code, de.Message, de.Details)
 	return true

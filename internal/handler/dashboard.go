@@ -13,7 +13,7 @@ import (
 func (h *Handler) dashboardProgress(w http.ResponseWriter, r *http.Request, _ context.Context, p *identity.Principal) {
 	view, err := h.domain.Dashboard(r.Context(), p.Subject())
 	if err != nil {
-		h.mapDomainError(w, err)
+		h.mapDomainError(r.Context(), w, err)
 		return
 	}
 	httpx.WriteJSON(w, http.StatusOK, view)
@@ -22,7 +22,7 @@ func (h *Handler) dashboardProgress(w http.ResponseWriter, r *http.Request, _ co
 func (h *Handler) usageAggregate(w http.ResponseWriter, r *http.Request, _ context.Context, p *identity.Principal) {
 	rows, err := h.domain.Usage(r.Context(), p.Subject(), queryStr(r, "group"), queryStr(r, "window"))
 	if err != nil {
-		h.mapDomainError(w, err)
+		h.mapDomainError(r.Context(), w, err)
 		return
 	}
 	httpx.WriteJSON(w, http.StatusOK, map[string]any{"items": rows})

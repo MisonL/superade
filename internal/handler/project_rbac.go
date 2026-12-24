@@ -41,7 +41,7 @@ func (h *Handler) listProjectMembers(w http.ResponseWriter, r *http.Request, _ c
 	sub := p.Subject()
 	rows, err := h.domain.ListProjectMembers(r.Context(), sub, r.PathValue("id"))
 	if err != nil {
-		h.mapDomainError(w, err)
+		h.mapDomainError(r.Context(), w, err)
 		return
 	}
 	items := make([]projectMemberView, 0, len(rows))
@@ -60,7 +60,7 @@ func (h *Handler) addProjectMember(w http.ResponseWriter, r *http.Request, _ con
 	pm, created, err := h.domain.AddProjectMember(r.Context(), sub, r.PathValue("id"),
 		req.MemberType, req.MemberID, req.Role)
 	if err != nil {
-		h.mapDomainError(w, err)
+		h.mapDomainError(r.Context(), w, err)
 		return
 	}
 	status := http.StatusOK // 角色更新/幂等重放
@@ -75,7 +75,7 @@ func (h *Handler) removeProjectMember(w http.ResponseWriter, r *http.Request, _ 
 	removed, err := h.domain.RemoveProjectMember(r.Context(), sub, r.PathValue("id"),
 		r.PathValue("memberType"), r.PathValue("memberId"))
 	if err != nil {
-		h.mapDomainError(w, err)
+		h.mapDomainError(r.Context(), w, err)
 		return
 	}
 	httpx.WriteJSON(w, http.StatusOK, map[string]bool{"removed": removed})
@@ -85,7 +85,7 @@ func (h *Handler) listProjectRepos(w http.ResponseWriter, r *http.Request, _ con
 	sub := p.Subject()
 	rows, err := h.domain.ListProjectRepos(r.Context(), sub, r.PathValue("id"))
 	if err != nil {
-		h.mapDomainError(w, err)
+		h.mapDomainError(r.Context(), w, err)
 		return
 	}
 	items := make([]projectRepoView, 0, len(rows))
@@ -107,7 +107,7 @@ func (h *Handler) bindProjectRepo(w http.ResponseWriter, r *http.Request, _ cont
 	}
 	created, err := h.domain.BindProjectRepo(r.Context(), sub, r.PathValue("id"), req.RepoID)
 	if err != nil {
-		h.mapDomainError(w, err)
+		h.mapDomainError(r.Context(), w, err)
 		return
 	}
 	status := http.StatusOK // 幂等：重复绑定返回 200
@@ -121,7 +121,7 @@ func (h *Handler) unbindProjectRepo(w http.ResponseWriter, r *http.Request, _ co
 	sub := p.Subject()
 	unbound, err := h.domain.UnbindProjectRepo(r.Context(), sub, r.PathValue("id"), r.PathValue("repoId"))
 	if err != nil {
-		h.mapDomainError(w, err)
+		h.mapDomainError(r.Context(), w, err)
 		return
 	}
 	httpx.WriteJSON(w, http.StatusOK, map[string]bool{"unbound": unbound})

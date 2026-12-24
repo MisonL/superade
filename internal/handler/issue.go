@@ -36,7 +36,7 @@ func (h *Handler) createIssue(w http.ResponseWriter, r *http.Request, _ context.
 		Assignee: service.AssigneeInput{Type: req.AssigneeType, ID: req.AssigneeID},
 	})
 	if err != nil {
-		h.mapDomainError(w, err)
+		h.mapDomainError(r.Context(), w, err)
 		return
 	}
 	httpx.WriteJSON(w, http.StatusCreated, toIssue(iss))
@@ -46,7 +46,7 @@ func (h *Handler) getIssue(w http.ResponseWriter, r *http.Request, _ context.Con
 	sub := p.Subject()
 	iss, err := h.domain.GetIssue(r.Context(), sub, r.PathValue("id"))
 	if err != nil {
-		h.mapDomainError(w, err)
+		h.mapDomainError(r.Context(), w, err)
 		return
 	}
 	httpx.WriteJSON(w, http.StatusOK, toIssue(iss))
@@ -58,7 +58,7 @@ func (h *Handler) listIssues(w http.ResponseWriter, r *http.Request, _ context.C
 		queryStr(r, "project_id"), queryStr(r, "status"), queryStr(r, "assignee_id"),
 		queryInt(r, "limit", 50), queryInt(r, "offset", 0))
 	if err != nil {
-		h.mapDomainError(w, err)
+		h.mapDomainError(r.Context(), w, err)
 		return
 	}
 	httpx.WriteJSON(w, http.StatusOK, map[string]any{"items": rowsToIssues(rows)})
@@ -75,7 +75,7 @@ func (h *Handler) updateIssue(w http.ResponseWriter, r *http.Request, _ context.
 		Priority: req.Priority, Acceptance: req.Acceptance, CIMode: req.CIMode,
 	})
 	if err != nil {
-		h.mapDomainError(w, err)
+		h.mapDomainError(r.Context(), w, err)
 		return
 	}
 	httpx.WriteJSON(w, http.StatusOK, toIssue(iss))
@@ -85,7 +85,7 @@ func (h *Handler) deleteIssue(w http.ResponseWriter, r *http.Request, _ context.
 	sub := p.Subject()
 	iss, err := h.domain.DeleteIssue(r.Context(), sub, r.PathValue("id"))
 	if err != nil {
-		h.mapDomainError(w, err)
+		h.mapDomainError(r.Context(), w, err)
 		return
 	}
 	httpx.WriteJSON(w, http.StatusOK, toIssue(iss))
@@ -104,7 +104,7 @@ func (h *Handler) setIssueStatus(w http.ResponseWriter, r *http.Request, _ conte
 	}
 	iss, err := h.domain.SetIssueStatus(r.Context(), sub, r.PathValue("id"), req.Status, req.Reason)
 	if err != nil {
-		h.mapDomainError(w, err)
+		h.mapDomainError(r.Context(), w, err)
 		return
 	}
 	httpx.WriteJSON(w, http.StatusOK, toIssue(iss))
@@ -125,7 +125,7 @@ func (h *Handler) assignIssue(w http.ResponseWriter, r *http.Request, _ context.
 	iss, err := h.domain.AssignIssue(r.Context(), sub, r.PathValue("id"),
 		service.AssigneeInput{Type: req.AssigneeType, ID: req.AssigneeID}, req.Reason)
 	if err != nil {
-		h.mapDomainError(w, err)
+		h.mapDomainError(r.Context(), w, err)
 		return
 	}
 	httpx.WriteJSON(w, http.StatusOK, toIssue(iss))
@@ -162,7 +162,7 @@ func (h *Handler) createComment(w http.ResponseWriter, r *http.Request, _ contex
 	}
 	res, err := h.domain.CreateComment(r.Context(), sub, in)
 	if err != nil {
-		h.mapDomainError(w, err)
+		h.mapDomainError(r.Context(), w, err)
 		return
 	}
 	httpx.WriteJSON(w, http.StatusCreated, commentResultView{
@@ -183,7 +183,7 @@ func (h *Handler) listComments(w http.ResponseWriter, r *http.Request, _ context
 	rows, err := h.domain.ListComments(r.Context(), sub, r.PathValue("id"),
 		queryInt(r, "limit", 50), queryInt(r, "offset", 0))
 	if err != nil {
-		h.mapDomainError(w, err)
+		h.mapDomainError(r.Context(), w, err)
 		return
 	}
 	items := make([]commentView, 0, len(rows))
@@ -197,7 +197,7 @@ func (h *Handler) getComment(w http.ResponseWriter, r *http.Request, _ context.C
 	sub := p.Subject()
 	cm, err := h.domain.GetComment(r.Context(), sub, r.PathValue("id"))
 	if err != nil {
-		h.mapDomainError(w, err)
+		h.mapDomainError(r.Context(), w, err)
 		return
 	}
 	httpx.WriteJSON(w, http.StatusOK, toComment(cm))
@@ -211,7 +211,7 @@ func (h *Handler) updateComment(w http.ResponseWriter, r *http.Request, _ contex
 	}
 	cm, err := h.domain.UpdateComment(r.Context(), sub, r.PathValue("id"), req.Content)
 	if err != nil {
-		h.mapDomainError(w, err)
+		h.mapDomainError(r.Context(), w, err)
 		return
 	}
 	httpx.WriteJSON(w, http.StatusOK, toComment(cm))
@@ -221,7 +221,7 @@ func (h *Handler) deleteComment(w http.ResponseWriter, r *http.Request, _ contex
 	sub := p.Subject()
 	cm, err := h.domain.DeleteComment(r.Context(), sub, r.PathValue("id"))
 	if err != nil {
-		h.mapDomainError(w, err)
+		h.mapDomainError(r.Context(), w, err)
 		return
 	}
 	httpx.WriteJSON(w, http.StatusOK, toComment(cm))
@@ -231,7 +231,7 @@ func (h *Handler) listTriggerOutcomes(w http.ResponseWriter, r *http.Request, _ 
 	sub := p.Subject()
 	rows, err := h.domain.ListTriggerOutcomesByComment(r.Context(), sub, r.PathValue("id"))
 	if err != nil {
-		h.mapDomainError(w, err)
+		h.mapDomainError(r.Context(), w, err)
 		return
 	}
 	httpx.WriteJSON(w, http.StatusOK, map[string]any{"items": outcomesToViews(rows)})

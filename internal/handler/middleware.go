@@ -11,6 +11,7 @@ import (
 	"github.com/superade/superade/internal/authz"
 	"github.com/superade/superade/internal/httpx"
 	"github.com/superade/superade/internal/identity"
+	"github.com/superade/superade/internal/observability"
 	"github.com/superade/superade/internal/service"
 	"github.com/superade/superade/internal/tenancy"
 )
@@ -80,7 +81,7 @@ func (h *Handler) Require(verb, objectType, workspaceFromPath string, fn Guarded
 			Verb: verb, ObjectType: objectType, ObjectID: r.PathValue("id"), WorkspaceID: p.WorkspaceID,
 		})
 		if err != nil {
-			h.serverError(w, err)
+			h.serverError(r.Context(), w, err)
 			return
 		}
 		if !dec.Allowed {
@@ -92,10 +93,11 @@ func (h *Handler) Require(verb, objectType, workspaceFromPath string, fn Guarded
 }
 
 // mapDomainError 把领域错误映射到 HTTP；未知错误按 500（不吞、不伪装成功）。
-func (h *Handler) mapDomainError(w http.ResponseWriter, err error) {
+// ctx 用于 5xx 落日志时带上 request_id（M5-E：错误日志贯穿请求关联）。
+func (h *Handler) mapDomainError(ctx context.Context, w http.ResponseWriter, err error) {
 	// MISON-8 的领域错误自带状态码与稳定 code（状态机/证据/租约要按 code 分支），
 	// 必须先于通用映射，否则全被吞成 internal_error。
-	if h.mapServiceError(w, err) {
+	if h.mapServiceError(ctx, w, err) {
 		return
 	}
 	switch {
@@ -122,13 +124,14 @@ func (h *Handler) mapDomainError(w http.ResponseWriter, err error) {
 	case errors.Is(err, authz.ErrNoReach):
 		httpx.WriteError(w, http.StatusForbidden, httpx.CodeForbidden, "resource outside agent reach policy", nil)
 	default:
-		h.serverError(w, err)
+		h.serverError(ctx, w, err)
 	}
 }
 
-func (h *Handler) serverError(w http.ResponseWriter, err error) {
-	// 服务端日志保留完整错误，响应只回泛化文案（不泄露内部细节）。
-	h.log.Printf("handler: internal: %v", err)
+// serverError 是 5xx 的统一出口：完整错误进服务端日志（slog：request_id +
+// source file:line + 脱敏），响应只回泛化文案（不泄露内部细节）。
+func (h *Handler) serverError(ctx context.Context, w http.ResponseWriter, err error) {
+	observability.Logger(ctx).ErrorContext(ctx, "handler: internal", "err", err)
 	httpx.WriteError(w, http.StatusInternalServerError, httpx.CodeInternal, "internal error", nil)
 }
 

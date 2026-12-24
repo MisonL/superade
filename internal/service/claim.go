@@ -84,6 +84,7 @@ func (s *Service) ClaimRun(ctx context.Context, sub authz.Subject, runID, runtim
 		if err != nil {
 			return newError(httpStatusInternal, "claim_run", err.Error())
 		}
+		s.metrics.ObserveRunTransition(run.State, domain.RunClaimed)
 		lease, err := s.acquireLeaseWithTTL(ctx, tx, wsID, updated, runtimeID, ttl)
 		if err != nil {
 			return err

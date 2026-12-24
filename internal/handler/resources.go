@@ -28,7 +28,7 @@ func (h *Handler) createWorkspace(w http.ResponseWriter, r *http.Request, _ cont
 		Slug: req.Slug, DisplayName: req.DisplayName, Settings: req.Settings,
 	})
 	if err != nil {
-		h.mapDomainError(w, err)
+		h.mapDomainError(r.Context(), w, err)
 		return
 	}
 	httpx.WriteJSON(w, http.StatusCreated, toWorkspace(ws))
@@ -38,7 +38,7 @@ func (h *Handler) getWorkspace(w http.ResponseWriter, r *http.Request, _ context
 	sub := p.Subject()
 	ws, err := h.domain.GetWorkspace(r.Context(), sub, r.PathValue("id"))
 	if err != nil {
-		h.mapDomainError(w, err)
+		h.mapDomainError(r.Context(), w, err)
 		return
 	}
 	httpx.WriteJSON(w, http.StatusOK, toWorkspace(ws))
@@ -48,7 +48,7 @@ func (h *Handler) listWorkspaces(w http.ResponseWriter, r *http.Request, _ conte
 	sub := p.Subject()
 	rows, err := h.domain.ListWorkspaces(r.Context(), sub, queryInt(r, "limit", 50), queryInt(r, "offset", 0))
 	if err != nil {
-		h.mapDomainError(w, err)
+		h.mapDomainError(r.Context(), w, err)
 		return
 	}
 	items := make([]workspaceView, 0, len(rows))
@@ -68,7 +68,7 @@ func (h *Handler) updateWorkspace(w http.ResponseWriter, r *http.Request, _ cont
 	// 路径 id 与作用域必须一致：避免拿 A 的身份改 B。
 	id := r.PathValue("id")
 	if id != "" && id != sub.WorkspaceID {
-		h.mapDomainError(w, service.NewForbidden("cross_workspace", "只能操作自己作用域内的 workspace"))
+		h.mapDomainError(r.Context(), w, service.NewForbidden("cross_workspace", "只能操作自己作用域内的 workspace"))
 		return
 	}
 	var req updateWorkspaceReq
@@ -79,7 +79,7 @@ func (h *Handler) updateWorkspace(w http.ResponseWriter, r *http.Request, _ cont
 		DisplayName: req.DisplayName, Settings: req.Settings,
 	})
 	if err != nil {
-		h.mapDomainError(w, err)
+		h.mapDomainError(r.Context(), w, err)
 		return
 	}
 	httpx.WriteJSON(w, http.StatusOK, toWorkspace(ws))
@@ -89,12 +89,12 @@ func (h *Handler) deleteWorkspace(w http.ResponseWriter, r *http.Request, _ cont
 	sub := p.Subject()
 	id := r.PathValue("id")
 	if id != "" && id != sub.WorkspaceID {
-		h.mapDomainError(w, service.NewForbidden("cross_workspace", "只能操作自己作用域内的 workspace"))
+		h.mapDomainError(r.Context(), w, service.NewForbidden("cross_workspace", "只能操作自己作用域内的 workspace"))
 		return
 	}
 	ws, err := h.domain.DeleteWorkspace(r.Context(), sub)
 	if err != nil {
-		h.mapDomainError(w, err)
+		h.mapDomainError(r.Context(), w, err)
 		return
 	}
 	httpx.WriteJSON(w, http.StatusOK, toWorkspace(ws))
@@ -104,7 +104,7 @@ func (h *Handler) listIssueStatuses(w http.ResponseWriter, r *http.Request, _ co
 	sub := p.Subject()
 	rows, err := h.domain.ListIssueStatuses(r.Context(), sub)
 	if err != nil {
-		h.mapDomainError(w, err)
+		h.mapDomainError(r.Context(), w, err)
 		return
 	}
 	items := make([]statusView, 0, len(rows))
@@ -130,7 +130,7 @@ func (h *Handler) createProject(w http.ResponseWriter, r *http.Request, _ contex
 	}
 	proj, err := h.domain.CreateProject(r.Context(), sub, req.Name, req.Slug, dereq(req.Visibility))
 	if err != nil {
-		h.mapDomainError(w, err)
+		h.mapDomainError(r.Context(), w, err)
 		return
 	}
 	httpx.WriteJSON(w, http.StatusCreated, toProject(proj))
@@ -140,7 +140,7 @@ func (h *Handler) getProject(w http.ResponseWriter, r *http.Request, _ context.C
 	sub := p.Subject()
 	proj, err := h.domain.GetProject(r.Context(), sub, r.PathValue("id"))
 	if err != nil {
-		h.mapDomainError(w, err)
+		h.mapDomainError(r.Context(), w, err)
 		return
 	}
 	httpx.WriteJSON(w, http.StatusOK, toProject(proj))
@@ -150,7 +150,7 @@ func (h *Handler) listProjects(w http.ResponseWriter, r *http.Request, _ context
 	sub := p.Subject()
 	rows, err := h.domain.ListProjects(r.Context(), sub, queryInt(r, "limit", 50), queryInt(r, "offset", 0))
 	if err != nil {
-		h.mapDomainError(w, err)
+		h.mapDomainError(r.Context(), w, err)
 		return
 	}
 	items := make([]projectView, 0, len(rows))
@@ -169,7 +169,7 @@ func (h *Handler) updateProject(w http.ResponseWriter, r *http.Request, _ contex
 	proj, err := h.domain.UpdateProject(r.Context(), sub, r.PathValue("id"),
 		nameOrEmpty(req.Name), req.Visibility)
 	if err != nil {
-		h.mapDomainError(w, err)
+		h.mapDomainError(r.Context(), w, err)
 		return
 	}
 	httpx.WriteJSON(w, http.StatusOK, toProject(proj))
@@ -179,7 +179,7 @@ func (h *Handler) deleteProject(w http.ResponseWriter, r *http.Request, _ contex
 	sub := p.Subject()
 	proj, err := h.domain.DeleteProject(r.Context(), sub, r.PathValue("id"))
 	if err != nil {
-		h.mapDomainError(w, err)
+		h.mapDomainError(r.Context(), w, err)
 		return
 	}
 	httpx.WriteJSON(w, http.StatusOK, toProject(proj))

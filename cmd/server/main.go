@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log"
 	"net/http"
 	"os"
@@ -19,16 +20,19 @@ import (
 	"github.com/superade/superade/internal/handler"
 	"github.com/superade/superade/internal/identity"
 	"github.com/superade/superade/internal/keystore"
+	"github.com/superade/superade/internal/observability"
 	"github.com/superade/superade/internal/service"
 	"github.com/superade/superade/internal/store"
 	"github.com/superade/superade/internal/vcs"
 	"github.com/superade/superade/internal/version"
 )
 
-// newRouter 组装健康探针与业务 API。db 为空时只服务探针（没配数据库也能做
-// 容器就绪检查），此时 /api/v1 除 ping 外没有路由，ServeMux 自然回 404。
-func newRouter(db *pgxpool.Pool, keys *keystore.Store, webhookBaseURL string) (*http.ServeMux, error) {
+// newRouter 组装健康探针、/metrics 与业务 API。db 为空时只服务探针（没配数据库
+// 也能做容器就绪检查），此时 /api/v1 除 ping 外没有路由，ServeMux 自然回 404。
+// /metrics 始终挂载且不走 JWT（M5-E；自托管的访问边界见 docs/observability.md）。
+func newRouter(db *pgxpool.Pool, keys *keystore.Store, webhookBaseURL string, m *observability.Metrics) (*http.ServeMux, error) {
 	mux := http.NewServeMux()
+	mux.Handle("GET /metrics", m.Handler())
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		if db == nil {
 			w.WriteHeader(http.StatusOK)
@@ -51,7 +55,7 @@ func newRouter(db *pgxpool.Pool, keys *keystore.Store, webhookBaseURL string) (*
 		if keys == nil {
 			return nil, errors.New("server: keystore required when database is configured")
 		}
-		if err := mountAPI(mux, db, keys, webhookBaseURL); err != nil {
+		if err := mountAPI(mux, db, keys, webhookBaseURL, m); err != nil {
 			return nil, err
 		}
 	}
@@ -60,7 +64,7 @@ func newRouter(db *pgxpool.Pool, keys *keystore.Store, webhookBaseURL string) (*
 
 // mountAPI 装配 M4-C（身份/授权/human_override）与 MISON-8（issue/run 领域服务）：
 // 两边共用同一把链密钥（keystore chain）、同一个 Gate 与同一个 Handler。
-func mountAPI(mux *http.ServeMux, db *pgxpool.Pool, keys *keystore.Store, webhookBaseURL string) error {
+func mountAPI(mux *http.ServeMux, db *pgxpool.Pool, keys *keystore.Store, webhookBaseURL string, m *observability.Metrics) error {
 	jwtKey, err := keys.Key(keystore.KeyJWT)
 	if err != nil {
 		return err
@@ -81,7 +85,7 @@ func mountAPI(mux *http.ServeMux, db *pgxpool.Pool, keys *keystore.Store, webhoo
 	if err != nil {
 		return err
 	}
-	appender := &audit.Appender{Key: chainKey}
+	appender := &audit.Appender{Key: chainKey, OnAppend: m.ObserveAuditAppend}
 	idsvc, err := identity.NewService(identity.Deps{Pool: db, Issuer: iss, Envelope: env, Chain: appender})
 	if err != nil {
 		return err
@@ -102,6 +106,7 @@ func mountAPI(mux *http.ServeMux, db *pgxpool.Pool, keys *keystore.Store, webhoo
 		Secrets:        &service.EnvelopeSecrets{Env: env},
 		WebhookBaseURL: webhookBaseURL,
 		Log:            log.Default(),
+		Metrics:        m,
 	})
 	if err != nil {
 		return err
@@ -109,7 +114,7 @@ func mountAPI(mux *http.ServeMux, db *pgxpool.Pool, keys *keystore.Store, webhoo
 	hub.SetService(domain)
 	h, err := handler.New(handler.Deps{
 		Identity: idsvc, Issuer: iss, Gate: gate, Override: override,
-		Domain: domain, Hub: hub, Log: log.Default(),
+		Domain: domain, Hub: hub, Log: log.Default(), Metrics: m,
 	})
 	if err != nil {
 		return err
@@ -120,6 +125,18 @@ func mountAPI(mux *http.ServeMux, db *pgxpool.Pool, keys *keystore.Store, webhoo
 
 // 启动即打印版本：自托管排障时第一件事就是确认线上跑的是哪个构建。
 func main() {
+	// M5-E：先装日志（SUPERADE_LOG_FORMAT=json 可选），再谈其它输出。
+	// 未知格式大声告警并退回 text——可观测配置错误不该阻止服务启动，但绝不静默。
+	if err := observability.Setup(envOr("SUPERADE_LOG_FORMAT", "text")); err != nil {
+		fmt.Fprintf(os.Stderr, "warning: %v (falling back to text log format)\n", err)
+		if err := observability.Setup("text"); err != nil {
+			log.Fatalf("server: logging: %v", err)
+		}
+	}
+	// 标准库 log（含 http.Server 错误日志与库内 log.Printf）桥接进同一脱敏出口。
+	log.SetFlags(0)
+	log.SetOutput(observability.LogWriter())
+
 	log.Printf("superade-server %s", version.Get().String())
 	cfg, err := config.Load()
 	if err != nil {
@@ -145,11 +162,13 @@ func main() {
 		}
 	}
 
-	router, err := newRouter(db, keys, cfg.WebhookBaseURL)
+	m := observability.NewMetrics()
+	router, err := newRouter(db, keys, cfg.WebhookBaseURL, m)
 	if err != nil {
 		log.Fatalf("server: routes: %v", err)
 	}
-	srv := &http.Server{Addr: cfg.HTTPAddr, Handler: router, ReadHeaderTimeout: 5 * time.Second}
+	// 中间件链：HTTP 指标 -> request_id -> 业务路由（测试走同一条链，见 main_test）。
+	srv := &http.Server{Addr: cfg.HTTPAddr, Handler: observability.Wrap(router, m), ReadHeaderTimeout: 5 * time.Second}
 	go func() {
 		log.Printf("server listening on %s", cfg.HTTPAddr)
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {

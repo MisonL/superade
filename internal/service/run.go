@@ -555,6 +555,7 @@ func (s *Service) applyRunTransition(
 		}
 		return transitionOutcome{}, newError(httpStatusInternal, "transition_run", err.Error())
 	}
+	s.metrics.ObserveRunTransition(from, to)
 
 	// 证据经 VCS CI 核验通过时，把同一 head 的开放 PR 行标 head_sha_verified（评审/合并门的展示依据）。
 	if ciVerifiedHead != "" {
@@ -617,6 +618,8 @@ func (s *Service) markBlocked(ctx context.Context, tx pgx.Tx, q *sqlc.Queries, w
 	}
 	if errors.Is(err, pgx.ErrNoRows) {
 		updated = run
+	} else if err == nil {
+		s.metrics.ObserveRunTransition(run.State, domain.RunBlocked)
 	}
 	// blocked 不是占用态：等人答复期间 daemon 不该还握着运行权
 	if err := s.releaseLease(ctx, tx, run.ID, updated); err != nil {

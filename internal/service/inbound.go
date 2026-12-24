@@ -33,6 +33,7 @@ import (
 	"github.com/superade/superade/internal/authz"
 	"github.com/superade/superade/internal/crypto"
 	"github.com/superade/superade/internal/ids"
+	"github.com/superade/superade/internal/observability"
 	"github.com/superade/superade/internal/store/sqlc"
 	"github.com/superade/superade/internal/vcs"
 )
@@ -372,7 +373,8 @@ func (s *Service) auditInboundBestEffort(ctx context.Context, wsID, provider, ta
 		return aerr
 	})
 	if err != nil {
-		s.logf("inbound audit failed ws=%s verb=%s target=%s: %v", wsID, verb, target, err)
+		observability.Logger(ctx).ErrorContext(ctx, "inbound audit failed",
+			"workspace_id", wsID, "verb", verb, "target", target, "err", err)
 	}
 }
 

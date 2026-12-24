@@ -31,7 +31,7 @@ func (h *Handler) triggerPreview(w http.ResponseWriter, r *http.Request, _ conte
 		SteerRunID: req.SteerRunID, EditingCommentID: req.EditingCommentID,
 	})
 	if err != nil {
-		h.mapDomainError(w, err)
+		h.mapDomainError(r.Context(), w, err)
 		return
 	}
 	httpx.WriteJSON(w, http.StatusOK, res)
@@ -40,7 +40,7 @@ func (h *Handler) triggerPreview(w http.ResponseWriter, r *http.Request, _ conte
 func (h *Handler) mentionCandidates(w http.ResponseWriter, r *http.Request, _ context.Context, p *identity.Principal) {
 	rows, err := h.domain.MentionCandidates(r.Context(), p.Subject(), queryStr(r, "q"))
 	if err != nil {
-		h.mapDomainError(w, err)
+		h.mapDomainError(r.Context(), w, err)
 		return
 	}
 	httpx.WriteJSON(w, http.StatusOK, map[string]any{"candidates": rows})
@@ -67,7 +67,7 @@ func (h *Handler) registerCollab(mux *http.ServeMux) {
 func (h *Handler) verifyRepo(w http.ResponseWriter, r *http.Request, _ context.Context, p *identity.Principal) {
 	out, err := h.domain.VerifyRepo(r.Context(), p.Subject(), r.PathValue("id"))
 	if err != nil {
-		h.mapDomainError(w, err)
+		h.mapDomainError(r.Context(), w, err)
 		return
 	}
 	httpx.WriteJSON(w, http.StatusOK, out)
@@ -87,7 +87,7 @@ func (h *Handler) createAgent(w http.ResponseWriter, r *http.Request, _ context.
 		Name: req.Name, Model: req.Model, Instructions: req.Instructions, Visibility: req.Visibility,
 	})
 	if err != nil {
-		h.mapDomainError(w, err)
+		h.mapDomainError(r.Context(), w, err)
 		return
 	}
 	httpx.WriteJSON(w, http.StatusCreated, map[string]any{
@@ -98,7 +98,7 @@ func (h *Handler) createAgent(w http.ResponseWriter, r *http.Request, _ context.
 func (h *Handler) listAgents(w http.ResponseWriter, r *http.Request, _ context.Context, p *identity.Principal) {
 	rows, err := h.domain.ListAgents(r.Context(), p.Subject())
 	if err != nil {
-		h.mapDomainError(w, err)
+		h.mapDomainError(r.Context(), w, err)
 		return
 	}
 	httpx.WriteJSON(w, http.StatusOK, map[string]any{"items": rows})
@@ -107,7 +107,7 @@ func (h *Handler) listAgents(w http.ResponseWriter, r *http.Request, _ context.C
 func (h *Handler) listRuntimes(w http.ResponseWriter, r *http.Request, _ context.Context, p *identity.Principal) {
 	rows, err := h.domain.ListRuntimes(r.Context(), p.Subject())
 	if err != nil {
-		h.mapDomainError(w, err)
+		h.mapDomainError(r.Context(), w, err)
 		return
 	}
 	httpx.WriteJSON(w, http.StatusOK, map[string]any{"items": rows})
