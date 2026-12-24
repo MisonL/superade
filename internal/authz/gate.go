@@ -27,6 +27,10 @@ const (
 	VerbProjectRepo     = "project.repo_manage"
 	// MISON-22：issue_context 结构化状态。读随 issue 可读性；写仅人类（服务端流程另走内部口）。
 	VerbContextWrite = "issue_context.write"
+	// MISON-17：站内收件箱。个人视图，只有人类本人可读写——agent 不是人类通知的收件人，
+	// 也不得枚举他人收件箱（actorsFor 收口在 Gate，不在 handler 里另判）。
+	VerbInboxRead  = "inbox.read"
+	VerbInboxWrite = "inbox.write"
 )
 
 // rolesFor 是 verb -> 允许的 membership 角色。
@@ -52,6 +56,9 @@ var rolesFor = map[string]map[string]bool{
 	VerbProjectRepo:   {"owner": true, "admin": true},
 	// 上下文是"决策与返工要求"的权威记录：readonly 角色不能改（SPEC-P1-02 §5）。
 	VerbContextWrite: {"owner": true, "admin": true, "member": true},
+	// 收件箱跟着人走：任何 membership 角色都能读自己的行（readonly 也要知道找它评审）。
+	VerbInboxRead:  {"owner": true, "admin": true, "member": true, "readonly": true},
+	VerbInboxWrite: {"owner": true, "admin": true, "member": true, "readonly": true},
 }
 
 // actorsFor 是 verb -> 允许的 actor 类型。缺省 = user/agent/system 均可（角色表继续收紧）。
@@ -70,6 +77,8 @@ var actorsFor = map[string]map[string]bool{
 	VerbProjectRepo:     {"user": true},
 	// P1a Must#13 的边界：agent token 不得直接写 issue_context（只有 user 与服务端流程）。
 	VerbContextWrite: {"user": true},
+	VerbInboxRead:    {"user": true},
+	VerbInboxWrite:   {"user": true},
 }
 
 // RBAC 是 M1 最小权限矩阵的 Gate 实现（ADR-014 §2：判定收口单一入口）。
