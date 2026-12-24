@@ -63,6 +63,16 @@ SUPERADE_DATABASE_URL='postgres://postgres@localhost:5432/superade_test?sslmode=
 ./bin/superade login --server http://127.0.0.1:8080 --email owner@example.com --password 'choose-a-passphrase'
 ```
 
+起 Web 界面（个人档最小闭环：登录/建项目/建需求/派 run/看 diff/审合并）：
+
+```console
+cd web
+npm ci
+SUPERADE_API_BASE=http://127.0.0.1:8080 npm run dev   # http://localhost:3000
+```
+
+首启在登录页切到「初始化」建 owner；已有账号直接登录。
+
 完整自动走一遍首启漏斗（自己起 server、init、login、校验 `auth/me` 与重复 bootstrap 409）：
 
 ```console
@@ -95,6 +105,8 @@ make clean        # 清掉 bin/ dist/
 | `cmd/server` | HTTP/WebSocket 服务端（REST `/api/v1`、健康检查） |
 | `cmd/daemon` | 跑在用户机器上的执行器：领取 run、执行 agent、上报证据 |
 | `cmd/cli` | `superade` 命令行：version / init / login / migrate |
+| `web/` | Web 端（Next.js + TypeScript + React）：闭环 UI、看板、路由预览、评审 |
+| `internal/daemon` | daemon 客户端与 OS 级最小隔离（单元目录/env 洗除/出网 allowlist） |
 | `internal/domain` | 纯领域规则：run 状态机（14 态 + 守卫）、触发意图映射，不依赖 DB/HTTP |
 | `internal/service` | 用例编排：同事务落业务写 + 审计事件 + 租约 |
 | `internal/audit` | 审计事件脊柱：`HMAC-SHA256(chain_key, prev_hash ‖ 事件)` 链 |
