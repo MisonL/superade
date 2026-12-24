@@ -289,13 +289,15 @@ type Notification struct {
 }
 
 type PendingClaim struct {
-	ID             string    `json:"id"`
-	WorkspaceID    string    `json:"workspace_id"`
-	Provider       string    `json:"provider"`
-	ExternalUserID string    `json:"external_user_id"`
-	Payload        []byte    `json:"payload"`
-	Status         string    `json:"status"`
-	CreatedAt      time.Time `json:"created_at"`
+	ID             string     `json:"id"`
+	WorkspaceID    string     `json:"workspace_id"`
+	Provider       string     `json:"provider"`
+	ExternalUserID string     `json:"external_user_id"`
+	Payload        []byte     `json:"payload"`
+	Status         string     `json:"status"`
+	CreatedAt      time.Time  `json:"created_at"`
+	ClaimedBy      *string    `json:"claimed_by"`
+	ClaimedAt      *time.Time `json:"claimed_at"`
 }
 
 type PrRef struct {
