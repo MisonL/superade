@@ -40,7 +40,7 @@ VALUES (
   $1, $2, $3, $9, $4, $5,
   $6, $7, $10, $8, $11
 )
-RETURNING id, workspace_id, issue_id, parent_id, author_type, author_id, content, created_at, deleted_at, source, intent, mentions, steer_run_id
+RETURNING id, workspace_id, issue_id, parent_id, author_type, author_id, content, created_at, deleted_at, source, intent, mentions, steer_run_id, search_text
 `
 
 type CreateCommentParams struct {
@@ -86,6 +86,7 @@ func (q *Queries) CreateComment(ctx context.Context, arg CreateCommentParams) (C
 		&i.Intent,
 		&i.Mentions,
 		&i.SteerRunID,
+		&i.SearchText,
 	)
 	return i, err
 }
@@ -101,7 +102,7 @@ VALUES (
   $10, $11, $12, $13,
   $7, $8, $9, $14
 )
-RETURNING id, workspace_id, number, title, description, status, assignee_type, assignee_id, project_id, priority, created_at, updated_at, deleted_at, acceptance, ci_mode, source, originator_user_id, review_requested_at
+RETURNING id, workspace_id, number, title, description, status, assignee_type, assignee_id, project_id, priority, created_at, updated_at, deleted_at, acceptance, ci_mode, source, originator_user_id, review_requested_at, search_text
 `
 
 type CreateIssueParams struct {
@@ -158,6 +159,7 @@ func (q *Queries) CreateIssue(ctx context.Context, arg CreateIssueParams) (Issue
 		&i.Source,
 		&i.OriginatorUserID,
 		&i.ReviewRequestedAt,
+		&i.SearchText,
 	)
 	return i, err
 }
@@ -277,7 +279,7 @@ func (q *Queries) CreateTriggerOutcome(ctx context.Context, arg CreateTriggerOut
 }
 
 const getComment = `-- name: GetComment :one
-SELECT id, workspace_id, issue_id, parent_id, author_type, author_id, content, created_at, deleted_at, source, intent, mentions, steer_run_id FROM comment
+SELECT id, workspace_id, issue_id, parent_id, author_type, author_id, content, created_at, deleted_at, source, intent, mentions, steer_run_id, search_text FROM comment
 WHERE workspace_id = $1 AND id = $2 AND deleted_at IS NULL
 `
 
@@ -303,12 +305,13 @@ func (q *Queries) GetComment(ctx context.Context, arg GetCommentParams) (Comment
 		&i.Intent,
 		&i.Mentions,
 		&i.SteerRunID,
+		&i.SearchText,
 	)
 	return i, err
 }
 
 const getIssue = `-- name: GetIssue :one
-SELECT id, workspace_id, number, title, description, status, assignee_type, assignee_id, project_id, priority, created_at, updated_at, deleted_at, acceptance, ci_mode, source, originator_user_id, review_requested_at FROM issue
+SELECT id, workspace_id, number, title, description, status, assignee_type, assignee_id, project_id, priority, created_at, updated_at, deleted_at, acceptance, ci_mode, source, originator_user_id, review_requested_at, search_text FROM issue
 WHERE workspace_id = $1 AND id = $2 AND deleted_at IS NULL
 `
 
@@ -339,12 +342,13 @@ func (q *Queries) GetIssue(ctx context.Context, arg GetIssueParams) (Issue, erro
 		&i.Source,
 		&i.OriginatorUserID,
 		&i.ReviewRequestedAt,
+		&i.SearchText,
 	)
 	return i, err
 }
 
 const getIssueByNumber = `-- name: GetIssueByNumber :one
-SELECT id, workspace_id, number, title, description, status, assignee_type, assignee_id, project_id, priority, created_at, updated_at, deleted_at, acceptance, ci_mode, source, originator_user_id, review_requested_at FROM issue
+SELECT id, workspace_id, number, title, description, status, assignee_type, assignee_id, project_id, priority, created_at, updated_at, deleted_at, acceptance, ci_mode, source, originator_user_id, review_requested_at, search_text FROM issue
 WHERE workspace_id = $1 AND number = $2 AND deleted_at IS NULL
 `
 
@@ -375,6 +379,7 @@ func (q *Queries) GetIssueByNumber(ctx context.Context, arg GetIssueByNumberPara
 		&i.Source,
 		&i.OriginatorUserID,
 		&i.ReviewRequestedAt,
+		&i.SearchText,
 	)
 	return i, err
 }
@@ -406,7 +411,7 @@ const issueRequestReview = `-- name: IssueRequestReview :one
 UPDATE issue
 SET review_requested_at = now(), updated_at = now()
 WHERE workspace_id = $1 AND id = $2 AND deleted_at IS NULL
-RETURNING id, workspace_id, number, title, description, status, assignee_type, assignee_id, project_id, priority, created_at, updated_at, deleted_at, acceptance, ci_mode, source, originator_user_id, review_requested_at
+RETURNING id, workspace_id, number, title, description, status, assignee_type, assignee_id, project_id, priority, created_at, updated_at, deleted_at, acceptance, ci_mode, source, originator_user_id, review_requested_at, search_text
 `
 
 type IssueRequestReviewParams struct {
@@ -436,30 +441,40 @@ func (q *Queries) IssueRequestReview(ctx context.Context, arg IssueRequestReview
 		&i.Source,
 		&i.OriginatorUserID,
 		&i.ReviewRequestedAt,
+		&i.SearchText,
 	)
 	return i, err
 }
 
 const listCommentsByIssue = `-- name: ListCommentsByIssue :many
-SELECT id, workspace_id, issue_id, parent_id, author_type, author_id, content, created_at, deleted_at, source, intent, mentions, steer_run_id FROM comment
+SELECT id, workspace_id, issue_id, parent_id, author_type, author_id, content, created_at, deleted_at, source, intent, mentions, steer_run_id, search_text FROM comment
 WHERE workspace_id = $1 AND issue_id = $2 AND deleted_at IS NULL
-ORDER BY created_at
+  AND ($5::text IS NULL OR search_text ILIKE $5::text)
+ORDER BY CASE WHEN $6::text IS NULL THEN 0
+              ELSE -similarity(search_text, $6::text) END,
+         created_at, id
 LIMIT $3 OFFSET $4
 `
 
 type ListCommentsByIssueParams struct {
-	WorkspaceID string `json:"workspace_id"`
-	IssueID     string `json:"issue_id"`
-	Limit       int32  `json:"limit"`
-	Offset      int32  `json:"offset"`
+	WorkspaceID string  `json:"workspace_id"`
+	IssueID     string  `json:"issue_id"`
+	Limit       int32   `json:"limit"`
+	Offset      int32   `json:"offset"`
+	QPattern    *string `json:"q_pattern"`
+	Q           *string `json:"q"`
 }
 
+// 搜索（MISON-27）：q_pattern 同 ListIssues 的服务端转义口径。不匹配时保持
+// created_at 线程序；匹配时相关度优先、以 (created_at, id) 收尾保分页稳定。
 func (q *Queries) ListCommentsByIssue(ctx context.Context, arg ListCommentsByIssueParams) ([]Comment, error) {
 	rows, err := q.db.Query(ctx, listCommentsByIssue,
 		arg.WorkspaceID,
 		arg.IssueID,
 		arg.Limit,
 		arg.Offset,
+		arg.QPattern,
+		arg.Q,
 	)
 	if err != nil {
 		return nil, err
@@ -482,6 +497,7 @@ func (q *Queries) ListCommentsByIssue(ctx context.Context, arg ListCommentsByIss
 			&i.Intent,
 			&i.Mentions,
 			&i.SteerRunID,
+			&i.SearchText,
 		); err != nil {
 			return nil, err
 		}
@@ -526,22 +542,26 @@ func (q *Queries) ListIssueStatuses(ctx context.Context, workspaceID string) ([]
 }
 
 const listIssues = `-- name: ListIssues :many
-SELECT i.id, i.workspace_id, i.number, i.title, i.description, i.status, i.assignee_type, i.assignee_id, i.project_id, i.priority, i.created_at, i.updated_at, i.deleted_at, i.acceptance, i.ci_mode, i.source, i.originator_user_id, i.review_requested_at FROM issue i
+SELECT i.id, i.workspace_id, i.number, i.title, i.description, i.status, i.assignee_type, i.assignee_id, i.project_id, i.priority, i.created_at, i.updated_at, i.deleted_at, i.acceptance, i.ci_mode, i.source, i.originator_user_id, i.review_requested_at, i.search_text FROM issue i
 WHERE i.workspace_id = $1
   AND i.deleted_at IS NULL
   AND ($4::text IS NULL OR i.project_id = $4)
   AND ($5::text IS NULL OR i.status = $5)
   AND ($6::text IS NULL OR i.assignee_id = $6)
+  AND ($7::text IS NULL
+       OR i.search_text ILIKE $7::text)
   AND (i.project_id IS NULL
-       OR $7::bool IS TRUE
+       OR $8::bool IS TRUE
        OR NOT EXISTS (SELECT 1 FROM project p
                       WHERE p.workspace_id = i.workspace_id AND p.id = i.project_id
                         AND p.visibility = 'private')
        OR EXISTS (SELECT 1 FROM project_member pm
                   WHERE pm.workspace_id = i.workspace_id AND pm.project_id = i.project_id
-                    AND pm.member_type = $8::text
-                    AND pm.member_id = $9::text))
-ORDER BY i.number DESC
+                    AND pm.member_type = $9::text
+                    AND pm.member_id = $10::text))
+ORDER BY CASE WHEN $11::text IS NULL THEN 0
+              ELSE -similarity(i.search_text, $11::text) END,
+         i.number DESC, i.id
 LIMIT $2 OFFSET $3
 `
 
@@ -552,13 +572,19 @@ type ListIssuesParams struct {
 	ProjectID   *string `json:"project_id"`
 	Status      *string `json:"status"`
 	AssigneeID  *string `json:"assignee_id"`
+	QPattern    *string `json:"q_pattern"`
 	AdminBypass *bool   `json:"admin_bypass"`
 	ViewerType  *string `json:"viewer_type"`
 	ViewerID    *string `json:"viewer_id"`
+	Q           *string `json:"q"`
 }
 
 // 可见性收紧（MISON-14）：挂在私有项目下、调用者既非 project_member 又非
 // workspace owner/admin（admin_bypass）的 issue 不出现在列表里。
+// 搜索（MISON-27）：q 非空时按 search_text 的 trigram 子串匹配（ILIKE 模式在服务端
+// 转义过 %/_/\，这里不再二次加工）；相关度用 pg_trgm similarity 现算，排序键以
+// (number DESC, id) 收尾钉死，保证分页稳定。可见性过滤与 q 同时生效——搜索不是
+// 绕过 RBAC 的后门。
 func (q *Queries) ListIssues(ctx context.Context, arg ListIssuesParams) ([]Issue, error) {
 	rows, err := q.db.Query(ctx, listIssues,
 		arg.WorkspaceID,
@@ -567,9 +593,11 @@ func (q *Queries) ListIssues(ctx context.Context, arg ListIssuesParams) ([]Issue
 		arg.ProjectID,
 		arg.Status,
 		arg.AssigneeID,
+		arg.QPattern,
 		arg.AdminBypass,
 		arg.ViewerType,
 		arg.ViewerID,
+		arg.Q,
 	)
 	if err != nil {
 		return nil, err
@@ -597,6 +625,7 @@ func (q *Queries) ListIssues(ctx context.Context, arg ListIssuesParams) ([]Issue
 			&i.Source,
 			&i.OriginatorUserID,
 			&i.ReviewRequestedAt,
+			&i.SearchText,
 		); err != nil {
 			return nil, err
 		}
@@ -810,7 +839,7 @@ const softDeleteComment = `-- name: SoftDeleteComment :one
 UPDATE comment
 SET deleted_at = now()
 WHERE workspace_id = $1 AND id = $2 AND deleted_at IS NULL
-RETURNING id, workspace_id, issue_id, parent_id, author_type, author_id, content, created_at, deleted_at, source, intent, mentions, steer_run_id
+RETURNING id, workspace_id, issue_id, parent_id, author_type, author_id, content, created_at, deleted_at, source, intent, mentions, steer_run_id, search_text
 `
 
 type SoftDeleteCommentParams struct {
@@ -835,6 +864,7 @@ func (q *Queries) SoftDeleteComment(ctx context.Context, arg SoftDeleteCommentPa
 		&i.Intent,
 		&i.Mentions,
 		&i.SteerRunID,
+		&i.SearchText,
 	)
 	return i, err
 }
@@ -843,7 +873,7 @@ const softDeleteIssue = `-- name: SoftDeleteIssue :one
 UPDATE issue
 SET deleted_at = now(), updated_at = now()
 WHERE workspace_id = $1 AND id = $2 AND deleted_at IS NULL
-RETURNING id, workspace_id, number, title, description, status, assignee_type, assignee_id, project_id, priority, created_at, updated_at, deleted_at, acceptance, ci_mode, source, originator_user_id, review_requested_at
+RETURNING id, workspace_id, number, title, description, status, assignee_type, assignee_id, project_id, priority, created_at, updated_at, deleted_at, acceptance, ci_mode, source, originator_user_id, review_requested_at, search_text
 `
 
 type SoftDeleteIssueParams struct {
@@ -873,6 +903,7 @@ func (q *Queries) SoftDeleteIssue(ctx context.Context, arg SoftDeleteIssueParams
 		&i.Source,
 		&i.OriginatorUserID,
 		&i.ReviewRequestedAt,
+		&i.SearchText,
 	)
 	return i, err
 }
@@ -881,7 +912,7 @@ const updateCommentContent = `-- name: UpdateCommentContent :one
 UPDATE comment
 SET content = $3
 WHERE workspace_id = $1 AND id = $2 AND deleted_at IS NULL
-RETURNING id, workspace_id, issue_id, parent_id, author_type, author_id, content, created_at, deleted_at, source, intent, mentions, steer_run_id
+RETURNING id, workspace_id, issue_id, parent_id, author_type, author_id, content, created_at, deleted_at, source, intent, mentions, steer_run_id, search_text
 `
 
 type UpdateCommentContentParams struct {
@@ -907,6 +938,7 @@ func (q *Queries) UpdateCommentContent(ctx context.Context, arg UpdateCommentCon
 		&i.Intent,
 		&i.Mentions,
 		&i.SteerRunID,
+		&i.SearchText,
 	)
 	return i, err
 }
@@ -921,7 +953,7 @@ SET title       = COALESCE($3, title),
     ci_mode     = COALESCE($8, ci_mode),
     updated_at  = now()
 WHERE workspace_id = $1 AND id = $2 AND deleted_at IS NULL
-RETURNING id, workspace_id, number, title, description, status, assignee_type, assignee_id, project_id, priority, created_at, updated_at, deleted_at, acceptance, ci_mode, source, originator_user_id, review_requested_at
+RETURNING id, workspace_id, number, title, description, status, assignee_type, assignee_id, project_id, priority, created_at, updated_at, deleted_at, acceptance, ci_mode, source, originator_user_id, review_requested_at, search_text
 `
 
 type UpdateIssueParams struct {
@@ -966,6 +998,7 @@ func (q *Queries) UpdateIssue(ctx context.Context, arg UpdateIssueParams) (Issue
 		&i.Source,
 		&i.OriginatorUserID,
 		&i.ReviewRequestedAt,
+		&i.SearchText,
 	)
 	return i, err
 }
@@ -976,7 +1009,7 @@ SET assignee_type = $3,
     assignee_id   = $4,
     updated_at    = now()
 WHERE workspace_id = $1 AND id = $2 AND deleted_at IS NULL
-RETURNING id, workspace_id, number, title, description, status, assignee_type, assignee_id, project_id, priority, created_at, updated_at, deleted_at, acceptance, ci_mode, source, originator_user_id, review_requested_at
+RETURNING id, workspace_id, number, title, description, status, assignee_type, assignee_id, project_id, priority, created_at, updated_at, deleted_at, acceptance, ci_mode, source, originator_user_id, review_requested_at, search_text
 `
 
 type UpdateIssueAssigneeParams struct {
@@ -1013,6 +1046,7 @@ func (q *Queries) UpdateIssueAssignee(ctx context.Context, arg UpdateIssueAssign
 		&i.Source,
 		&i.OriginatorUserID,
 		&i.ReviewRequestedAt,
+		&i.SearchText,
 	)
 	return i, err
 }
@@ -1021,7 +1055,7 @@ const updateIssueStatus = `-- name: UpdateIssueStatus :one
 UPDATE issue
 SET status = $3, updated_at = now()
 WHERE workspace_id = $1 AND id = $2 AND deleted_at IS NULL
-RETURNING id, workspace_id, number, title, description, status, assignee_type, assignee_id, project_id, priority, created_at, updated_at, deleted_at, acceptance, ci_mode, source, originator_user_id, review_requested_at
+RETURNING id, workspace_id, number, title, description, status, assignee_type, assignee_id, project_id, priority, created_at, updated_at, deleted_at, acceptance, ci_mode, source, originator_user_id, review_requested_at, search_text
 `
 
 type UpdateIssueStatusParams struct {
@@ -1052,6 +1086,7 @@ func (q *Queries) UpdateIssueStatus(ctx context.Context, arg UpdateIssueStatusPa
 		&i.Source,
 		&i.OriginatorUserID,
 		&i.ReviewRequestedAt,
+		&i.SearchText,
 	)
 	return i, err
 }

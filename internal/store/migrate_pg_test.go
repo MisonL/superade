@@ -47,7 +47,7 @@ func TestMigrationRoundTripPostgres(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parse dsn: %v", err)
 	}
-	poolCfg.ConnConfig.RuntimeParams["search_path"] = schema
+	poolCfg.ConnConfig.RuntimeParams["search_path"] = schema + ",public"
 	pool, err := pgxpool.NewWithConfig(ctx, poolCfg)
 	if err != nil {
 		t.Fatalf("open pool: %v", err)

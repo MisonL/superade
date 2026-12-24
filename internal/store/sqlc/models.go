@@ -116,6 +116,7 @@ type Comment struct {
 	Intent      *string    `json:"intent"`
 	Mentions    []byte     `json:"mentions"`
 	SteerRunID  *string    `json:"steer_run_id"`
+	SearchText  *string    `json:"search_text"`
 }
 
 type Credential struct {
@@ -213,6 +214,7 @@ type Issue struct {
 	Source            string     `json:"source"`
 	OriginatorUserID  *string    `json:"originator_user_id"`
 	ReviewRequestedAt *time.Time `json:"review_requested_at"`
+	SearchText        *string    `json:"search_text"`
 }
 
 type IssueContext struct {

@@ -84,7 +84,7 @@ func newFixture12(t *testing.T, webhookBase string) *fixture12 {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cfgp.ConnConfig.RuntimeParams["search_path"] = schema
+	cfgp.ConnConfig.RuntimeParams["search_path"] = schema + ",public"
 	pool, err := pgxpool.NewWithConfig(ctx, cfgp)
 	if err != nil {
 		t.Fatal(err)
