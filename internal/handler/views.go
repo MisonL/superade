@@ -213,7 +213,10 @@ func toStatus(st sqlc.IssueStatus) statusView {
 }
 
 type eventView struct {
-	Seq       int64           `json:"seq"`
+	Seq int64 `json:"seq"`
+	// Src 区分两条 seq 流（daemon 转录 / server 注入，0004 分区）。transcript 端点
+	// 的增量字段：老客户端忽略即可，前端合并时间线时必须用它辨流。
+	Src       string          `json:"src"`
 	Kind      string          `json:"kind"`
 	Payload   json.RawMessage `json:"payload,omitempty"`
 	CreatedAt *string         `json:"created_at,omitempty"`
@@ -221,7 +224,7 @@ type eventView struct {
 
 func toEvent(e sqlc.RunEvent) eventView {
 	return eventView{
-		Seq: e.Seq, Kind: e.Kind, Payload: json.RawMessage(e.Payload), CreatedAt: ts(e.CreatedAt),
+		Seq: e.Seq, Src: e.Src, Kind: e.Kind, Payload: json.RawMessage(e.Payload), CreatedAt: ts(e.CreatedAt),
 	}
 }
 
