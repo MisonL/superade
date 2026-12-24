@@ -8,6 +8,21 @@
 
 ### Added
 
+- **外部身份待认领队列（claim API / Web / CLI）**（MISON-32，M3 / SPEC-P1-03 §0(c)）：
+  把「未绑定外部身份来件挂起」做成可操作闭环。迁移 `0013_claim_record` 为 `pending_claim`
+  expand 补 `claimed_by`/`claimed_at`（附可执行 down 与队列索引），sqlc 生成物随交。新增
+  `GET /api/v1/pending-claims`（provider/status 过滤；每行带同一外部身份的来件计数与首末
+  来件时间摘要；payload 原文属外部不可信内容，任何出口不回显）、
+  `POST /api/v1/pending-claims/{id}/claim`（写 `external_identity`——同键幂等 upsert 不重复
+  行、已绑定他人显式 409 拒绝不覆盖、目标非本空间成员 422；置 bound + 绑定人/时间，事件脊柱
+  同事务留痕 actor=user 含理由；绑定后同身份来件按三要件正常放行）与
+  `POST /api/v1/pending-claims/{id}/dismiss`（置 dropped；忽略不放行，后续来件仍挂起）。
+  权限：代认领与忽略仅 workspace 管理员，普通成员只能认领给自己，agent token 一律 403
+  （新增 Gate 动作 `claim.read/bind/dismiss`，user-only）。Web 新增「认领队列」页
+  （`/claims`，非管理员只见与自己相关的可认领项）；CLI 新增 `superade claim list|bind|dismiss`
+  （`--me`/`--user`，`--output json`）。新路由集中在 `internal/handler/register_claims.go`，
+  入站三要件管道零改动。
+
 - **Gitee 代码托管适配**（MISON-30，M3 / SPEC-P1-01 §4 P1b Must、§7 M3 exit，SPEC-P1-04 §一
   「首批托管 P1b=Gitee」）：新增 `internal/vcs/gitee.go` Gitee 公开 v5 适配器（开 PR、读 PR
   状态与 `head_sha`、以提交检查 check-runs 回读该 SHA 的 CI 结论、合并门），经 `internal/vcs`
