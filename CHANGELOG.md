@@ -8,6 +8,20 @@
 
 ### Added
 
+- **外部身份待认领队列（claim API / Web / CLI）**（MISON-32，M3 / SPEC-P1-03 §0(c)）：
+  把「未绑定外部身份来件挂起」做成可操作闭环。迁移 `0013_claim_record` 为 `pending_claim`
+  expand 补 `claimed_by`/`claimed_at`（附可执行 down 与队列索引），sqlc 生成物随交。新增
+  `GET /api/v1/pending-claims`（provider/status 过滤；每行带同一外部身份的来件计数与首末
+  来件时间摘要；payload 原文属外部不可信内容，任何出口不回显）、
+  `POST /api/v1/pending-claims/{id}/claim`（写 `external_identity`——同键幂等 upsert 不重复
+  行、已绑定他人显式 409 拒绝不覆盖、目标非本空间成员 422；置 bound + 绑定人/时间，事件脊柱
+  同事务留痕 actor=user 含理由；绑定后同身份来件按三要件正常放行）与
+  `POST /api/v1/pending-claims/{id}/dismiss`（置 dropped；忽略不放行，后续来件仍挂起）。
+  权限：代认领与忽略仅 workspace 管理员，普通成员只能认领给自己，agent token 一律 403
+  （新增 Gate 动作 `claim.read/bind/dismiss`，user-only）。Web 新增「认领队列」页
+  （`/claims`，非管理员只见与自己相关的可认领项）；CLI 新增 `superade claim list|bind|dismiss`
+  （`--me`/`--user`，`--output json`）。新路由集中在 `internal/handler/register_claims.go`，
+  入站三要件管道零改动。
 - **Skills 最简可用（数字员工带技能上岗）**（MISON-33，M3-D，SPEC-P1-02 §10「P1 Should 最简可先只
   `skill`+`agent_skill_binding`」）：`skill` 表 expand 增 `description`/`content`/`visibility`/
   `created_by*`/时间戳/软删（迁移 `0014_skill_content`，附可执行 down）。新增 REST：

@@ -75,6 +75,7 @@ export default function Shell({ children }: { children: React.ReactNode }) {
     { href: "/skills", label: "技能库" },
     { href: "/costs", label: "成本" },
     { href: "/notifications", label: "通知", badge: unread },
+    { href: "/claims", label: "认领队列" },
   ];
   return (
     <div className="shell">

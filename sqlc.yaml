@@ -13,6 +13,7 @@ sql:
       - "migrations/0009_model_cost.up.sql"
       - "migrations/0011_replay_search.up.sql"
       - "migrations/0012_notification_inbox.up.sql"
+      - "migrations/0013_claim_record.up.sql"
       - "migrations/0014_skill_content.up.sql"
     queries: "db/queries"
     gen:

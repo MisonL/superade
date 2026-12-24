@@ -178,6 +178,13 @@ export interface DORTemplate {
   id: string; name: string; description: string; acceptance: string;
 }
 
+// MISON-32 外部身份待认领队列（与 internal/handler/register_claims.go pendingClaimView 对齐）。
+// 注意：接口从不返回 payload 原文（外部不可信内容），页面也没有可展示它的字段。
+export interface PendingClaimItem {
+  id: string; provider: string; external_user_id: string; status: string;
+  created_at?: string; claimed_by?: string; claimed_at?: string;
+  inbound_count?: number; first_seen_at?: string; last_seen_at?: string;
+}
 // MISON-33 Skills 最简集（与 internal/handler/register_skills.go 视图对齐）。
 export interface Skill {
   id: string; name: string; description: string; visibility: string; revision: number;

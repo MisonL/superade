@@ -29,6 +29,7 @@ type Querier interface {
 	// daemon 注册时把 agent 绑到它所在的 runtime：offer 查询按 agent.runtime_id 派发。
 	// runtime_id 传 NULL 表示解绑（daemon 下线或 agent 迁走）。
 	BindAgentRuntime(ctx context.Context, arg BindAgentRuntimeParams) (Agent, error)
+	BindPendingClaim(ctx context.Context, arg BindPendingClaimParams) (PendingClaim, error)
 	BindProjectRepo(ctx context.Context, arg BindProjectRepoParams) (ProjectRepo, error)
 	// spent/has_unknown：since 为 NULL = 全量期（total）；传 UTC 月初 = 当期（monthly）。
 	// project_id 为 NULL 只统计全空间；非空只统计该项目 issue 的 run。
@@ -99,6 +100,7 @@ type Querier interface {
 	// 删除供应商时回收其 model 域密钥（服务层先按 name/scope/workspace 三重匹配再调）。
 	DeleteSecretByID(ctx context.Context, arg DeleteSecretByIDParams) error
 	DeleteSkill(ctx context.Context, arg DeleteSkillParams) (Skill, error)
+	DismissPendingClaim(ctx context.Context, arg DismissPendingClaimParams) (PendingClaim, error)
 	// 取价锚点 = run 完成时刻；同刻多版按版本号大者生效（改价事务里时间可能相同）。
 	EffectiveModelPrice(ctx context.Context, arg EffectiveModelPriceParams) (ModelPrice, error)
 	// 事件脊柱（SPEC-P1-02 §8 / SPEC-P1-03 §6）：链头串行 + append-only 事件。
@@ -157,6 +159,7 @@ type Querier interface {
 	GetPRRefForUpdate(ctx context.Context, arg GetPRRefForUpdateParams) (PrRef, error)
 	GetPasswordCredential(ctx context.Context, userID string) (Credential, error)
 	GetPendingClaim(ctx context.Context, arg GetPendingClaimParams) (PendingClaim, error)
+	GetPendingClaimByID(ctx context.Context, arg GetPendingClaimByIDParams) (PendingClaim, error)
 	GetProject(ctx context.Context, arg GetProjectParams) (Project, error)
 	// 私有项目 RBAC（MISON-14）：project_member / project_repo 的读写与可见性判定。
 	// 约定（SPEC-P1-02 §1/§3、ADR-014 §2）：
@@ -269,6 +272,10 @@ type Querier interface {
 	// WS 认领 offer 用：绑定在该 runtime 上的 agent 的 queued run（先进先出）。
 	ListOfferableRuns(ctx context.Context, arg ListOfferableRunsParams) ([]Run, error)
 	ListPRRefsByRun(ctx context.Context, arg ListPRRefsByRunParams) ([]PrRef, error)
+	// MISON-32（M3-C）：外部身份待认领队列的读写口。
+	// 列表只选队列需要的列（payload 原文一律不选：来件事件体属外部不可信内容，
+	// 队列语义只需要身份键与时间），聚合子查询给出同一外部身份的来件摘要。
+	ListPendingClaims(ctx context.Context, arg ListPendingClaimsParams) ([]ListPendingClaimsRow, error)
 	ListPendingInvitations(ctx context.Context, workspaceID string) ([]Invitation, error)
 	ListProjectMembers(ctx context.Context, arg ListProjectMembersParams) ([]ProjectMember, error)
 	ListProjectRepos(ctx context.Context, arg ListProjectReposParams) ([]Repo, error)
@@ -404,6 +411,9 @@ type Querier interface {
 	// 基于 membership 的空间列表归 MISON-9（身份/多租户）。
 	UpdateWorkspace(ctx context.Context, arg UpdateWorkspaceParams) (Workspace, error)
 	UpsertChainHead(ctx context.Context, arg UpsertChainHeadParams) (ChainHead, error)
+	// 同键幂等 upsert：不重复行；DO UPDATE 的 WHERE 保证"已绑定他人"时不改写
+	// （零行返回，服务层回读区分冲突），解绑/换绑不在本期范围。
+	UpsertExternalIdentity(ctx context.Context, arg UpsertExternalIdentityParams) (ExternalIdentity, error)
 	UpsertMembership(ctx context.Context, arg UpsertMembershipParams) (Membership, error)
 	UpsertProjectBudget(ctx context.Context, arg UpsertProjectBudgetParams) (Budget, error)
 	UpsertProjectMember(ctx context.Context, arg UpsertProjectMemberParams) (ProjectMember, error)
