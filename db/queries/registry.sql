@@ -23,3 +23,34 @@ RETURNING *;
 UPDATE runtime SET status = $3, last_heartbeat = now()
 WHERE workspace_id = $1 AND id = $2
 RETURNING *;
+
+-- name: UpsertRuntime :one
+-- daemon 注册（WS hello）：按 (workspace_id, name) 幂等 upsert，capabilities 存自报能力。
+-- id 只在首次插入使用，重连换 id 不重建行（租约/runtime_secret 挂在旧 id 上）。
+INSERT INTO runtime (id, workspace_id, name, os, arch, capabilities, status, last_heartbeat)
+VALUES ($1, $2, $3, sqlc.narg('os'), sqlc.narg('arch'), $4, 'online', now())
+ON CONFLICT (workspace_id, name) DO UPDATE SET
+  os = EXCLUDED.os,
+  arch = EXCLUDED.arch,
+  capabilities = EXCLUDED.capabilities,
+  status = 'online',
+  last_heartbeat = now()
+RETURNING *;
+
+-- name: TouchRuntimeHeartbeat :one
+UPDATE runtime SET status = 'online', last_heartbeat = now()
+WHERE workspace_id = $1 AND id = $2
+RETURNING *;
+
+-- name: SetRuntimeOffline :one
+-- 断连收尾用：daemon 掉线置 offline，调度不再向它 offer（SPEC-P1-03 §3 deferred 回收的前提）。
+UPDATE runtime SET status = 'offline', last_heartbeat = now()
+WHERE workspace_id = $1 AND id = $2
+RETURNING *;
+
+-- name: BindAgentRuntime :one
+-- daemon 注册时把 agent 绑到它所在的 runtime：offer 查询按 agent.runtime_id 派发。
+-- runtime_id 传 NULL 表示解绑（daemon 下线或 agent 迁走）。
+UPDATE agent SET runtime_id = sqlc.narg('runtime_id')
+WHERE workspace_id = $1 AND id = $2 AND deleted_at IS NULL
+RETURNING *;

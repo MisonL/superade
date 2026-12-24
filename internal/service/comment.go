@@ -35,6 +35,8 @@ type CommentResult struct {
 	Comment  sqlc.Comment
 	Runs     []sqlc.Run
 	Outcomes []sqlc.TriggerOutcome
+	// PendingSteers 是已通过能力协商、待事务提交后投递给 daemon 的运行中注入。
+	PendingSteers []SteerOutcome
 }
 
 // CreateComment 写评论并在同一事务里落 trigger_outcome：
@@ -113,6 +115,9 @@ func (s *Service) CreateComment(ctx context.Context, sub authz.Subject, in Creat
 		}
 		return nil
 	})
+	if err == nil && len(res.PendingSteers) > 0 {
+		s.deliverSteers(res.PendingSteers)
+	}
 	return res, err
 }
 
@@ -192,7 +197,19 @@ func (s *Service) resolveTriggers(
 			if err := s.steerRun(ctx, tx, q, wsID, sub, cm, run); err != nil {
 				return err
 			}
-			if err := s.recordOutcome(ctx, tx, q, wsID, sub, cm, "run", run.ID, "steered", "live_note", out); err != nil {
+			route, err := s.routeSteer(ctx, q, wsID, cm, run)
+			if err != nil {
+				return err
+			}
+			if route.Delivered {
+				out.PendingSteers = append(out.PendingSteers, route)
+				if err := s.recordOutcome(ctx, tx, q, wsID, sub, cm, "run", run.ID, "steered", "run.steer", out); err != nil {
+					return err
+				}
+				continue
+			}
+			// 能力协商降级：harness 不支持运行中注入或 daemon 不在线 → 转后续 run（coalesce 去重）。
+			if err := s.steerDegrade(ctx, tx, q, wsID, sub, cm, run, out); err != nil {
 				return err
 			}
 		case domain.ActionBlock:

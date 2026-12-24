@@ -26,6 +26,11 @@ func (h *Handler) RegisterDomain(mux *http.ServeMux) {
 
 	mux.HandleFunc("GET /api/v1/issue-statuses", guard(authz.VerbRead, "issue_status", h.listIssueStatuses))
 
+	if h.hub != nil {
+		// daemon WS：自行做 agent token 鉴权（Upgrade 前）与 workspace 作用域选择。
+		mux.HandleFunc("GET /api/v1/daemon/ws", h.handleDaemonWS)
+	}
+
 	mux.HandleFunc("PATCH /api/v1/workspaces/{id}", h.Require(authz.VerbUpdate, "workspace", "id", h.updateWorkspace))
 	mux.HandleFunc("DELETE /api/v1/workspaces/{id}", h.Require(authz.VerbDelete, "workspace", "id", h.deleteWorkspace))
 

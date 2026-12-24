@@ -40,6 +40,8 @@ type Service struct {
 	// VCS 是证据核验/合并门的代码托管客户端；nil 时 ci_mode=ci 一律 ci_source_unavailable。
 	vcs       vcs.Client
 	vcsTokens RepoTokenSource
+	// steer 是 WS 层注入的 steer 路由；nil 时保留 live_note 既有语义。
+	steer SteerRouter
 }
 
 // Options 是可选依赖；缺省即安全默认（证据核验默认拒绝、租约 45s）。
@@ -52,6 +54,8 @@ type Options struct {
 	VCS vcs.Client
 	// VCSTokens 解析仓库访问凭据（secret 信封解密）；nil 则匿名访问。
 	VCSTokens RepoTokenSource
+	// Steer 是 WS 层注入的 steer 路由（能力协商 + 在线投递）；nil 时不做能力协商。
+	Steer SteerRouter
 }
 
 // New 组装服务。pool 与 chain 必需：没有链密钥就写不出可验证的事件脊柱，
@@ -72,6 +76,7 @@ func New(pool *pgxpool.Pool, chain *audit.Appender, opts Options) (*Service, err
 		now:       opts.Now,
 		vcs:       opts.VCS,
 		vcsTokens: opts.VCSTokens,
+		steer:     opts.Steer,
 	}
 	if s.gate == nil {
 		// 授权判定与 M4-C 同一套矩阵（authz.RBAC）：不在这里另立一套规则。
