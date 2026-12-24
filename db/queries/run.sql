@@ -183,3 +183,7 @@ WHERE r.workspace_id = $1 AND a.runtime_id = $2 AND r.state = 'queued'
   AND a.deleted_at IS NULL
 ORDER BY r.created_at
 LIMIT $3;
+
+-- name: GetRunUsage :one
+-- 读单 run 的累计用量（验收/测试与后续计费展示用）。
+SELECT * FROM run_usage WHERE run_id = $1;

@@ -106,6 +106,8 @@ type Querier interface {
 	GetRunByIdempotencyKey(ctx context.Context, arg GetRunByIdempotencyKeyParams) (Run, error)
 	// 状态迁移必须先锁行：并发双写时第二条迁移读到的是已提交的旧状态，CAS 才能判失败。
 	GetRunForUpdate(ctx context.Context, arg GetRunForUpdateParams) (Run, error)
+	// 读单 run 的累计用量（验收/测试与后续计费展示用）。
+	GetRunUsage(ctx context.Context, runID string) (RunUsage, error)
 	GetRuntime(ctx context.Context, arg GetRuntimeParams) (Runtime, error)
 	GetSecretByID(ctx context.Context, id string) (Secret, error)
 	GetUser(ctx context.Context, id string) (User, error)

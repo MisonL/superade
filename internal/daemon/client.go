@@ -1,0 +1,846 @@
+// Package daemon 是 SuperADE daemon 侧客户端（MISON-10）：
+// 连接 server WS → 注册 runtime 能力 → 认领 offer → 拉起本机 harness（Claude Code headless）
+// → 把转录事件/用量/结论按 seq 上报并等 ack → 断线后 run.attach 续传。
+package daemon
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/gorilla/websocket"
+
+	"github.com/superade/superade/internal/daemon/protocol"
+	"github.com/superade/superade/internal/harness"
+	"github.com/superade/superade/internal/ids"
+)
+
+// Config 是 daemon 的运行参数。
+type Config struct {
+	ServerURL   string // ws://host/api/v1/daemon/ws
+	Token       string // agent token
+	WorkspaceID string
+	RuntimeName string
+	Slots       int
+	HarnessName string
+	Adapter     harness.Adapter
+
+	Workdir     string // 每个 run 的工作目录建在 Workdir/<run_id>
+	RepoDir     string // 本机已有仓库路径：每个 run 从它 git worktree add 出独立工作目录
+	RepoURL     string // 远程仓库地址（RepoDir 为空时 git clone）
+	Branch      string
+	TestCmd     string // 完成后在 workdir 里执行的声明测试命令
+	IdleTimeout time.Duration
+	WallTimeout time.Duration
+	Log         *log.Logger
+
+	// HeartbeatEvery 心跳间隔；测试可调小。
+	HeartbeatEvery time.Duration
+	// ReconnectBackoff 重连退避起点；测试可调小。
+	ReconnectBackoff time.Duration
+}
+
+// Client 是 daemon 客户端。
+type Client struct {
+	cfg Config
+	log *log.Logger
+	// state 是跨连接保留的运行态（断线重连续传用）。
+	mu     sync.Mutex
+	runs   map[string]*runHandle
+	conn   *wsConn
+	connCh chan struct{} // conn 就绪信号（重连后唤醒等待者）
+}
+
+// New 校验配置并建客户端。
+func New(cfg Config) (*Client, error) {
+	if strings.TrimSpace(cfg.ServerURL) == "" || strings.TrimSpace(cfg.Token) == "" {
+		return nil, errors.New("daemon: ServerURL 与 Token 必填")
+	}
+	if cfg.Adapter == nil {
+		return nil, errors.New("daemon: 需要 harness Adapter")
+	}
+	if cfg.Slots <= 0 {
+		cfg.Slots = 1
+	}
+	if cfg.HarnessName == "" {
+		cfg.HarnessName = cfg.Adapter.Name()
+	}
+	if cfg.Workdir == "" {
+		dir, err := os.MkdirTemp("", "superade-daemon-*")
+		if err != nil {
+			return nil, err
+		}
+		cfg.Workdir = dir
+	}
+	if cfg.HeartbeatEvery <= 0 {
+		cfg.HeartbeatEvery = 15 * time.Second
+	}
+	if cfg.ReconnectBackoff <= 0 {
+		cfg.ReconnectBackoff = 500 * time.Millisecond
+	}
+	lg := cfg.Log
+	if lg == nil {
+		lg = log.Default()
+	}
+	return &Client{cfg: cfg, log: lg, runs: map[string]*runHandle{}, connCh: make(chan struct{}, 1)}, nil
+}
+
+// Run 是 daemon 主循环：连接 → 服务 → 断线重连，直到 ctx 结束。
+func (c *Client) Run(ctx context.Context) error {
+	backoff := c.cfg.ReconnectBackoff
+	for {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		err := c.serve(ctx)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		c.log.Printf("daemon: 连接结束（%v），%s 后重连", err, backoff)
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(backoff):
+		}
+		if backoff < 5*time.Second {
+			backoff *= 2
+		}
+	}
+}
+
+// serve 跑一次连接生命周期（hello → welcome → 事件循环），断线返回错误。
+func (c *Client) serve(ctx context.Context) error {
+	conn, err := c.dial(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.close()
+
+	// 1) hello / welcome
+	caps, err := c.cfg.Adapter.Detect(ctx)
+	if err != nil {
+		return fmt.Errorf("harness detect: %w", err)
+	}
+	hello := protocol.HelloPayload{
+		ProtocolVersion: protocol.Version, RuntimeName: c.cfg.RuntimeName,
+		OS: runtime.GOOS, Arch: runtime.GOARCH, Slots: c.cfg.Slots,
+		Harnesses: []protocol.HarnessInfo{{
+			Name: c.cfg.HarnessName, Capabilities: capsMap(caps),
+		}},
+	}
+	if err := conn.send(protocol.TypeHello, hello); err != nil {
+		return fmt.Errorf("hello: %w", err)
+	}
+	// 握手应答是 welcome（不是 ack）：在 inbound 上等它。
+	wctx, wcancel := context.WithTimeout(ctx, 10*time.Second)
+	welcomeEnv, err := conn.waitInbound(wctx, protocol.TypeWelcome)
+	wcancel()
+	if err != nil {
+		return fmt.Errorf("welcome: %w", err)
+	}
+	var welcome protocol.WelcomePayload
+	if err := json.Unmarshal(welcomeEnv.Payload, &welcome); err != nil {
+		return fmt.Errorf("welcome decode: %w", err)
+	}
+	if welcome.ProtocolVersion != protocol.Version {
+		return fmt.Errorf("server protocol %q 不兼容", welcome.ProtocolVersion)
+	}
+	c.setConn(conn)
+
+	// 2) 重连续传：对仍在跑的 run 发 run.attach，按服务端已落库 seq 裁剪重放。
+	c.resumeActiveRuns(ctx, conn)
+
+	// 3) 心跳 + 事件循环
+	hb := time.NewTicker(c.cfg.HeartbeatEvery)
+	defer hb.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-conn.done:
+			return errors.New("连接断开")
+		case <-hb.C:
+			go func() {
+				hctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+				defer cancel()
+				_, _ = conn.call(hctx, protocol.TypeHeartbeat, protocol.HeartbeatMsg{
+					Busy: c.busyCount(), Slots: c.cfg.Slots,
+				})
+			}()
+		case env := <-conn.inbound:
+			c.route(conn, env)
+		}
+	}
+}
+
+func (c *Client) dial(ctx context.Context) (*wsConn, error) {
+	hdr := http.Header{}
+	hdr.Set("Authorization", "Bearer "+c.cfg.Token)
+	if c.cfg.WorkspaceID != "" {
+		hdr.Set("X-Workspace-ID", c.cfg.WorkspaceID)
+	}
+	d := websocket.Dialer{HandshakeTimeout: 10 * time.Second}
+	ws, _, err := d.DialContext(ctx, c.cfg.ServerURL, hdr)
+	if err != nil {
+		return nil, err
+	}
+	ws.SetReadLimit(protocol.MaxPayloadBytes * 2)
+	conn := &wsConn{ws: ws, pending: map[string]chan protocol.Envelope{},
+		inbound: make(chan protocol.Envelope, 32), done: make(chan struct{})}
+	go conn.readLoop()
+	return conn, nil
+}
+
+func (c *Client) setConn(conn *wsConn) {
+	c.mu.Lock()
+	c.conn = conn
+	c.mu.Unlock()
+	select {
+	case c.connCh <- struct{}{}:
+	default:
+	}
+}
+
+// waitConn 等一条可用连接（断线重连后 runLoop 用它继续上报）。
+func (c *Client) waitConn(ctx context.Context) (*wsConn, error) {
+	for {
+		c.mu.Lock()
+		conn := c.conn
+		c.mu.Unlock()
+		if conn != nil && !conn.isClosed() {
+			return conn, nil
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-c.connCh:
+		case <-time.After(200 * time.Millisecond):
+		}
+	}
+}
+
+func (c *Client) busyCount() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	n := 0
+	for _, rh := range c.runs {
+		if !rh.finished.Load() {
+			n++
+		}
+	}
+	return n
+}
+
+// route 把下行消息分派给对应 run 的处理协程。
+func (c *Client) route(conn *wsConn, env protocol.Envelope) {
+	runID := payloadRunID(env)
+	if env.Type == protocol.TypeClaimOffer {
+		var offer protocol.ClaimOfferPayload
+		if json.Unmarshal(env.Payload, &offer) == nil {
+			runID = offer.RunID
+		}
+	}
+	c.mu.Lock()
+	rh := c.runs[runID]
+	c.mu.Unlock()
+	if rh == nil {
+		// 没在跟的 run：新 offer 起新协程，其余忽略（服务端重发）。
+		if env.Type == protocol.TypeClaimOffer {
+			var offer protocol.ClaimOfferPayload
+			if err := json.Unmarshal(env.Payload, &offer); err != nil {
+				return
+			}
+			rh = c.newRunHandle(offer)
+			go c.runLoop(conn, rh)
+		}
+		return
+	}
+	select {
+	case rh.in <- env:
+	default:
+	}
+}
+
+func payloadRunID(env protocol.Envelope) string {
+	var probe struct {
+		RunID string `json:"run_id"`
+	}
+	_ = json.Unmarshal(env.Payload, &probe)
+	return probe.RunID
+}
+
+type runHandle struct {
+	runID string
+	in    chan protocol.Envelope
+	// epoch 由 claim.accept 的 ack 填；之后所有上报都带它（fencing）。
+	epoch      atomic.Int64
+	seq        atomic.Int64
+	ackedSeq   atomic.Int64
+	finished   atomic.Bool
+	mu         sync.Mutex
+	journal    []journalEntry // 未确认/重放用的事件日志
+	workdir    string
+	sessionRef string
+}
+
+type journalEntry struct {
+	Seq  int64
+	Kind string
+	Raw  json.RawMessage
+	At   time.Time
+}
+
+func (c *Client) newRunHandle(offer protocol.ClaimOfferPayload) *runHandle {
+	rh := &runHandle{runID: offer.RunID, in: make(chan protocol.Envelope, 16)}
+	c.mu.Lock()
+	c.runs[offer.RunID] = rh
+	c.mu.Unlock()
+	return rh
+}
+
+func (c *Client) dropRun(runID string) {
+	c.mu.Lock()
+	delete(c.runs, runID)
+	c.mu.Unlock()
+}
+
+// resumeActiveRuns 在重连后对未完成的 run 发 run.attach 并重放未被服务端确认的事件。
+func (c *Client) resumeActiveRuns(ctx context.Context, conn *wsConn) {
+	c.mu.Lock()
+	handles := make([]*runHandle, 0, len(c.runs))
+	for _, rh := range c.runs {
+		handles = append(handles, rh)
+	}
+	c.mu.Unlock()
+	for _, rh := range handles {
+		epoch := rh.epoch.Load()
+		if epoch == 0 || rh.finished.Load() {
+			continue
+		}
+		attachCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		ack, err := conn.call(attachCtx, protocol.TypeRunAttach, protocol.RunAttachMsg{
+			RunID: rh.runID, LeaseEpoch: epoch, LastAckedSeq: rh.ackedSeq.Load(),
+		})
+		cancel()
+		if err != nil {
+			c.log.Printf("daemon: run.attach %s 失败: %v", rh.runID, err)
+			continue
+		}
+		var data protocol.RunAttachedData
+		if err := decodeAckData(ack, &data); err != nil {
+			continue
+		}
+		rh.mu.Lock()
+		entries := append([]journalEntry(nil), rh.journal...)
+		rh.mu.Unlock()
+		for _, e := range entries {
+			if e.Seq <= data.StoredMaxSeq {
+				continue
+			}
+			rctx, rcancel := context.WithTimeout(ctx, 10*time.Second)
+			_, rerr := conn.call(rctx, protocol.TypeRunEvent, protocol.RunEventMsg{
+				RunID: rh.runID, LeaseEpoch: epoch, Seq: e.Seq, Kind: e.Kind, Payload: e.Raw, At: e.At,
+			})
+			rcancel()
+			if rerr != nil {
+				c.log.Printf("daemon: 重放 seq=%d 失败: %v", e.Seq, rerr)
+				break
+			}
+			if e.Seq > rh.ackedSeq.Load() {
+				rh.ackedSeq.Store(e.Seq)
+			}
+		}
+	}
+}
+
+// runLoop 处理单个 run：claim → prepare → start → 流式上报 → usage → done/failed。
+func (c *Client) runLoop(conn *wsConn, rh *runHandle) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	defer c.dropRun(rh.runID)
+	defer func() {
+		rh.finished.Store(true)
+	}()
+
+	// 1) 认领（重连后可能已认领：服务端幂等返回同一租约）。
+	claimCtx, ccancel := context.WithTimeout(ctx, 10*time.Second)
+	ack, err := conn.call(claimCtx, protocol.TypeClaimAccept, protocol.ClaimAcceptPayload{
+		OfferID: rh.runID, RunID: rh.runID,
+	})
+	ccancel()
+	if err != nil {
+		c.log.Printf("daemon: claim %s 失败: %v", rh.runID, err)
+		return
+	}
+	var accepted protocol.ClaimAcceptedData
+	if err := decodeAckData(ack, &accepted); err != nil {
+		c.log.Printf("daemon: claim.accepted 解析失败: %v", err)
+		return
+	}
+	rh.epoch.Store(accepted.LeaseEpoch)
+
+	// 2) 等 run.prepare
+	var prep protocol.RunPreparePayload
+	if !c.waitFor(ctx, rh, protocol.TypeRunPrepare, &prep, 30*time.Second) {
+		c.log.Printf("daemon: run %s 未收到 run.prepare", rh.runID)
+		return
+	}
+	workdir := filepath.Join(c.cfg.Workdir, rh.runID)
+	if err := c.prepareWorkdir(ctx, workdir); err != nil {
+		c.failRun(ctx, rh, "prepare", "workdir_failed", err.Error(), true)
+		return
+	}
+	rh.workdir = workdir
+	if _, err := conn.call(ctx, protocol.TypeRunPrepared, protocol.RunPreparedPayload{
+		RunID: rh.runID, LeaseEpoch: rh.epoch.Load(), Workdir: workdir,
+	}); err != nil {
+		c.log.Printf("daemon: run.prepared 上报失败: %v", err)
+		return
+	}
+
+	// 3) 等 run.start（带提示词）
+	var start protocol.RunStartPayload
+	if !c.waitFor(ctx, rh, protocol.TypeRunStart, &start, 30*time.Second) {
+		c.log.Printf("daemon: run %s 未收到 run.start", rh.runID)
+		return
+	}
+
+	// 4) 跑 harness：事件进 chan，续租/取消走单独协程。
+	events := make(chan harness.StreamEvent, 256)
+	sess, err := c.cfg.Adapter.NewSession(ctx)
+	if err != nil {
+		c.failRun(ctx, rh, "start", "session_create_failed", err.Error(), true)
+		return
+	}
+	spec := harness.LaunchSpec{
+		WorktreePath: workdir, Prompt: start.Prompt, Model: prep.Model,
+		ResumeRef:   start.ResumeSessionRef,
+		IdleTimeout: c.cfg.IdleTimeout, WallTimeout: c.cfg.WallTimeout,
+		OnEvent: func(ev harness.StreamEvent) {
+			select {
+			case events <- ev:
+			default: // 消费过慢时丢最旧由事件泵保证不阻塞 harness
+			}
+		},
+	}
+	type runOut struct {
+		res harness.RunResult
+		err error
+	}
+	outCh := make(chan runOut, 1)
+	go func() {
+		res, rerr := sess.Run(ctx, spec)
+		outCh <- runOut{res: res, err: rerr}
+	}()
+
+	// 续租协程
+	renewEvery := time.Duration(welcomeRenewEvery) * time.Second
+	if renewEvery <= 0 {
+		renewEvery = 20 * time.Second
+	}
+	renewDone := make(chan struct{})
+	go func() {
+		t := time.NewTicker(renewEvery)
+		defer t.Stop()
+		for {
+			select {
+			case <-renewDone:
+				return
+			case <-ctx.Done():
+				return
+			case <-t.C:
+				rctx, rcancel := context.WithTimeout(context.Background(), 5*time.Second)
+				_, rerr := c.callWithReconnect(rctx, protocol.TypeLeaseRenew, protocol.LeaseRenewMsg{
+					RunID: rh.runID, LeaseEpoch: rh.epoch.Load(), RuntimeID: "",
+				})
+				rcancel()
+				if rerr != nil {
+					c.log.Printf("daemon: 续租 %s 失败: %v", rh.runID, rerr)
+					cancel() // 租约丢了就停手，不再产生新事件
+					return
+				}
+			}
+		}
+	}()
+	defer close(renewDone)
+
+	// 事件泵：每条事件编号、入日志、上报等 ack；同时响应 run.cancel / interrupt / lease.lost。
+	emit := func(kind string, text string, raw json.RawMessage, at time.Time) {
+		seq := rh.seq.Add(1)
+		if raw == nil {
+			raw, _ = json.Marshal(map[string]any{"text": text})
+		}
+		rh.mu.Lock()
+		rh.journal = append(rh.journal, journalEntry{Seq: seq, Kind: kind, Raw: raw, At: at})
+		rh.mu.Unlock()
+		ectx, ecancel := context.WithTimeout(context.Background(), 10*time.Second)
+		_, eerr := c.callWithReconnect(ectx, protocol.TypeRunEvent, protocol.RunEventMsg{
+			RunID: rh.runID, LeaseEpoch: rh.epoch.Load(), Seq: seq, Kind: kind, Payload: raw, At: at,
+		})
+		ecancel()
+		if eerr != nil {
+			c.log.Printf("daemon: run.event seq=%d 上报失败: %v", seq, eerr)
+			return
+		}
+		if seq > rh.ackedSeq.Load() {
+			rh.ackedSeq.Store(seq)
+		}
+	}
+
+	stopWatch := make(chan struct{})
+	go func() {
+		for {
+			select {
+			case <-stopWatch:
+				return
+			case env := <-rh.in:
+				switch env.Type {
+				case protocol.TypeRunCancel, protocol.TypeRunInterrupt:
+					_ = sess.Interrupt(context.Background())
+					cancel()
+				case protocol.TypeLeaseLost:
+					_ = sess.Stop(context.Background())
+					cancel()
+				case protocol.TypeRunSteer:
+					// 能力协商：本 harness 未声明 steer_in_flight，服务端不会发；防御性忽略。
+				}
+			}
+		}
+	}()
+
+	var (
+		result   harness.RunResult
+		runErr   error
+		gotFinal bool
+	)
+	for !gotFinal {
+		select {
+		case ev := <-events:
+			emit(ev.Kind, ev.Text, ev.Raw, time.Now().UTC())
+		case out := <-outCh:
+			result, runErr = out.res, out.err
+			gotFinal = true
+			// 把管道里剩余事件刷完（不丢尾部输出）。
+			for {
+				select {
+				case ev := <-events:
+					emit(ev.Kind, ev.Text, ev.Raw, time.Now().UTC())
+				default:
+					goto drained
+				}
+			}
+		}
+	}
+drained:
+	close(stopWatch)
+
+	// 5) usage（先报，再报结论；同流序号，重放去重）
+	if result.Usage.ModelIn > 0 || result.Usage.ModelOut > 0 || result.Usage.CacheRead > 0 {
+		useq := rh.seq.Add(1)
+		uctx, ucancel := context.WithTimeout(context.Background(), 10*time.Second)
+		_, uerr := c.callWithReconnect(uctx, protocol.TypeRunUsage, protocol.RunUsageMsg{
+			RunID: rh.runID, LeaseEpoch: rh.epoch.Load(), Seq: useq,
+			Model: result.Usage.Model, Input: result.Usage.ModelIn, Output: result.Usage.ModelOut,
+			CacheRead: result.Usage.CacheRead, UnknownCost: result.Usage.UnknownCost,
+		})
+		ucancel()
+		if uerr != nil {
+			c.log.Printf("daemon: run.usage 上报失败: %v", uerr)
+		}
+	}
+
+	// 6) 结论：失败分类 → run.failed；成功 → 采证据 → run.done
+	if runErr != nil {
+		f := asFailure(runErr)
+		c.failRun(ctx, rh, f.Stage, f.Reason, f.Message, f.Retryable)
+		return
+	}
+	ev := c.collectEvidence(ctx, rh, result)
+	dctx, dcancel := context.WithTimeout(context.Background(), 15*time.Second)
+	_, derr := c.callWithReconnect(dctx, protocol.TypeRunDone, protocol.RunDoneMsg{
+		RunID: rh.runID, LeaseEpoch: rh.epoch.Load(), Seq: rh.seq.Add(1),
+		Summary: result.Summary, HeadSHA: ev.HeadSHA, TestCmd: ev.TestCmd, TestExit: ev.TestExit,
+		HasTest: ev.HasTest, LogHash: ev.LogHash, SessionRef: result.SessionRef,
+	})
+	dcancel()
+	if derr != nil {
+		c.log.Printf("daemon: run.done 上报失败: %v", derr)
+	}
+}
+
+const welcomeRenewEvery = 20 // 默认续租间隔（秒）；服务端 welcome 会覆盖
+
+// waitFor 等 rh.in 上指定类型的下行消息并解到 dst。
+func (c *Client) waitFor(ctx context.Context, rh *runHandle, typ string, dst any, timeout time.Duration) bool {
+	t := time.NewTimer(timeout)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return false
+		case <-t.C:
+			return false
+		case env := <-rh.in:
+			if env.Type != typ {
+				continue
+			}
+			return json.Unmarshal(env.Payload, dst) == nil
+		}
+	}
+}
+
+// callWithReconnect 在连接断开时等重连再重试一次（续传路径）。
+func (c *Client) callWithReconnect(ctx context.Context, typ string, payload any) (protocol.Envelope, error) {
+	conn, err := c.waitConn(ctx)
+	if err != nil {
+		return protocol.Envelope{}, err
+	}
+	env, err := conn.call(ctx, typ, payload)
+	if err == nil {
+		return env, nil
+	}
+	// 连接可能刚断：等新连接再试一次（服务端按 (run_id,seq) 去重，重发安全）。
+	conn, werr := c.waitConn(ctx)
+	if werr != nil {
+		return protocol.Envelope{}, err
+	}
+	return conn.call(ctx, typ, payload)
+}
+
+func (c *Client) failRun(ctx context.Context, rh *runHandle, stage, reason, msg string, retryable bool) {
+	fctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	_, err := c.callWithReconnect(fctx, protocol.TypeRunFailed, protocol.RunFailedMsg{
+		RunID: rh.runID, LeaseEpoch: rh.epoch.Load(), Seq: rh.seq.Add(1),
+		FailureStage: stage, ReasonCode: reason, Message: msg, Retryable: retryable,
+	})
+	if err != nil {
+		c.log.Printf("daemon: run.failed 上报失败: %v", err)
+	}
+}
+
+func asFailure(err error) *harness.Failure {
+	var f *harness.Failure
+	if errors.As(err, &f) {
+		return f
+	}
+	return &harness.Failure{Stage: "runtime", Reason: "harness_error", Message: err.Error(), Retryable: true}
+}
+
+// prepareWorkdir 准备隔离工作目录：本机仓库 → git worktree（不污染主检出）；
+// 远端地址 → clone；都没有 → 空目录（无仓库场景，证据里的 head_sha 会缺失）。
+func (c *Client) prepareWorkdir(ctx context.Context, workdir string) error {
+	switch {
+	case c.cfg.RepoDir != "":
+		if err := os.MkdirAll(filepath.Dir(workdir), 0o755); err != nil {
+			return err
+		}
+		out, err := exec.CommandContext(ctx, "git", "-C", c.cfg.RepoDir, "worktree", "add", "--detach", workdir, "HEAD").CombinedOutput()
+		if err != nil {
+			return fmt.Errorf("git worktree add: %v: %s", err, strings.TrimSpace(string(out)))
+		}
+		return nil
+	case c.cfg.RepoURL != "":
+		args := []string{"clone", "--depth", "1"}
+		if c.cfg.Branch != "" {
+			args = append(args, "--branch", c.cfg.Branch)
+		}
+		args = append(args, c.cfg.RepoURL, workdir)
+		out, err := exec.CommandContext(ctx, "git", args...).CombinedOutput()
+		if err != nil {
+			return fmt.Errorf("git clone: %v: %s", err, strings.TrimSpace(string(out)))
+		}
+		return nil
+	default:
+		return os.MkdirAll(workdir, 0o755)
+	}
+}
+
+// collectEvidence 采集可核验证据：HEAD sha（若 workdir 是 git 仓库）+ 声明测试命令的退出码。
+func (c *Client) collectEvidence(ctx context.Context, rh *runHandle, res harness.RunResult) harness.Evidence {
+	ev := harness.Evidence{LogHash: res.Evidence.LogHash}
+	if out, err := exec.CommandContext(ctx, "git", "-C", rh.workdir, "rev-parse", "HEAD").Output(); err == nil {
+		ev.HeadSHA = strings.TrimSpace(string(out))
+	}
+	if strings.TrimSpace(c.cfg.TestCmd) != "" {
+		ev.TestCmd = c.cfg.TestCmd
+		ev.HasTest = true
+		cmd := exec.CommandContext(ctx, "sh", "-c", c.cfg.TestCmd)
+		cmd.Dir = rh.workdir
+		if err := cmd.Run(); err != nil {
+			var ee *exec.ExitError
+			if errors.As(err, &ee) {
+				ev.TestExit = ee.ExitCode()
+			} else {
+				ev.TestExit = 1
+			}
+		}
+	}
+	return ev
+}
+
+func capsMap(c harness.Capabilities) map[string]bool {
+	return map[string]bool{
+		"resume": c.Resume, "steer_in_flight": c.SteerInFlight, "interrupt": c.Interrupt,
+		"usage_schema": c.UsageSchema, "mcp_support": c.MCPSupport, "model_select": c.ModelSelect,
+	}
+}
+
+// ---------------------------------------------------------------- wsConn
+
+// wsConn 是一条 WS 连接的收发封装：call 发上行并等对应 ack/nack；inbound 收下行主动消息。
+type wsConn struct {
+	ws      *websocket.Conn
+	writeMu sync.Mutex
+	seq     atomic.Int64
+	mu      sync.Mutex
+	pending map[string]chan protocol.Envelope
+	closed  bool
+	done    chan struct{}
+	inbound chan protocol.Envelope
+	once    sync.Once
+}
+
+func (c *wsConn) isClosed() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.closed
+}
+
+func (c *wsConn) close() {
+	c.once.Do(func() {
+		c.mu.Lock()
+		c.closed = true
+		c.mu.Unlock()
+		close(c.done)
+		_ = c.ws.Close()
+	})
+}
+
+func (c *wsConn) readLoop() {
+	defer c.close()
+	for {
+		var env protocol.Envelope
+		if err := c.ws.ReadJSON(&env); err != nil {
+			return
+		}
+		if env.Type == protocol.TypeAck || env.Type == protocol.TypeNack {
+			var ref struct {
+				Ref string `json:"ref"`
+			}
+			_ = json.Unmarshal(env.Payload, &ref)
+			c.mu.Lock()
+			ch := c.pending[ref.Ref]
+			delete(c.pending, ref.Ref)
+			c.mu.Unlock()
+			if ch != nil {
+				ch <- env
+			}
+			continue
+		}
+		select {
+		case c.inbound <- env:
+		case <-c.done:
+			return
+		}
+	}
+}
+
+// send 只发不等应答（hello 用：它的应答是 welcome 而非 ack）。
+func (c *wsConn) send(typ string, payload any) error {
+	id := "c" + ids.New()
+	env, err := protocol.NewEnvelope(typ, id, c.seq.Add(1), payload)
+	if err != nil {
+		return err
+	}
+	c.writeMu.Lock()
+	_ = c.ws.SetWriteDeadline(time.Now().Add(10 * time.Second))
+	werr := c.ws.WriteJSON(env)
+	c.writeMu.Unlock()
+	if werr != nil {
+		c.close()
+	}
+	return werr
+}
+
+// waitInbound 等一条指定类型的下行主动消息（跳过其它类型）。
+func (c *wsConn) waitInbound(ctx context.Context, typ string) (protocol.Envelope, error) {
+	for {
+		select {
+		case env := <-c.inbound:
+			if env.Type == typ {
+				return env, nil
+			}
+		case <-ctx.Done():
+			return protocol.Envelope{}, ctx.Err()
+		case <-c.done:
+			return protocol.Envelope{}, errors.New("daemon: 连接已断开")
+		}
+	}
+}
+
+// decodeAckData 解出 ack 封套里的 data 字段（ack.payload 是 {ref,data} 包一层）。
+func decodeAckData(env protocol.Envelope, dst any) error {
+	var ap protocol.AckPayload
+	if err := json.Unmarshal(env.Payload, &ap); err != nil {
+		return err
+	}
+	if len(ap.Data) == 0 {
+		return errors.New("ack 无 data")
+	}
+	return json.Unmarshal(ap.Data, dst)
+}
+
+func (c *wsConn) call(ctx context.Context, typ string, payload any) (protocol.Envelope, error) {
+	id := "c" + ids.New()
+	env, err := protocol.NewEnvelope(typ, id, c.seq.Add(1), payload)
+	if err != nil {
+		return protocol.Envelope{}, err
+	}
+	ch := make(chan protocol.Envelope, 1)
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return protocol.Envelope{}, errors.New("daemon: 连接已断开")
+	}
+	c.pending[id] = ch
+	c.mu.Unlock()
+	c.writeMu.Lock()
+	_ = c.ws.SetWriteDeadline(time.Now().Add(10 * time.Second))
+	werr := c.ws.WriteJSON(env)
+	c.writeMu.Unlock()
+	if werr != nil {
+		c.mu.Lock()
+		delete(c.pending, id)
+		c.mu.Unlock()
+		c.close()
+		return protocol.Envelope{}, werr
+	}
+	select {
+	case resp := <-ch:
+		if resp.Type == protocol.TypeNack {
+			var nk protocol.NackPayload
+			_ = json.Unmarshal(resp.Payload, &nk)
+			return resp, fmt.Errorf("%s: %s (%s)", typ, nk.Message, nk.Code)
+		}
+		return resp, nil
+	case <-ctx.Done():
+		c.mu.Lock()
+		delete(c.pending, id)
+		c.mu.Unlock()
+		return protocol.Envelope{}, ctx.Err()
+	case <-c.done:
+		return protocol.Envelope{}, errors.New("daemon: 连接已断开")
+	}
+}

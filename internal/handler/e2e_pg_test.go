@@ -109,11 +109,13 @@ func newFixture(t *testing.T) *fixture {
 	}
 	// MISON-8 的领域服务与 M4-C 共用同一 pool / 链密钥 / Gate：整站只有一个授权入口
 	// 和一条审计链，测试台也按这个装配，而不是另建一套。
-	domain, err := service.New(pool, f.chain, service.Options{})
+	hub := handler.NewDaemonHub(nil)
+	domain, err := service.New(pool, f.chain, service.Options{Steer: hub})
 	if err != nil {
 		t.Fatalf("domain service: %v", err)
 	}
-	f.h, err = handler.New(handler.Deps{Identity: idsvc, Issuer: f.iss, Gate: gate, Override: ov, Domain: domain})
+	hub.SetService(domain)
+	f.h, err = handler.New(handler.Deps{Identity: idsvc, Issuer: f.iss, Gate: gate, Override: ov, Domain: domain, Hub: hub})
 	if err != nil {
 		t.Fatal(err)
 	}

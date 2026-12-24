@@ -463,6 +463,25 @@ func (q *Queries) GetRunForUpdate(ctx context.Context, arg GetRunForUpdateParams
 	return i, err
 }
 
+const getRunUsage = `-- name: GetRunUsage :one
+SELECT run_id, model, in_tok, out_tok, cost_microusd, unknown_cost FROM run_usage WHERE run_id = $1
+`
+
+// 读单 run 的累计用量（验收/测试与后续计费展示用）。
+func (q *Queries) GetRunUsage(ctx context.Context, runID string) (RunUsage, error) {
+	row := q.db.QueryRow(ctx, getRunUsage, runID)
+	var i RunUsage
+	err := row.Scan(
+		&i.RunID,
+		&i.Model,
+		&i.InTok,
+		&i.OutTok,
+		&i.CostMicrousd,
+		&i.UnknownCost,
+	)
+	return i, err
+}
+
 const insertDaemonRunEvent = `-- name: InsertDaemonRunEvent :one
 INSERT INTO run_event (run_id, seq, kind, payload, src)
 VALUES ($1, $2, $3, $4, 'daemon')
