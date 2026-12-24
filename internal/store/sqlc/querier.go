@@ -153,6 +153,7 @@ type Querier interface {
 	ListRuns(ctx context.Context, arg ListRunsParams) ([]Run, error)
 	ListRunsByIssue(ctx context.Context, arg ListRunsByIssueParams) ([]Run, error)
 	ListRunsByIssueForUpdate(ctx context.Context, arg ListRunsByIssueForUpdateParams) ([]Run, error)
+	ListRuntimes(ctx context.Context, workspaceID string) ([]ListRuntimesRow, error)
 	ListTriggerOutcomesByComment(ctx context.Context, arg ListTriggerOutcomesByCommentParams) ([]TriggerOutcome, error)
 	ListTriggerOutcomesByTarget(ctx context.Context, arg ListTriggerOutcomesByTargetParams) ([]TriggerOutcome, error)
 	ListUserCandidates(ctx context.Context, workspaceID string) ([]ListUserCandidatesRow, error)

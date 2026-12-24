@@ -58,6 +58,10 @@ func (h *Handler) registerCollab(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/v1/usage", guard(authz.VerbRead, "run", h.usageAggregate))
 	mux.HandleFunc("POST /api/v1/repos/{id}/verify", guard(authz.VerbUpdate, "repo", h.verifyRepo))
 	mux.HandleFunc("GET /api/v1/prs/{id}/diff", guard(authz.VerbRead, "pr", h.prDiff))
+	// 最小配置面（Web 派 run 需要 agent/runtime 可见性）。
+	mux.HandleFunc("POST /api/v1/agents", guard(authz.VerbCreate, "agent", h.createAgent))
+	mux.HandleFunc("GET /api/v1/agents", guard(authz.VerbRead, "agent", h.listAgents))
+	mux.HandleFunc("GET /api/v1/runtimes", guard(authz.VerbRead, "runtime", h.listRuntimes))
 }
 
 func (h *Handler) verifyRepo(w http.ResponseWriter, r *http.Request, _ context.Context, p *identity.Principal) {
@@ -67,4 +71,44 @@ func (h *Handler) verifyRepo(w http.ResponseWriter, r *http.Request, _ context.C
 		return
 	}
 	httpx.WriteJSON(w, http.StatusOK, out)
+}
+
+func (h *Handler) createAgent(w http.ResponseWriter, r *http.Request, _ context.Context, p *identity.Principal) {
+	var req struct {
+		Name         string `json:"name"`
+		Model        string `json:"model"`
+		Instructions string `json:"instructions"`
+		Visibility   string `json:"visibility"`
+	}
+	if !h.decode(w, r, &req) {
+		return
+	}
+	a, err := h.domain.CreateAgent(r.Context(), p.Subject(), service.CreateAgentInput{
+		Name: req.Name, Model: req.Model, Instructions: req.Instructions, Visibility: req.Visibility,
+	})
+	if err != nil {
+		h.mapDomainError(w, err)
+		return
+	}
+	httpx.WriteJSON(w, http.StatusCreated, map[string]any{
+		"id": a.ID, "name": a.Name, "visibility": a.Visibility,
+	})
+}
+
+func (h *Handler) listAgents(w http.ResponseWriter, r *http.Request, _ context.Context, p *identity.Principal) {
+	rows, err := h.domain.ListAgents(r.Context(), p.Subject())
+	if err != nil {
+		h.mapDomainError(w, err)
+		return
+	}
+	httpx.WriteJSON(w, http.StatusOK, map[string]any{"items": rows})
+}
+
+func (h *Handler) listRuntimes(w http.ResponseWriter, r *http.Request, _ context.Context, p *identity.Principal) {
+	rows, err := h.domain.ListRuntimes(r.Context(), p.Subject())
+	if err != nil {
+		h.mapDomainError(w, err)
+		return
+	}
+	httpx.WriteJSON(w, http.StatusOK, map[string]any{"items": rows})
 }

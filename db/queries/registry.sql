@@ -68,3 +68,8 @@ JOIN users u ON u.id = m.user_id
 WHERE m.workspace_id = $1
 ORDER BY u.name
 LIMIT 50;
+
+-- name: ListRuntimes :many
+SELECT id, name, os, arch, status, last_heartbeat FROM runtime
+WHERE workspace_id = $1
+ORDER BY name;

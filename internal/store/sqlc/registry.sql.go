@@ -7,6 +7,7 @@ package sqlc
 
 import (
 	"context"
+	"time"
 )
 
 const bindAgentRuntime = `-- name: BindAgentRuntime :one
@@ -202,6 +203,48 @@ func (q *Queries) ListAgentCandidates(ctx context.Context, workspaceID string) (
 	for rows.Next() {
 		var i ListAgentCandidatesRow
 		if err := rows.Scan(&i.ID, &i.Name, &i.RuntimeID); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listRuntimes = `-- name: ListRuntimes :many
+SELECT id, name, os, arch, status, last_heartbeat FROM runtime
+WHERE workspace_id = $1
+ORDER BY name
+`
+
+type ListRuntimesRow struct {
+	ID            string     `json:"id"`
+	Name          string     `json:"name"`
+	Os            *string    `json:"os"`
+	Arch          *string    `json:"arch"`
+	Status        string     `json:"status"`
+	LastHeartbeat *time.Time `json:"last_heartbeat"`
+}
+
+func (q *Queries) ListRuntimes(ctx context.Context, workspaceID string) ([]ListRuntimesRow, error) {
+	rows, err := q.db.Query(ctx, listRuntimes, workspaceID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListRuntimesRow{}
+	for rows.Next() {
+		var i ListRuntimesRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.Name,
+			&i.Os,
+			&i.Arch,
+			&i.Status,
+			&i.LastHeartbeat,
+		); err != nil {
 			return nil, err
 		}
 		items = append(items, i)
