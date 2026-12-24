@@ -1,0 +1,510 @@
+package service
+
+// daemon（MISON-10）：WS 上行消息的服务端落点。
+//
+// 三条硬规矩贯穿本文件：
+//  1. 任何占用态写入都先 fence(lease_epoch) —— 旧代次的 daemon 一律被拒（双 daemon 并发）；
+//  2. daemon 上报的转录事件按 (run_id, seq, 'daemon') 主键去重 —— 断线重放天然幂等；
+//  3. 计费只在事件真正插入的同一事务里累加 —— 重放不会重复计费。
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"strings"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+
+	"github.com/superade/superade/internal/authz"
+	"github.com/superade/superade/internal/domain"
+	"github.com/superade/superade/internal/ids"
+	"github.com/superade/superade/internal/store/sqlc"
+)
+
+// maxRunEventPayload 是单条转录事件的正文字节上限（SPEC-P1-03 §2：超限走对象存储引用，
+// 这里先拒收并让 daemon 改发引用，不把大输出塞进事件表）。
+const maxRunEventPayload = 256 * 1024
+
+// HarnessCapability 是 daemon 自报的单个 harness 能力。
+type HarnessCapability struct {
+	Name         string          `json:"name"`
+	Version      string          `json:"version,omitempty"`
+	Capabilities map[string]bool `json:"capabilities,omitempty"`
+}
+
+// RegisterRuntimeInput 是 WS hello 的注册入参。
+type RegisterRuntimeInput struct {
+	// SuggestedID 是 daemon 建议的 runtime id（仅首次插入生效；重连复用既有行）。
+	SuggestedID string
+	Name        string
+	OS          string
+	Arch        string
+	Slots       int32
+	Harnesses   []HarnessCapability
+}
+
+// RuntimeView 是注册结果（handler 据此回 welcome 并决定 offer 派发）。
+type RuntimeView struct {
+	Runtime    sqlc.Runtime
+	AgentID    string
+	LeaseTTL   time.Duration
+	RenewAt    time.Duration
+	MaxPayload int
+}
+
+// RegisterRuntime 幂等注册 runtime（按 workspace+name），并把发 token 的 agent 绑到它，
+// 之后 offer 查询（agent.runtime_id）才认这条连接。注册写审计。
+func (s *Service) RegisterRuntime(ctx context.Context, sub authz.Subject, in RegisterRuntimeInput) (RuntimeView, error) {
+	wsID, err := s.requireScope(sub)
+	if err != nil {
+		return RuntimeView{}, err
+	}
+	if err := s.authorize(ctx, sub, authz.VerbUpdate, "runtime", ""); err != nil {
+		return RuntimeView{}, err
+	}
+	name := strings.TrimSpace(in.Name)
+	if name == "" {
+		return RuntimeView{}, errInvalid("runtime_name_required", "runtime name 不能为空")
+	}
+	caps, err := json.Marshal(map[string]any{
+		"slots":     in.Slots,
+		"harnesses": in.Harnesses,
+	})
+	if err != nil {
+		return RuntimeView{}, newError(httpStatusInternal, "runtime_caps", err.Error())
+	}
+	id := strings.TrimSpace(in.SuggestedID)
+	if id == "" {
+		id = ids.New()
+	}
+	agentID := ""
+	if sub.ActorType == string(domain.ActorAgent) {
+		agentID = sub.ActorID
+	}
+
+	var out sqlc.Runtime
+	err = s.wsTx(ctx, wsID, func(tx pgx.Tx, q *sqlc.Queries) error {
+		rt, err := q.UpsertRuntime(ctx, sqlc.UpsertRuntimeParams{
+			ID: id, WorkspaceID: wsID, Name: name, Capabilities: caps,
+			Os: optStr(in.OS), Arch: optStr(in.Arch),
+		})
+		if err != nil {
+			return newError(httpStatusInternal, "upsert_runtime", err.Error())
+		}
+		if agentID != "" {
+			// 绑定失败（agent 不存在/已删）直接报错：不注册一个派不出活的 runtime。
+			if _, err := q.BindAgentRuntime(ctx, sqlc.BindAgentRuntimeParams{
+				WorkspaceID: wsID, ID: agentID, RuntimeID: optStr(rt.ID),
+			}); err != nil {
+				if errors.Is(err, pgx.ErrNoRows) {
+					return errNotFound("agent", agentID)
+				}
+				return newError(httpStatusInternal, "bind_agent_runtime", err.Error())
+			}
+		}
+		if _, err := s.appendAudit(ctx, tx, wsID, sub,
+			"runtime.register", "runtime", rt.ID, "", "",
+			map[string]any{
+				"name": rt.Name, "os": in.OS, "arch": in.Arch,
+				"slots": in.Slots, "agent_id": agentID,
+			}); err != nil {
+			return err
+		}
+		out = rt
+		return nil
+	})
+	if err != nil {
+		return RuntimeView{}, err
+	}
+	return RuntimeView{
+		Runtime: out, AgentID: agentID,
+		LeaseTTL: s.leaseTTL, RenewAt: s.leaseTTL / 2, MaxPayload: maxRunEventPayload,
+	}, nil
+}
+
+// RuntimeHeartbeat 刷新 runtime 心跳（status=online）。
+func (s *Service) RuntimeHeartbeat(ctx context.Context, sub authz.Subject, runtimeID string) error {
+	wsID, err := s.requireScope(sub)
+	if err != nil {
+		return err
+	}
+	if err := s.authorize(ctx, sub, authz.VerbUpdate, "runtime", runtimeID); err != nil {
+		return err
+	}
+	if _, err := s.q().TouchRuntimeHeartbeat(ctx, sqlc.TouchRuntimeHeartbeatParams{
+		WorkspaceID: wsID, ID: runtimeID,
+	}); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return errNotFound("runtime", runtimeID)
+		}
+		return newError(httpStatusInternal, "heartbeat", err.Error())
+	}
+	return nil
+}
+
+// MarkRuntimeOffline 断连收尾：status=offline，调度不再向它 offer。
+func (s *Service) MarkRuntimeOffline(ctx context.Context, sub authz.Subject, runtimeID string) error {
+	wsID, err := s.requireScope(sub)
+	if err != nil {
+		return err
+	}
+	if _, err := s.q().SetRuntimeOffline(ctx, sqlc.SetRuntimeOfflineParams{
+		WorkspaceID: wsID, ID: runtimeID,
+	}); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return newError(httpStatusInternal, "runtime_offline", err.Error())
+	}
+	return nil
+}
+
+// offerableRuns 列出可派给该 runtime 的 queued run；agent 主体只能看到绑定到自己 runtime 的。
+func (s *Service) OfferableRuns(ctx context.Context, sub authz.Subject, runtimeID string, limit int32) ([]sqlc.Run, error) {
+	wsID, err := s.requireScope(sub)
+	if err != nil {
+		return nil, err
+	}
+	if limit <= 0 || limit > 50 {
+		limit = 50
+	}
+	if sub.ActorType == string(domain.ActorAgent) {
+		ag, err := s.q().GetAgent(ctx, sqlc.GetAgentParams{WorkspaceID: wsID, ID: sub.ActorID})
+		if err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return nil, errNotFound("agent", sub.ActorID)
+			}
+			return nil, newError(httpStatusInternal, "get_agent", err.Error())
+		}
+		if ag.RuntimeID == nil || *ag.RuntimeID != runtimeID {
+			return nil, errForbidden("agent_runtime_mismatch", "agent 未绑定到该 runtime")
+		}
+	}
+	rows, err := s.q().ListOfferableRuns(ctx, sqlc.ListOfferableRunsParams{
+		WorkspaceID: wsID, RuntimeID: optStr(runtimeID), Limit: limit,
+	})
+	if err != nil {
+		return nil, newError(httpStatusInternal, "list_offerable_runs", err.Error())
+	}
+	return rows, nil
+}
+
+// requireAgentOwnsRun 是 WS 路径的纵深防御：agent 主体只能对自己的 run 上报。
+func requireAgentOwnsRun(sub authz.Subject, run sqlc.Run) error {
+	if sub.ActorType == string(domain.ActorAgent) && run.AgentID != sub.ActorID {
+		return errForbidden("not_your_run", "agent 只能上报自己名下的 run")
+	}
+	return nil
+}
+
+// DaemonClaim 是 WS claim.accept 的落点：queued → ClaimRun；已被本 runtime 认领（重连重发）
+// 则幂等返回现有租约，不重复迁移。
+func (s *Service) DaemonClaim(ctx context.Context, sub authz.Subject, runID, runtimeID string, ttlSeconds int32) (ClaimResult, error) {
+	wsID, err := s.requireScope(sub)
+	if err != nil {
+		return ClaimResult{}, err
+	}
+	run, err := s.q().GetRun(ctx, sqlc.GetRunParams{WorkspaceID: wsID, ID: runID})
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ClaimResult{}, errNotFound("run", runID)
+		}
+		return ClaimResult{}, newError(httpStatusInternal, "get_run", err.Error())
+	}
+	if err := requireAgentOwnsRun(sub, run); err != nil {
+		return ClaimResult{}, err
+	}
+	if run.State == domain.RunQueued {
+		return s.ClaimRun(ctx, sub, runID, runtimeID, ttlSeconds)
+	}
+	if domain.Occupied(run.State) {
+		lease, lerr := s.LeaseOf(ctx, runID)
+		if lerr == nil && lease.RuntimeID != nil && *lease.RuntimeID == runtimeID && lease.ExpiresAt.After(s.now()) {
+			return ClaimResult{Run: run, Lease: lease}, nil
+		}
+	}
+	return ClaimResult{}, errConflict("claim_rejected", "run 不在可认领状态").
+		withDetails("run_id", runID, "state", run.State)
+}
+
+// RunEventInput 是一条 daemon 转录事件的上报。
+type RunEventInput struct {
+	RunID   string
+	Epoch   int64
+	Seq     int64
+	Kind    string
+	Payload json.RawMessage
+}
+
+// ReportRunEvent 落一条 daemon 转录事件。返回 deduped=true 表示该 seq 已入库（断线重放），
+// 调用侧把它当成功应答（ack）而不是错误。preparing 的 run 收到首个事件即转 working。
+func (s *Service) ReportRunEvent(ctx context.Context, sub authz.Subject, in RunEventInput) (deduped bool, err error) {
+	wsID, err := s.requireScope(sub)
+	if err != nil {
+		return false, err
+	}
+	if in.Seq <= 0 {
+		return false, errInvalid("seq_required", "run 事件 seq 必须为正数")
+	}
+	kind := strings.TrimSpace(in.Kind)
+	if kind == "" || len(kind) > 64 {
+		return false, errInvalid("kind_invalid", "run 事件 kind 缺失或过长")
+	}
+	payload := []byte(in.Payload)
+	if len(payload) == 0 {
+		payload = []byte("{}")
+	}
+	if len(payload) > maxRunEventPayload {
+		return false, errInvalid("payload_too_large", "单条事件超过大小上限，应改发对象存储引用")
+	}
+	if !json.Valid(payload) {
+		return false, errInvalid("payload_invalid", "事件 payload 不是合法 JSON")
+	}
+	err = s.wsTx(ctx, wsID, func(tx pgx.Tx, q *sqlc.Queries) error {
+		run, err := q.GetRunForUpdate(ctx, sqlc.GetRunForUpdateParams{WorkspaceID: wsID, ID: in.RunID})
+		if err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return errNotFound("run", in.RunID)
+			}
+			return newError(httpStatusInternal, "get_run", err.Error())
+		}
+		if err := requireAgentOwnsRun(sub, run); err != nil {
+			return err
+		}
+		if !domain.Occupied(run.State) {
+			return errConflict("run_not_occupied", "run 不在占用态，拒绝写入事件").
+				withDetails("run_id", run.ID, "state", run.State)
+		}
+		if err := s.fence(ctx, tx, run, &in.Epoch); err != nil {
+			return err
+		}
+		if _, ierr := q.InsertDaemonRunEvent(ctx, sqlc.InsertDaemonRunEventParams{
+			RunID: run.ID, Seq: in.Seq, Kind: kind, Payload: payload,
+		}); ierr != nil {
+			if errors.Is(ierr, pgx.ErrNoRows) {
+				deduped = true
+				return nil
+			}
+			return newError(httpStatusInternal, "insert_run_event", ierr.Error())
+		}
+		if run.State == domain.RunPreparing {
+			res, terr := s.applyRunTransition(ctx, tx, q, wsID, sub, run, TransitionInput{
+				To: domain.RunWorking, Reason: "daemon 上报首个转录事件",
+				LeaseEpoch: &in.Epoch, RuntimeID: derefStr(run.RuntimeID),
+			})
+			if terr != nil {
+				return terr
+			}
+			if res.err() != nil {
+				// 迁移被状态机拒绝不拖累事件本身（事件已落库，下次心跳/续租会暴露状态问题）。
+				return nil
+			}
+		}
+		return nil
+	})
+	return deduped, err
+}
+
+// RunUsageInput 是一次用量上报（对应 run.usage 上行）。
+type RunUsageInput struct {
+	RunID        string
+	Epoch        int64
+	Seq          int64
+	Model        string
+	InputTokens  int64
+	OutputTokens int64
+	CacheRead    int64
+	CostMicrousd int64
+	UnknownCost  bool
+}
+
+// ReportRunUsage 落用量：先以 kind='usage' 事件占 (run_id,seq) 去重位，插入成功才累加
+// 到 run_usage。重放同一 seq 不会重复计费（SPEC-P1-03 §2）。
+func (s *Service) ReportRunUsage(ctx context.Context, sub authz.Subject, in RunUsageInput) (applied bool, err error) {
+	wsID, err := s.requireScope(sub)
+	if err != nil {
+		return false, err
+	}
+	if in.Seq <= 0 {
+		return false, errInvalid("seq_required", "usage seq 必须为正数")
+	}
+	if in.InputTokens < 0 || in.OutputTokens < 0 || in.CacheRead < 0 || in.CostMicrousd < 0 {
+		return false, errInvalid("usage_negative", "用量字段不能为负")
+	}
+	payload, _ := json.Marshal(map[string]any{
+		"model": in.Model, "input_tokens": in.InputTokens, "output_tokens": in.OutputTokens,
+		"cache_read_input_tokens": in.CacheRead, "cost_microusd": in.CostMicrousd,
+		"unknown_cost": in.UnknownCost,
+	})
+	err = s.wsTx(ctx, wsID, func(tx pgx.Tx, q *sqlc.Queries) error {
+		run, err := q.GetRunForUpdate(ctx, sqlc.GetRunForUpdateParams{WorkspaceID: wsID, ID: in.RunID})
+		if err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return errNotFound("run", in.RunID)
+			}
+			return newError(httpStatusInternal, "get_run", err.Error())
+		}
+		if err := requireAgentOwnsRun(sub, run); err != nil {
+			return err
+		}
+		if !domain.Occupied(run.State) {
+			return errConflict("run_not_occupied", "run 不在占用态，拒绝上报用量")
+		}
+		if err := s.fence(ctx, tx, run, &in.Epoch); err != nil {
+			return err
+		}
+		if _, ierr := q.InsertDaemonRunEvent(ctx, sqlc.InsertDaemonRunEventParams{
+			RunID: run.ID, Seq: in.Seq, Kind: "usage", Payload: payload,
+		}); ierr != nil {
+			if errors.Is(ierr, pgx.ErrNoRows) {
+				applied = false // 重放：计费幂等，不重复累加
+				return nil
+			}
+			return newError(httpStatusInternal, "insert_usage_event", ierr.Error())
+		}
+		unknown := in.UnknownCost
+		if in.CostMicrousd == 0 {
+			unknown = true
+		}
+		if _, uerr := q.ApplyRunUsage(ctx, sqlc.ApplyRunUsageParams{
+			RunID: run.ID, InTok: in.InputTokens, OutTok: in.OutputTokens,
+			UnknownCost: unknown, Model: optStr(in.Model), CostMicrousd: optInt8(in.CostMicrousd),
+		}); uerr != nil {
+			return newError(httpStatusInternal, "apply_run_usage", uerr.Error())
+		}
+		applied = true
+		return nil
+	})
+	return applied, err
+}
+
+// RunAttachInput 是断线重连后的 run.attach。
+type RunAttachInput struct {
+	RunID string
+	Epoch int64
+}
+
+// RunAttachResult 告诉 daemon 该 run 的当前态与已落库的最大 seq，据此裁剪重放队列。
+type RunAttachResult struct {
+	RunState       string
+	StoredMaxSeq   int64
+	LeaseEpoch     int64
+	LeaseExpiresAt time.Time
+}
+
+// AttachRun 校验 epoch 后返回 run 现状与已落库最大 daemon seq（只读）。
+func (s *Service) AttachRun(ctx context.Context, sub authz.Subject, in RunAttachInput) (RunAttachResult, error) {
+	wsID, err := s.requireScope(sub)
+	if err != nil {
+		return RunAttachResult{}, err
+	}
+	var out RunAttachResult
+	err = s.wsTx(ctx, wsID, func(tx pgx.Tx, q *sqlc.Queries) error {
+		run, err := q.GetRunForUpdate(ctx, sqlc.GetRunForUpdateParams{WorkspaceID: wsID, ID: in.RunID})
+		if err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return errNotFound("run", in.RunID)
+			}
+			return newError(httpStatusInternal, "get_run", err.Error())
+		}
+		if err := requireAgentOwnsRun(sub, run); err != nil {
+			return err
+		}
+		if !domain.Occupied(run.State) {
+			return errConflict("run_not_occupied", "run 不在占用态，无需 attach").
+				withDetails("state", run.State)
+		}
+		if err := s.fence(ctx, tx, run, &in.Epoch); err != nil {
+			return err
+		}
+		maxSeq, err := q.MaxDaemonRunEventSeq(ctx, run.ID)
+		if err != nil {
+			return newError(httpStatusInternal, "max_daemon_seq", err.Error())
+		}
+		lease, err := q.GetLease(ctx, run.ID)
+		if err != nil {
+			return newError(httpStatusInternal, "get_lease", err.Error())
+		}
+		out = RunAttachResult{
+			RunState: run.State, StoredMaxSeq: maxSeq,
+			LeaseEpoch: lease.Epoch, LeaseExpiresAt: lease.ExpiresAt,
+		}
+		return nil
+	})
+	return out, err
+}
+
+// RunDoneInput 是 run.done 上行的落点。
+type RunDoneInput struct {
+	RunID    string
+	Epoch    int64
+	Evidence EvidenceInput
+}
+
+// RunDone 把 run 落到 review（证据过核验门才进，默认拒绝）。对已完成 run 的重放幂等返回。
+func (s *Service) RunDone(ctx context.Context, sub authz.Subject, in RunDoneInput) (sqlc.Run, error) {
+	wsID, err := s.requireScope(sub)
+	if err != nil {
+		return sqlc.Run{}, err
+	}
+	cur, err := s.q().GetRun(ctx, sqlc.GetRunParams{WorkspaceID: wsID, ID: in.RunID})
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return sqlc.Run{}, errNotFound("run", in.RunID)
+		}
+		return sqlc.Run{}, newError(httpStatusInternal, "get_run", err.Error())
+	}
+	if err := requireAgentOwnsRun(sub, cur); err != nil {
+		return sqlc.Run{}, err
+	}
+	// 断线重放/重连重发 run.done：run 已结束则幂等成功，不报错也不重复迁移。
+	if cur.State == domain.RunReview || cur.State == domain.RunMerged {
+		return cur, nil
+	}
+	ev := in.Evidence
+	if ev.ClaimedVerifiedBy == "" {
+		ev.ClaimedVerifiedBy = domain.VerifiedByDaemon
+	}
+	return s.TransitionRun(ctx, sub, in.RunID, TransitionInput{
+		To: domain.RunReview, Evidence: &ev, LeaseEpoch: &in.Epoch,
+		RuntimeID: derefStr(cur.RuntimeID), Reason: ev.Summary,
+	})
+}
+
+// RunFailedInput 是 run.failed 上行的落点。
+type RunFailedInput struct {
+	RunID     string
+	Epoch     int64
+	Reason    string
+	Retryable bool
+}
+
+// DaemonRunFailed 把占用态 run 落到 failed（retryable 版本可被重新入队重试）。
+func (s *Service) DaemonRunFailed(ctx context.Context, sub authz.Subject, in RunFailedInput) (sqlc.Run, error) {
+	wsID, err := s.requireScope(sub)
+	if err != nil {
+		return sqlc.Run{}, err
+	}
+	cur, err := s.q().GetRun(ctx, sqlc.GetRunParams{WorkspaceID: wsID, ID: in.RunID})
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return sqlc.Run{}, errNotFound("run", in.RunID)
+		}
+		return sqlc.Run{}, newError(httpStatusInternal, "get_run", err.Error())
+	}
+	if err := requireAgentOwnsRun(sub, cur); err != nil {
+		return sqlc.Run{}, err
+	}
+	if !domain.Occupied(cur.State) {
+		return cur, nil // 终态重放：幂等
+	}
+	return s.TransitionRun(ctx, sub, in.RunID, TransitionInput{
+		To: domain.RunFailed, Reason: in.Reason, LeaseEpoch: &in.Epoch,
+		RuntimeID: derefStr(cur.RuntimeID), Retryable: in.Retryable,
+	})
+}
+
+func optInt8(v int64) *int64 {
+	if v == 0 {
+		return nil
+	}
+	return &v
+}

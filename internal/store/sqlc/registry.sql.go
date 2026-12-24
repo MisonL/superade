@@ -9,6 +9,38 @@ import (
 	"context"
 )
 
+const bindAgentRuntime = `-- name: BindAgentRuntime :one
+UPDATE agent SET runtime_id = $3
+WHERE workspace_id = $1 AND id = $2 AND deleted_at IS NULL
+RETURNING id, workspace_id, name, runtime_id, model, instructions, visibility, invoke_acl, created_at, deleted_at
+`
+
+type BindAgentRuntimeParams struct {
+	WorkspaceID string  `json:"workspace_id"`
+	ID          string  `json:"id"`
+	RuntimeID   *string `json:"runtime_id"`
+}
+
+// daemon 注册时把 agent 绑到它所在的 runtime：offer 查询按 agent.runtime_id 派发。
+// runtime_id 传 NULL 表示解绑（daemon 下线或 agent 迁走）。
+func (q *Queries) BindAgentRuntime(ctx context.Context, arg BindAgentRuntimeParams) (Agent, error) {
+	row := q.db.QueryRow(ctx, bindAgentRuntime, arg.WorkspaceID, arg.ID, arg.RuntimeID)
+	var i Agent
+	err := row.Scan(
+		&i.ID,
+		&i.WorkspaceID,
+		&i.Name,
+		&i.RuntimeID,
+		&i.Model,
+		&i.Instructions,
+		&i.Visibility,
+		&i.InvokeAcl,
+		&i.CreatedAt,
+		&i.DeletedAt,
+	)
+	return i, err
+}
+
 const createAgent = `-- name: CreateAgent :one
 INSERT INTO agent (id, workspace_id, name, runtime_id, model, instructions, visibility)
 VALUES ($1, $2, $3, $6, $7, $4, $5)
@@ -146,20 +178,20 @@ func (q *Queries) GetRuntime(ctx context.Context, arg GetRuntimeParams) (Runtime
 	return i, err
 }
 
-const setRuntimeOnline = `-- name: SetRuntimeOnline :one
+const setRuntimeOffline = `-- name: SetRuntimeOffline :one
 UPDATE runtime SET status = 'offline', last_heartbeat = now()
 WHERE workspace_id = $1 AND id = $2
 RETURNING id, workspace_id, name, os, arch, capabilities, status, last_heartbeat
 `
 
-type SetRuntimeOnlineParams struct {
+type SetRuntimeOfflineParams struct {
 	WorkspaceID string `json:"workspace_id"`
 	ID          string `json:"id"`
 }
 
 // 断连收尾用：daemon 掉线置 offline，调度不再向它 offer（SPEC-P1-03 §3 deferred 回收的前提）。
-func (q *Queries) SetRuntimeOnline(ctx context.Context, arg SetRuntimeOnlineParams) (Runtime, error) {
-	row := q.db.QueryRow(ctx, setRuntimeOnline, arg.WorkspaceID, arg.ID)
+func (q *Queries) SetRuntimeOffline(ctx context.Context, arg SetRuntimeOfflineParams) (Runtime, error) {
+	row := q.db.QueryRow(ctx, setRuntimeOffline, arg.WorkspaceID, arg.ID)
 	var i Runtime
 	err := row.Scan(
 		&i.ID,

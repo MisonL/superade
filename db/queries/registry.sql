@@ -42,8 +42,15 @@ UPDATE runtime SET status = 'online', last_heartbeat = now()
 WHERE workspace_id = $1 AND id = $2
 RETURNING *;
 
--- name: SetRuntimeOnline :one
+-- name: SetRuntimeOffline :one
 -- 断连收尾用：daemon 掉线置 offline，调度不再向它 offer（SPEC-P1-03 §3 deferred 回收的前提）。
 UPDATE runtime SET status = 'offline', last_heartbeat = now()
 WHERE workspace_id = $1 AND id = $2
+RETURNING *;
+
+-- name: BindAgentRuntime :one
+-- daemon 注册时把 agent 绑到它所在的 runtime：offer 查询按 agent.runtime_id 派发。
+-- runtime_id 传 NULL 表示解绑（daemon 下线或 agent 迁走）。
+UPDATE agent SET runtime_id = sqlc.narg('runtime_id')
+WHERE workspace_id = $1 AND id = $2 AND deleted_at IS NULL
 RETURNING *;

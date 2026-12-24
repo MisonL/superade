@@ -21,6 +21,9 @@ type Querier interface {
 	// 不会走到这里，杜绝断线重放重复计费（SPEC-P1-03 §2）。多次上报按累加合并
 	// （resume 续跑会分多段报告用量）。
 	ApplyRunUsage(ctx context.Context, arg ApplyRunUsageParams) (RunUsage, error)
+	// daemon 注册时把 agent 绑到它所在的 runtime：offer 查询按 agent.runtime_id 派发。
+	// runtime_id 传 NULL 表示解绑（daemon 下线或 agent 迁走）。
+	BindAgentRuntime(ctx context.Context, arg BindAgentRuntimeParams) (Agent, error)
 	CanonicalJSON(ctx context.Context, dollar_1 []byte) (string, error)
 	// 不变量：同 agent 同 issue 串行。入队前检查是否已有未终态 run。
 	CountActiveRunsByAgentIssue(ctx context.Context, arg CountActiveRunsByAgentIssueParams) (int64, error)
@@ -142,11 +145,11 @@ type Querier interface {
 	MarkPRRefHeadVerified(ctx context.Context, arg MarkPRRefHeadVerifiedParams) (PrRef, error)
 	MarkPRRefMerged(ctx context.Context, arg MarkPRRefMergedParams) (PrRef, error)
 	// run.attach 应答用：服务端已持久化的最大 daemon seq，daemon 据此裁剪重放队列。
-	MaxDaemonRunEventSeq(ctx context.Context, runID string) (interface{}, error)
+	MaxDaemonRunEventSeq(ctx context.Context, runID string) (int64, error)
 	// issue / comment / trigger_outcome / review_decision 的领域查询（MISON-8）。
 	NextIssueNumber(ctx context.Context, workspaceID string) (int32, error)
 	// 服务端注入序列（live_note 等），只数 src='server' 的行；daemon 序列由 daemon 自管。
-	NextRunEventSeq(ctx context.Context, runID string) (int32, error)
+	NextRunEventSeq(ctx context.Context, runID string) (int64, error)
 	// 抢占过期租约：只有 expires_at <= now() 才成立，epoch 单调 +1。
 	ReacquireLease(ctx context.Context, arg ReacquireLeaseParams) (Lease, error)
 	// 释放不删行：保留 epoch，让重新认领走 ReacquireLease 递增。删行的话新租约又回到
@@ -159,7 +162,7 @@ type Querier interface {
 	SetRunEvidenceOverride(ctx context.Context, arg SetRunEvidenceOverrideParams) (Run, error)
 	SetRunUnitID(ctx context.Context, arg SetRunUnitIDParams) (Run, error)
 	// 断连收尾用：daemon 掉线置 offline，调度不再向它 offer（SPEC-P1-03 §3 deferred 回收的前提）。
-	SetRuntimeOnline(ctx context.Context, arg SetRuntimeOnlineParams) (Runtime, error)
+	SetRuntimeOffline(ctx context.Context, arg SetRuntimeOfflineParams) (Runtime, error)
 	SetRuntimeStatus(ctx context.Context, arg SetRuntimeStatusParams) (Runtime, error)
 	// 回收/终态：进入 merged/abandoned/dirty 时记 recycled_at（幂等：已有值不覆盖）。
 	SetWorkspaceUnitStatus(ctx context.Context, arg SetWorkspaceUnitStatusParams) (WorkspaceUnit, error)

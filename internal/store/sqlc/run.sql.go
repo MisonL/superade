@@ -741,25 +741,25 @@ func (q *Queries) ListRunsByIssue(ctx context.Context, arg ListRunsByIssueParams
 }
 
 const maxDaemonRunEventSeq = `-- name: MaxDaemonRunEventSeq :one
-SELECT COALESCE(MAX(seq), 0) FROM run_event WHERE run_id = $1 AND src = 'daemon'
+SELECT COALESCE(MAX(seq), 0)::bigint FROM run_event WHERE run_id = $1 AND src = 'daemon'
 `
 
 // run.attach 应答用：服务端已持久化的最大 daemon seq，daemon 据此裁剪重放队列。
-func (q *Queries) MaxDaemonRunEventSeq(ctx context.Context, runID string) (interface{}, error) {
+func (q *Queries) MaxDaemonRunEventSeq(ctx context.Context, runID string) (int64, error) {
 	row := q.db.QueryRow(ctx, maxDaemonRunEventSeq, runID)
-	var coalesce interface{}
-	err := row.Scan(&coalesce)
-	return coalesce, err
+	var column_1 int64
+	err := row.Scan(&column_1)
+	return column_1, err
 }
 
 const nextRunEventSeq = `-- name: NextRunEventSeq :one
-SELECT COALESCE(MAX(seq), 0) + 1 FROM run_event WHERE run_id = $1 AND src = 'server'
+SELECT (COALESCE(MAX(seq), 0) + 1)::bigint FROM run_event WHERE run_id = $1 AND src = 'server'
 `
 
 // 服务端注入序列（live_note 等），只数 src='server' 的行；daemon 序列由 daemon 自管。
-func (q *Queries) NextRunEventSeq(ctx context.Context, runID string) (int32, error) {
+func (q *Queries) NextRunEventSeq(ctx context.Context, runID string) (int64, error) {
 	row := q.db.QueryRow(ctx, nextRunEventSeq, runID)
-	var column_1 int32
+	var column_1 int64
 	err := row.Scan(&column_1)
 	return column_1, err
 }

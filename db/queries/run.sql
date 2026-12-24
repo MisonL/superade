@@ -147,11 +147,11 @@ FOR UPDATE OF l;
 
 -- name: NextRunEventSeq :one
 -- 服务端注入序列（live_note 等），只数 src='server' 的行；daemon 序列由 daemon 自管。
-SELECT COALESCE(MAX(seq), 0) + 1 FROM run_event WHERE run_id = $1 AND src = 'server';
+SELECT (COALESCE(MAX(seq), 0) + 1)::bigint FROM run_event WHERE run_id = $1 AND src = 'server';
 
 -- name: MaxDaemonRunEventSeq :one
 -- run.attach 应答用：服务端已持久化的最大 daemon seq，daemon 据此裁剪重放队列。
-SELECT COALESCE(MAX(seq), 0) FROM run_event WHERE run_id = $1 AND src = 'daemon';
+SELECT COALESCE(MAX(seq), 0)::bigint FROM run_event WHERE run_id = $1 AND src = 'daemon';
 
 -- name: ApplyRunUsage :one
 -- 计费只在 InsertDaemonRunEvent 真正插入新行后同事务执行：重放的 usage 事件
