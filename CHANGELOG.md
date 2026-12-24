@@ -6,19 +6,7 @@
 
 ## [Unreleased]
 
-### Added
-
-- `superade version` / `superade version -json`：构建版本、提交、构建时间与平台可机器读取。
-- `make dist`：darwin/linux × amd64/arm64 四平台交叉编译产物与 `sha256` 校验和。
-- 发布的 GitHub Actions 工作流（`v*` tag 触发，产出草稿 Release）。
-- 贡献、安全披露、架构说明与 PR/issue 模板等公开仓库配套文档。
-
-### Changed
-
-- README 重写：首屏给出定位、真实命令输出与项目结构，快速开始可完整复制。
-- CI 的 Go 版本改读 `go.mod`，不再在工作流里手写版本号。
-
-## [0.1.0] - 2026-12-23
+## [0.1.0] - 2026-12-24
 
 首个可运行里程碑（Phase 1 · M4 闭环脚手架）。此版本尚处于 0.x：API 与库表可能随规格演进，
 但破坏性变更一定在本文件中单独列出并给出迁移步骤。
@@ -43,6 +31,15 @@
   密钥时 server 拒绝启动，而不是用公开默认值把审计链做成摆设。
 - **CLI**：`superade init` / `superade login` / `superade migrate up|down|ls` 与 `scripts/first-run.sh`
   首启引导。
+- `superade version` / `superade version -json`：构建版本、提交、构建时间与平台可机器读取。
+- `make dist`：darwin/linux × amd64/arm64 四平台交叉编译产物与 `sha256` 校验和。
+- 发布的 GitHub Actions 工作流（`v*` tag 触发，产出草稿 Release）。
+- 贡献、安全披露、架构说明与 PR/issue 模板等公开仓库配套文档。
+
+### Changed
+
+- README 重写：首屏给出定位、真实命令输出与项目结构，快速开始可完整复制。
+- CI 的 Go 版本改读 `go.mod`，不再在工作流里手写版本号。
 
 [Unreleased]: https://github.com/MisonL/superade/compare/v0.1.0...HEAD
 [0.1.0]: https://github.com/MisonL/superade/releases/tag/v0.1.0
