@@ -20,7 +20,7 @@ DIST_PLATFORMS := darwin/amd64 darwin/arm64 linux/amd64 linux/arm64
 DIST_DIR := dist
 DIST_NAME  := superade_$(VERSION)
 
-.PHONY: all build dist dist-checksums clean vet test tidy run-server migrate-up migrate-down sqlc sqlc-check test-db
+.PHONY: all build desktop dist dist-checksums clean vet test tidy run-server migrate-up migrate-down sqlc sqlc-check test-db
 all: build test
 
 # 本地构建：带上 ldflags，`./bin/superade version` 能报出当前提交。
@@ -61,6 +61,13 @@ tidy:
 
 run-server:
 	$(GO) run ./cmd/server
+
+# 桌面开箱（MISON-34）：带 superade_mygo 构建 tag 挂上 MyGo 系统 WebView 窗口壳
+# （纯 Go 无 cgo，可交叉编译）。数据全本地（127.0.0.1 + ~/.superade/desktop），
+# 与 `make build` 的 bin/server、bin/daemon 同目录自动配对；WebView 不可用时
+# 自动降级系统默认浏览器。GUI 手工验收清单见 README「桌面（MyGo 开箱）」。
+desktop:
+	$(GO) build -ldflags '$(LDFLAGS)' -tags superade_mygo -o $(BIN)/superade-desktop ./cmd/desktop
 
 migrate-up:
 	$(GO) run ./cmd/cli migrate -url "$(SUPERADE_DATABASE_URL)" up
