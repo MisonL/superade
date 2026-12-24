@@ -27,7 +27,7 @@ import (
 
 // newRouter 组装健康探针与业务 API。db 为空时只服务探针（没配数据库也能做
 // 容器就绪检查），此时 /api/v1 除 ping 外没有路由，ServeMux 自然回 404。
-func newRouter(db *pgxpool.Pool, keys *keystore.Store) (*http.ServeMux, error) {
+func newRouter(db *pgxpool.Pool, keys *keystore.Store, webhookBaseURL string) (*http.ServeMux, error) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		if db == nil {
@@ -51,7 +51,7 @@ func newRouter(db *pgxpool.Pool, keys *keystore.Store) (*http.ServeMux, error) {
 		if keys == nil {
 			return nil, errors.New("server: keystore required when database is configured")
 		}
-		if err := mountAPI(mux, db, keys); err != nil {
+		if err := mountAPI(mux, db, keys, webhookBaseURL); err != nil {
 			return nil, err
 		}
 	}
@@ -60,7 +60,7 @@ func newRouter(db *pgxpool.Pool, keys *keystore.Store) (*http.ServeMux, error) {
 
 // mountAPI 装配 M4-C（身份/授权/human_override）与 MISON-8（issue/run 领域服务）：
 // 两边共用同一把链密钥（keystore chain）、同一个 Gate 与同一个 Handler。
-func mountAPI(mux *http.ServeMux, db *pgxpool.Pool, keys *keystore.Store) error {
+func mountAPI(mux *http.ServeMux, db *pgxpool.Pool, keys *keystore.Store, webhookBaseURL string) error {
 	jwtKey, err := keys.Key(keystore.KeyJWT)
 	if err != nil {
 		return err
@@ -96,9 +96,12 @@ func mountAPI(mux *http.ServeMux, db *pgxpool.Pool, keys *keystore.Store) error 
 	// 仓库凭据从 secret 表信封解密（repo.auth_secret_id），未配置时匿名访问。
 	// MISON-10：Steer 由 daemon hub 提供（能力协商 + 运行中注入投递）。
 	domain, err := service.New(db, appender, service.Options{
-		VCS:       vcs.NewGitLab(),
-		VCSTokens: &service.SecretRepoTokenSource{Env: env},
-		Steer:     hub,
+		VCS:            vcs.NewGitLab(),
+		VCSTokens:      &service.SecretRepoTokenSource{Env: env},
+		Steer:          hub,
+		Secrets:        &service.EnvelopeSecrets{Env: env},
+		WebhookBaseURL: webhookBaseURL,
+		Log:            log.Default(),
 	})
 	if err != nil {
 		return err
@@ -142,7 +145,7 @@ func main() {
 		}
 	}
 
-	router, err := newRouter(db, keys)
+	router, err := newRouter(db, keys, cfg.WebhookBaseURL)
 	if err != nil {
 		log.Fatalf("server: routes: %v", err)
 	}

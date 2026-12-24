@@ -15,6 +15,8 @@ type Config struct {
 	RedisAddr   string
 	KeyProvider string // file | kms | env
 	KeyFile     string
+	// WebhookBaseURL 是入站回调对外基址（如 https://ade.example.com）；空 = 不自动配托管侧 hook。
+	WebhookBaseURL string
 }
 
 // Load 从环境变量读取并校验；缺失关键项直接报错（不静默回退）。
@@ -26,6 +28,8 @@ func Load() (Config, error) {
 		RedisAddr:   getenv("SUPERADE_REDIS_ADDR", "localhost:6379"),
 		KeyProvider: getenv("SUPERADE_KEY_PROVIDER", "file"),
 		KeyFile:     os.Getenv("SUPERADE_KEY_FILE"),
+
+		WebhookBaseURL: os.Getenv("SUPERADE_WEBHOOK_BASE_URL"),
 	}
 	if c.DatabaseURL == "" {
 		return c, errors.New("config: SUPERADE_DATABASE_URL is required")

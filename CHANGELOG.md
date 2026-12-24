@@ -6,6 +6,24 @@
 
 ## [Unreleased]
 
+### Added
+
+- **Web 最小闭环 UI**（`web/`，Next.js + TypeScript + React）：登录/首启引导、项目、
+  需求（结构化验收 + DoR 模板 + ci_mode）、派 run 与发布前路由预览（谁会跑/reason_code/
+  冲突预告）、评论与 trigger_outcome 回显、PR diff、人审（批准并合并/打回返工）、
+  三视图看板与成本归因（issue|agent|project）、数字员工与 runtime 状态。
+- 服务端配套 API：`POST /issues/{id}/comments/trigger-preview`、`GET /mention-candidates`、
+  `GET /dashboard/progress`、`GET /usage`、`GET /prs/{id}/diff`、
+  `POST /repos/{id}/verify`（HMAC 密钥落库 + 托管侧自动配 hook）、
+  `GET|POST /agents`、`GET /runtimes`。
+- 入站回调三要件 + 端点白名单默认拒绝：`/integrations/{provider}/events` 与
+  `/repos/{id}/webhook` 强制 HMAC 验签（±300s 时间窗、event_id 去重）、事件类型
+  allowlist、外部身份映射（未绑定进 pending_claim，绑定前不起 run）；其余入站路径
+  一律 403。拒绝与接受均写事件脊柱。
+- daemon OS 级最小隔离（`internal/daemon/isolation`）：每 run 0700 独立工作目录
+  （workspace 分区、symlink 逸出拒绝）、环境变量白名单洗除、进程内 CONNECT 出网
+  allowlist 代理（默认拒绝）、root 下按 uid 降权（非 root 如实跳过并上报生效机制）。
+
 ## [0.1.0] - 2026-12-24
 
 首个可运行里程碑（Phase 1 · M4 闭环脚手架）。此版本尚处于 0.x：API 与库表可能随规格演进，

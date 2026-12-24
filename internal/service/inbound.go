@@ -1,0 +1,542 @@
+package service
+
+// 入站回调三要件（MISON-12 / SPEC-P1-03 §0）：
+//   (a) provider 侧 HMAC 验签（算法/头名取自 integration/repo_webhook 行）+ 时间窗 ±300s
+//       + event_id 去重（external_event_dedup）；
+//   (b) 事件类型 allowlist（未知丢弃并记事件脊柱）；
+//   (c) 外部身份映射：payload.external_user_id 必须命中 external_identity，
+//       未绑定进 pending_claim —— 绑定前不得建 issue/起 run（本路径不产生任何 run）。
+// 任一要件不过 → 401/403 且写事件脊柱；通过也写脊柱（谁在何时递了什么）。
+//
+// 约定（自拟契约，非任何第三方协议）：
+//   签名头 = 行.header_name，值 = hmac-sha256(ts || "." || body) 的 hex/base64，容忍 "sha256=" 前缀；
+//   时间戳头 = X-Event-Timestamp（unix 秒），必须存在且与服务器相差 ≤300s；
+//   事件 id  = X-Event-Id 头或 payload.event_id，缺省回落 sha256(body) 前 32 位。
+
+import (
+	"context"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+
+	"github.com/superade/superade/internal/authz"
+	"github.com/superade/superade/internal/crypto"
+	"github.com/superade/superade/internal/ids"
+	"github.com/superade/superade/internal/store/sqlc"
+	"github.com/superade/superade/internal/vcs"
+)
+
+// inboundClockSkew 是时间窗硬参数（SPEC-P1-03 §0：±300s）。
+const inboundClockSkew = 300 * time.Second
+
+// SecretBox 是 service 用到的信封加密最小面（webhook secret 的存与取）。
+type SecretBox interface {
+	Seal(ctx context.Context, q *sqlc.Queries, wsID, name string, plaintext []byte) (secretID string, err error)
+	Open(ctx context.Context, q *sqlc.Queries, secretID string) ([]byte, error)
+}
+
+// EnvelopeSecrets 用 crypto.Envelope 实现 SecretBox；encryption_key 行按需补齐
+// （与 identity 包同口径：provider=local_file, version=1）。
+type EnvelopeSecrets struct {
+	Env *crypto.Envelope
+}
+
+const (
+	secretKeyProvider = "local_file"
+	secretKeyVersion  = int32(1)
+)
+
+func (b *EnvelopeSecrets) keyID(ctx context.Context, q *sqlc.Queries) (string, error) {
+	if b.Env == nil {
+		return "", errors.New("service: envelope not configured")
+	}
+	key, err := q.CreateEncryptionKey(ctx, sqlc.CreateEncryptionKeyParams{
+		ID: ids.New(), Provider: secretKeyProvider, KeyVersion: secretKeyVersion,
+		Alg: "AES-256-GCM", Active: true,
+	})
+	if err == nil {
+		return key.ID, nil
+	}
+	if !errors.Is(err, pgx.ErrNoRows) { // ON CONFLICT DO NOTHING -> 无返回行
+		return "", err
+	}
+	found, gerr := q.GetEncryptionKey(ctx, sqlc.GetEncryptionKeyParams{
+		Provider: secretKeyProvider, KeyVersion: secretKeyVersion,
+	})
+	if gerr != nil {
+		return "", fmt.Errorf("service: encryption key: %w", gerr)
+	}
+	return found.ID, nil
+}
+
+func (b *EnvelopeSecrets) Seal(ctx context.Context, q *sqlc.Queries, wsID, name string, plaintext []byte) (string, error) {
+	keyID, err := b.keyID(ctx, q)
+	if err != nil {
+		return "", err
+	}
+	ct, err := b.Env.Encrypt(keyID, plaintext)
+	if err != nil {
+		return "", err
+	}
+	sec, err := q.CreateSecret(ctx, sqlc.CreateSecretParams{
+		ID: ids.New(), WorkspaceID: wsID, Name: name, Ciphertext: ct, KeyID: keyID, Scope: "repo",
+	})
+	if err != nil {
+		return "", err
+	}
+	return sec.ID, nil
+}
+
+func (b *EnvelopeSecrets) Open(ctx context.Context, q *sqlc.Queries, secretID string) ([]byte, error) {
+	sec, err := q.GetSecretByID(ctx, secretID)
+	if err != nil {
+		return nil, err
+	}
+	return b.Env.Decrypt(sec.KeyID, sec.Ciphertext)
+}
+
+// InboundVerdict 是一次入站处理的对外结果（handler 直接按 Status/Body 回复）。
+type InboundVerdict struct {
+	Status int
+	Body   map[string]any
+}
+
+// inboundEvent 是入站 payload 的最小投影（自拟契约）。
+type inboundEvent struct {
+	Event          string `json:"event"`
+	EventID        string `json:"event_id"`
+	ExternalUserID string `json:"external_user_id"`
+}
+
+// webhookConfig 是一次验签所需的全部配置（来自 repo_webhook 或 integration 行）。
+type webhookConfig struct {
+	WorkspaceID string
+	Provider    string
+	Target      string // repo id 或 integration id（审计 objID）
+	SignAlgo    string
+	HeaderName  string
+	SecretRef   string
+	EventKinds  []string
+	AllowAny    bool // integration.config.allow_all_events（仅显式开启时放宽 allowlist）
+}
+
+// HandleRepoWebhook 处理 POST /api/v1/repos/{id}/webhook（三要件全套）。
+func (s *Service) HandleRepoWebhook(ctx context.Context, repoID string, header http.Header, body []byte) (InboundVerdict, error) {
+	repo, err := s.q().GetRepoByID(ctx, repoID)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			// 未知 repo id：无法归属空间，只能拒绝 + 应用日志（链是按空间的，不跨空间写）。
+			return rejectInbound(http.StatusUnauthorized, "repo_not_found", "仓库不存在"), nil
+		}
+		return InboundVerdict{}, newError(httpStatusInternal, "get_repo", err.Error())
+	}
+	hook, err := s.q().GetRepoWebhookByRepo(ctx, repo.ID)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			v := rejectInbound(http.StatusUnauthorized, "webhook_unconfigured",
+				"该仓库尚未通过 /repos/{id}/verify 配置 webhook 密钥")
+			s.auditInboundBestEffort(ctx, repo.WorkspaceID, repo.HostKind, repo.ID, "inbound.reject", v.Body)
+			return v, nil
+		}
+		return InboundVerdict{}, newError(httpStatusInternal, "get_repo_webhook", err.Error())
+	}
+	cfg := webhookConfig{
+		WorkspaceID: repo.WorkspaceID, Provider: repo.HostKind, Target: repo.ID,
+		SignAlgo: hook.SignAlgo, HeaderName: hook.HeaderName,
+		SecretRef: derefStr(hook.SecretRef), EventKinds: hook.EventKinds,
+	}
+	return s.processInbound(ctx, cfg, header, body)
+}
+
+// HandleIntegrationEvent 处理 POST /api/v1/integrations/{provider}/events。
+func (s *Service) HandleIntegrationEvent(ctx context.Context, provider string, header http.Header, body []byte) (InboundVerdict, error) {
+	if !knownProvider(provider) {
+		return rejectInbound(http.StatusUnauthorized, "unknown_provider", "provider 不在支持列表"), nil
+	}
+	rows, err := s.q().ListIntegrationsByProvider(ctx, provider)
+	if err != nil {
+		return InboundVerdict{}, newError(httpStatusInternal, "list_integrations", err.Error())
+	}
+	if len(rows) == 0 {
+		return rejectInbound(http.StatusUnauthorized, "integration_not_found", "该 provider 未配置"), nil
+	}
+	if len(rows) > 1 {
+		// 多空间共用 provider：P1a 最小集无法按事件体归属空间，显式拒绝而非猜。
+		return rejectInbound(http.StatusForbidden, "provider_ambiguous",
+			"该 provider 被多个 workspace 配置，暂不支持归属判定"), nil
+	}
+	it := rows[0]
+	allow, kinds := integrationAllowlist(it.Config)
+	cfg := webhookConfig{
+		WorkspaceID: it.WorkspaceID, Provider: provider, Target: it.ID,
+		SignAlgo: it.SignAlgo, HeaderName: it.HeaderName,
+		SecretRef: derefStr(it.SecretRef), EventKinds: kinds, AllowAny: allow,
+	}
+	return s.processInbound(ctx, cfg, header, body)
+}
+
+func knownProvider(p string) bool {
+	switch p {
+	case "feishu", "wecom", "dingtalk", "gitlab", "gitee", "slack":
+		return true
+	}
+	return false
+}
+
+// processInbound 是三要件的串行执行器。拒绝也写事件脊柱；系统故障返回 error。
+func (s *Service) processInbound(ctx context.Context, cfg webhookConfig, header http.Header, body []byte) (InboundVerdict, error) {
+	// —— (a) 验签 + 时间窗 ——
+	verdict, ev, err := s.verifySignature(ctx, cfg, header, body)
+	if err != nil {
+		return InboundVerdict{}, err
+	}
+	if verdict != nil {
+		s.auditInboundBestEffort(ctx, cfg.WorkspaceID, cfg.Provider, cfg.Target, "inbound.reject", verdict.Body)
+		return *verdict, nil
+	}
+	// 事件 id 与去重（同 (a) 要件内）。
+	eventID := strings.TrimSpace(header.Get("X-Event-Id"))
+	if eventID == "" {
+		eventID = strings.TrimSpace(ev.EventID)
+	}
+	if eventID == "" {
+		sum := sha256.Sum256(body)
+		eventID = hex.EncodeToString(sum[:])[:32]
+	}
+	if _, derr := s.q().InsertEventDedup(ctx, sqlc.InsertEventDedupParams{
+		ID: ids.New(), WorkspaceID: cfg.WorkspaceID, Provider: cfg.Provider, ExternalEventID: eventID,
+	}); derr != nil {
+		if isUniqueViolation(derr) {
+			return InboundVerdict{Status: http.StatusOK, Body: map[string]any{"status": "duplicate"}}, nil
+		}
+		if !errors.Is(derr, pgx.ErrNoRows) {
+			return InboundVerdict{}, newError(httpStatusInternal, "insert_dedup", derr.Error())
+		}
+	}
+	// —— (b) 事件类型 allowlist ——
+	if !ev.allow(cfg) {
+		s.auditInboundBestEffort(ctx, cfg.WorkspaceID, cfg.Provider, cfg.Target, "inbound.dropped", map[string]any{
+			"event": ev.Event, "event_id": eventID, "reason": "event_not_allowlisted",
+		})
+		return InboundVerdict{Status: http.StatusAccepted, Body: map[string]any{
+			"status": "dropped", "reason": "event_not_allowlisted"}}, nil
+	}
+	// —— (c) 外部身份映射 ——
+	identityState := "machine"
+	if ev.ExternalUserID != "" {
+		ext, qerr := s.q().GetExternalIdentity(ctx, sqlc.GetExternalIdentityParams{
+			WorkspaceID: cfg.WorkspaceID, Provider: cfg.Provider, ExternalUserID: ev.ExternalUserID,
+		})
+		switch {
+		case qerr == nil && ext.UserID != nil && *ext.UserID != "":
+			identityState = "bound"
+		case qerr != nil && !errors.Is(qerr, pgx.ErrNoRows):
+			return InboundVerdict{}, newError(httpStatusInternal, "get_external_identity", qerr.Error())
+		default:
+			// 未绑定：落/复用 pending_claim，绑定前绝不起 run。
+			if _, gerr := s.q().GetPendingClaim(ctx, sqlc.GetPendingClaimParams{
+				WorkspaceID: cfg.WorkspaceID, Provider: cfg.Provider, ExternalUserID: ev.ExternalUserID,
+			}); gerr != nil {
+				if !errors.Is(gerr, pgx.ErrNoRows) {
+					return InboundVerdict{}, newError(httpStatusInternal, "get_pending_claim", gerr.Error())
+				}
+				payload, _ := json.Marshal(map[string]any{"event": ev.Event, "event_id": eventID})
+				if _, ierr := s.q().InsertPendingClaim(ctx, sqlc.InsertPendingClaimParams{
+					ID: ids.New(), WorkspaceID: cfg.WorkspaceID, Provider: cfg.Provider,
+					ExternalUserID: ev.ExternalUserID, Payload: payload,
+				}); ierr != nil && !isUniqueViolation(ierr) {
+					return InboundVerdict{}, newError(httpStatusInternal, "insert_pending_claim", ierr.Error())
+				}
+			}
+			s.auditInboundBestEffort(ctx, cfg.WorkspaceID, cfg.Provider, cfg.Target, "inbound.pending_claim", map[string]any{
+				"event": ev.Event, "event_id": eventID, "external_user_id": ev.ExternalUserID,
+			})
+			return InboundVerdict{Status: http.StatusAccepted, Body: map[string]any{
+				"status": "pending_claim",
+				"note":   "外部身份未绑定；绑定前不会起 run",
+			}}, nil
+		}
+	}
+	// 三要件全过：接受并留痕。P1a 最小集不在此处执行后续动作（证据核验仍走 VCS 拉取）。
+	s.auditInboundBestEffort(ctx, cfg.WorkspaceID, cfg.Provider, cfg.Target, "inbound.accept", map[string]any{
+		"event": ev.Event, "event_id": eventID, "identity": identityState,
+	})
+	return InboundVerdict{Status: http.StatusOK, Body: map[string]any{"status": "accepted"}}, nil
+}
+
+func (e inboundEvent) allow(cfg webhookConfig) bool {
+	if strings.TrimSpace(e.Event) == "" {
+		return false
+	}
+	if cfg.AllowAny {
+		return true
+	}
+	for _, k := range cfg.EventKinds {
+		if strings.EqualFold(k, e.Event) {
+			return true
+		}
+	}
+	return false
+}
+
+// verifySignature 执行要件 (a) 的验签与时间窗；返回 (拒绝 verdict, 解析出的事件, 系统错误)。
+func (s *Service) verifySignature(ctx context.Context, cfg webhookConfig, header http.Header, body []byte) (*InboundVerdict, inboundEvent, error) {
+	var ev inboundEvent
+	bad := func(status int, code, msg string) *InboundVerdict {
+		return &InboundVerdict{Status: status, Body: map[string]any{"error": code, "message": msg}}
+	}
+	if !strings.EqualFold(cfg.SignAlgo, "hmac-sha256") {
+		return bad(http.StatusUnauthorized, "unsupported_sign_algo", "sign_algo 仅支持 hmac-sha256"), ev, nil
+	}
+	if cfg.SecretRef == "" {
+		return bad(http.StatusUnauthorized, "secret_missing", "回调密钥未配置"), ev, nil
+	}
+	if s.secrets == nil {
+		return nil, ev, newError(httpStatusInternal, "secret_box_missing", "密钥服务未装配")
+	}
+	secret, err := s.secrets.Open(ctx, s.q(), cfg.SecretRef)
+	if err != nil {
+		return bad(http.StatusUnauthorized, "secret_unreadable", "回调密钥不可解出"), ev, nil
+	}
+	sigHdr := strings.TrimSpace(header.Get(cfg.HeaderName))
+	if sigHdr == "" {
+		return bad(http.StatusUnauthorized, "signature_missing", "缺少签名头"), ev, nil
+	}
+	tsRaw := strings.TrimSpace(header.Get("X-Event-Timestamp"))
+	ts, terr := strconv.ParseInt(tsRaw, 10, 64)
+	if terr != nil {
+		return bad(http.StatusUnauthorized, "timestamp_missing", "缺少或非法的 X-Event-Timestamp"), ev, nil
+	}
+	d := s.now().Sub(time.Unix(ts, 0))
+	if d < 0 {
+		d = -d
+	}
+	if d > inboundClockSkew {
+		return bad(http.StatusUnauthorized, "timestamp_stale", "时间窗超过 ±300s，疑似重放"), ev, nil
+	}
+	want := hmacSHA256(secret, []byte(fmt.Sprintf("%s.%s", tsRaw, string(body))))
+	got := strings.TrimPrefix(sigHdr, "sha256=")
+	gotBytes, gerr := decodeSig32(got)
+	if gerr != nil {
+		return bad(http.StatusUnauthorized, "signature_malformed", "签名格式非法"), ev, nil
+	}
+	if !hmac.Equal(want, gotBytes) {
+		return bad(http.StatusUnauthorized, "signature_invalid", "HMAC 校验失败"), ev, nil
+	}
+	if err := json.Unmarshal(body, &ev); err != nil {
+		return bad(http.StatusBadRequest, "invalid_json", "事件体不是合法 JSON"), ev, nil
+	}
+	return nil, ev, nil
+}
+
+func hmacSHA256(secret, msg []byte) []byte {
+	m := hmac.New(sha256.New, secret)
+	m.Write(msg)
+	return m.Sum(nil)
+}
+
+// decodeSig32 兼容 hex 与 base64 两种签名编码（provider 差异）。
+func decodeSig32(v string) ([]byte, error) {
+	if b, err := hex.DecodeString(v); err == nil && len(b) == 32 {
+		return b, nil
+	}
+	if b, err := base64.StdEncoding.DecodeString(v); err == nil && len(b) == 32 {
+		return b, nil
+	}
+	return nil, errors.New("signature encoding not hex/base64(32 bytes)")
+}
+
+// auditInboundBestEffort 把一次入站判定写进事件脊柱。审计失败不回滚入站判定，
+// 但必须进服务端日志 —— "留痕失败"本身就是要暴露的事实。
+func (s *Service) auditInboundBestEffort(ctx context.Context, wsID, provider, target, verb string, payload map[string]any) {
+	if wsID == "" {
+		return
+	}
+	sub := authz.Subject{ActorType: "system", ActorID: "inbound:" + provider, WorkspaceID: wsID}
+	err := s.tx(ctx, func(tx pgx.Tx, q *sqlc.Queries) error {
+		if _, lerr := q.LockChainHead(ctx, wsID); lerr != nil {
+			return newError(httpStatusInternal, "lock_chain", lerr.Error())
+		}
+		_, aerr := s.appendAudit(ctx, tx, wsID, sub, verb, "external_event", target, "", "", payload)
+		return aerr
+	})
+	if err != nil {
+		s.logf("inbound audit failed ws=%s verb=%s target=%s: %v", wsID, verb, target, err)
+	}
+}
+
+func rejectInbound(status int, code, msg string) InboundVerdict {
+	return InboundVerdict{Status: status, Body: map[string]any{"error": code, "message": msg}}
+}
+
+// integrationAllowlist 读取 integration.config 的回调配置：
+// event_kinds 数组（缺省 = 常见仓库事件三件套）、allow_all_events 布尔。
+func integrationAllowlist(raw []byte) (allowAny bool, kinds []string) {
+	var cfg map[string]any
+	if len(raw) > 0 {
+		_ = json.Unmarshal(raw, &cfg)
+	}
+	if v, ok := cfg["allow_all_events"].(bool); ok && v {
+		allowAny = true
+	}
+	if arr, ok := cfg["event_kinds"].([]any); ok {
+		for _, v := range arr {
+			if str, ok := v.(string); ok {
+				kinds = append(kinds, str)
+			}
+		}
+	}
+	if len(kinds) == 0 && !allowAny {
+		kinds = []string{"pipeline", "merge_request", "push"}
+	}
+	return allowAny, kinds
+}
+
+// VerifyRepo 处理 POST /api/v1/repos/{id}/verify（SPEC-P1-03 §1 接入组）：
+// token 校验 -> 生成/复用 webhook 密钥（信封落 secret 表）-> 落 repo_webhook 行 ->
+// 配了回调基址时自动在代码托管侧建 hook。任何一步失败都如实返回原因，不伪配。
+func (s *Service) VerifyRepo(ctx context.Context, sub authz.Subject, repoID string) (map[string]any, error) {
+	wsID, err := s.requireScope(sub)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.authorize(ctx, sub, "update", "repo", repoID); err != nil {
+		return nil, err
+	}
+	q := s.q()
+	repo, err := q.GetRepo(ctx, sqlc.GetRepoParams{WorkspaceID: wsID, ID: repoID})
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, errNotFound("repo", repoID)
+		}
+		return nil, newError(httpStatusInternal, "get_repo", err.Error())
+	}
+	ref, err := s.vcsRefFor(ctx, q, repo)
+	if err != nil {
+		return nil, err
+	}
+	out := map[string]any{"repo_id": repo.ID, "vcs": repo.HostKind}
+	// token 校验：客户端支持 Ping 才验；不支持就明说"未验证"，绝不标 verified。
+	if pinger, ok := s.vcs.(vcs.Pinger); ok {
+		if perr := pinger.Ping(ctx, ref); perr != nil {
+			return nil, newError(http.StatusUnprocessableEntity, "repo_token_invalid", "仓库凭据校验失败: "+perr.Error())
+		}
+		out["token_verified"] = true
+	} else {
+		out["token_verified"] = false
+		out["token_note"] = "vcs 客户端不支持凭据校验，跳过（未验证）"
+	}
+	secretID, plaintext, err := s.ensureWebhookSecret(ctx, wsID, repo.ID)
+	if err != nil {
+		return nil, err
+	}
+	kinds := []string{"pipeline", "merge_request", "push"}
+	if _, err := q.UpsertRepoWebhook(ctx, sqlc.UpsertRepoWebhookParams{
+		ID: ids.New(), RepoID: repo.ID, EventKinds: kinds, SecretRef: &secretID,
+		SignAlgo: "hmac-sha256", HeaderName: "x-superade-signature",
+	}); err != nil {
+		return nil, newError(httpStatusInternal, "upsert_repo_webhook", err.Error())
+	}
+	hook := map[string]any{"configured": false, "sign_algo": "hmac-sha256"}
+	switch {
+	case s.webhookBaseURL == "":
+		hook["reason"] = "webhook_base_url_not_configured"
+	default:
+		if pro, ok := s.vcs.(vcs.WebhookProvisioner); !ok {
+			hook["reason"] = "vcs_client_without_webhook_support"
+		} else {
+			hookURL := strings.TrimRight(s.webhookBaseURL, "/") + "/api/v1/repos/" + repo.ID + "/webhook"
+			if perr := pro.EnsureWebhook(ctx, ref, hookURL, plaintext); perr != nil {
+				return nil, newError(http.StatusUnprocessableEntity, "webhook_setup_failed",
+					"代码托管侧 webhook 创建失败: "+perr.Error())
+			}
+			hook["configured"] = true
+			hook["url"] = hookURL
+		}
+	}
+	out["webhook"] = hook
+	s.auditInboundBestEffort(ctx, wsID, repo.HostKind, repo.ID, "repo.verify",
+		map[string]any{"webhook_configured": hook["configured"]})
+	return out, nil
+}
+
+// ensureWebhookSecret 幂等生成仓库回调密钥：已有 webhook.secret_ref 时解出复用，
+// 否则随机 32 字节并信封落库。返回 (secret 行 id, 明文, error)。
+func (s *Service) ensureWebhookSecret(ctx context.Context, wsID, repoID string) (string, string, error) {
+	if s.secrets == nil {
+		return "", "", newError(httpStatusInternal, "secret_box_missing", "密钥服务未装配")
+	}
+	q := s.q()
+	if hook, err := q.GetRepoWebhookByRepo(ctx, repoID); err == nil && hook.SecretRef != nil && *hook.SecretRef != "" {
+		pt, oerr := s.secrets.Open(ctx, q, *hook.SecretRef)
+		if oerr != nil {
+			return "", "", newError(httpStatusInternal, "open_webhook_secret", oerr.Error())
+		}
+		return *hook.SecretRef, string(pt), nil
+	}
+	raw := make([]byte, 32)
+	if _, err := rand.Read(raw); err != nil {
+		return "", "", newError(httpStatusInternal, "gen_secret", err.Error())
+	}
+	id, err := s.secrets.Seal(ctx, q, wsID, "webhook:"+repoID, raw)
+	if err != nil {
+		return "", "", newError(httpStatusInternal, "seal_secret", err.Error())
+	}
+	return id, string(raw), nil
+}
+
+// PRDiff 读 PR 的文件级 diff（Web"看 diff"）。客户端未实现 DiffProvider 时
+// 显式报 capability_missing，让 UI 降级为外链而不是假装拿到空 diff。
+func (s *Service) PRDiff(ctx context.Context, sub authz.Subject, prID string) ([]vcs.DiffFile, error) {
+	wsID, err := s.requireScope(sub)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.authorize(ctx, sub, "read", "pr", prID); err != nil {
+		return nil, err
+	}
+	pr, err := s.q().GetPRRef(ctx, sqlc.GetPRRefParams{WorkspaceID: wsID, ID: prID})
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, errNotFound("pr", prID)
+		}
+		return nil, newError(httpStatusInternal, "get_pr", err.Error())
+	}
+	repo, err := s.q().GetRepo(ctx, sqlc.GetRepoParams{WorkspaceID: wsID, ID: pr.RepoID})
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, errNotFound("repo", pr.RepoID)
+		}
+		return nil, newError(httpStatusInternal, "get_repo", err.Error())
+	}
+	ref, err := s.vcsRefFor(ctx, s.q(), repo)
+	if err != nil {
+		return nil, err
+	}
+	dp, ok := s.vcs.(vcs.DiffProvider)
+	if !ok {
+		return nil, newError(http.StatusNotImplemented, "capability_missing", "vcs 客户端不支持 diff 读取，请用 PR 外链")
+	}
+	files, err := dp.MergeRequestDiff(ctx, ref, pr.Number)
+	if err != nil {
+		if errors.Is(err, vcs.ErrUnauthorized) {
+			return nil, newError(http.StatusUnprocessableEntity, "repo_token_invalid", "仓库凭据不可用")
+		}
+		if errors.Is(err, vcs.ErrMergeRequestNotFound) {
+			return nil, errNotFound("pr", prID)
+		}
+		return nil, newError(httpStatusInternal, "pr_diff", err.Error())
+	}
+	return files, nil
+}

@@ -1,0 +1,75 @@
+// 后端 JSON 视图的 TS 投影（与 internal/handler/views.go 对齐；契约以 SPEC-P1-03 为准）。
+
+export interface User { id: string; email: string; name: string }
+export interface Bundle { access_token: string; refresh_token: string }
+export interface Membership { workspace_id: string; role: string }
+export interface Me {
+  user: User; actor_type: string; memberships: Membership[];
+  workspace?: string; role?: string;
+}
+export interface Workspace { id: string; slug: string; display_name: string }
+export interface Project {
+  id: string; name: string; slug: string; visibility: string; created_at?: string;
+}
+export interface Issue {
+  id: string; number: number; title: string; description: string; status: string;
+  assignee_type?: string; assignee_id?: string; project_id?: string; priority?: string;
+  acceptance?: string; ci_mode: string; source: string;
+  review_requested_at?: string; created_at?: string; updated_at?: string;
+}
+export interface Comment {
+  id: string; issue_id: string; parent_id?: string; author_type: string; author_id: string;
+  content: string; intent?: string; mentions?: unknown; created_at?: string;
+}
+export interface TriggerOutcome {
+  id: string; comment_id: string; target_kind: string; target_id: string;
+  outcome: string; reason_code?: string; intent?: string;
+}
+export interface PreviewTarget {
+  id: string; kind: string; action: string; outcome?: string; reason_code?: string; note?: string;
+}
+export interface PreviewConflict { kind: string; id?: string; code: string; message: string }
+export interface PreviewResult { targets: PreviewTarget[]; conflicts: PreviewConflict[] }
+export interface Candidate { id: string; kind: string; name: string; role?: string }
+export interface Run {
+  id: string; issue_id: string; agent_id: string; state: string; attempt: number;
+  head_sha?: string; ci_mode: string; defer_reason?: string; last_error_code?: string;
+  evidence_verified_by?: string; created_at?: string; started_at?: string; ended_at?: string;
+  allowed_next?: string[]; lease?: { expires_at?: string; epoch?: number };
+}
+export interface RunBrief {
+  run_id: string; state: string; issue_id: string; issue_number: number; issue_title: string;
+  agent_id: string; agent_name?: string; attempt: number; head_sha?: string;
+  defer_reason?: string; last_error_code?: string; created_at: string; started_at?: string;
+  in_tok: number; out_tok: number; cost_microusd?: number; unknown_cost: boolean;
+}
+export interface DashboardView {
+  generated_at: string; active: RunBrief[]; awaiting_review: RunBrief[]; blocked: RunBrief[];
+  total_runs: number;
+}
+export interface UsageRow {
+  id: string; name: string; in_tok: number; out_tok: number;
+  cost_microusd: number; has_unknown_cost: boolean;
+}
+export interface PRRef {
+  id: string; repo_id: string; number: number; head_sha?: string; url?: string;
+  review_state?: string; merged?: boolean; run_id?: string;
+}
+export interface DiffFile {
+  path: string; diff: string; new_file: boolean; deleted_file: boolean; renamed_file: boolean;
+}
+export interface AgentInfo {
+  id: string; name: string; model?: string; runtime_id?: string; runtime_online: boolean;
+}
+export interface ReviewDecision {
+  id: string; run_id: string; reviewer_id: string; decision: string;
+  reason?: string; head_sha?: string; decided_at?: string;
+}
+export interface TranscriptEvent {
+  seq: number; type: string; payload?: unknown; created_at?: string;
+}
+
+export interface Runtime {
+  id: string; name: string; os?: string; arch?: string; status: string;
+  last_heartbeat?: string;
+}

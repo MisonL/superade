@@ -17,10 +17,12 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/gorilla/websocket"
 
+	"github.com/superade/superade/internal/daemon/isolation"
 	"github.com/superade/superade/internal/daemon/protocol"
 	"github.com/superade/superade/internal/harness"
 	"github.com/superade/superade/internal/ids"
@@ -44,6 +46,13 @@ type Config struct {
 	IdleTimeout time.Duration
 	WallTimeout time.Duration
 	Log         *log.Logger
+
+	// MISON-12 OS 级最小隔离：EgressAllow 为 per-run 出网主机 allowlist
+	// （模型 API 域 + 所绑 VCS 域；空 = 不启用代理，沿用现状）；EnvAllow 为
+	// 允许透传给 harness 的变量名；RunUID 在 root 下启用降权运行。
+	EgressAllow []string
+	EnvAllow    []string
+	RunUID      *uint32
 
 	// HeartbeatEvery 心跳间隔；测试可调小。
 	HeartbeatEvery time.Duration
@@ -292,6 +301,9 @@ type runHandle struct {
 	journal    []journalEntry // 未确认/重放用的事件日志
 	workdir    string
 	sessionRef string
+	// MISON-12：隔离启用时声明测试命令同样跑在洗除环境/代理/降权之下。
+	env      []string
+	procAttr *syscall.SysProcAttr
 }
 
 type journalEntry struct {
@@ -396,12 +408,30 @@ func (c *Client) runLoop(conn *wsConn, rh *runHandle) {
 		c.log.Printf("daemon: run %s 未收到 run.prepare", rh.runID)
 		return
 	}
+	// MISON-12：每 run 隔离单元（0700 目录、env 洗除、出网 allowlist 代理）。
+	unit, isoErr := c.prepareUnit(rh.runID)
+	if isoErr != nil {
+		c.failRun(ctx, rh, "prepare", "isolation_failed", isoErr.Error(), false)
+		return
+	}
+	if unit != nil {
+		defer unit.Recycle()
+	}
 	workdir := filepath.Join(c.cfg.Workdir, rh.runID)
+	if unit != nil {
+		workdir = unit.Dir
+	}
 	if err := c.prepareWorkdir(ctx, workdir); err != nil {
 		c.failRun(ctx, rh, "prepare", "workdir_failed", err.Error(), true)
 		return
 	}
 	rh.workdir = workdir
+	if unit != nil {
+		rh.env = unit.ChildEnv
+		if unit.ProcAttr != nil {
+			rh.procAttr = unit.ProcAttr
+		}
+	}
 	if _, err := conn.call(ctx, protocol.TypeRunPrepared, protocol.RunPreparedPayload{
 		RunID: rh.runID, LeaseEpoch: rh.epoch.Load(), Workdir: workdir,
 	}); err != nil {
@@ -425,14 +455,19 @@ func (c *Client) runLoop(conn *wsConn, rh *runHandle) {
 	}
 	spec := harness.LaunchSpec{
 		WorktreePath: workdir, Prompt: start.Prompt, Model: prep.Model,
-		ResumeRef:   start.ResumeSessionRef,
-		IdleTimeout: c.cfg.IdleTimeout, WallTimeout: c.cfg.WallTimeout,
+		AllowedEgress: c.cfg.EgressAllow,
+		ResumeRef:     start.ResumeSessionRef,
+		IdleTimeout:   c.cfg.IdleTimeout, WallTimeout: c.cfg.WallTimeout,
 		OnEvent: func(ev harness.StreamEvent) {
 			select {
 			case events <- ev:
 			default: // 消费过慢时丢最旧由事件泵保证不阻塞 harness
 			}
 		},
+	}
+	if unit != nil {
+		spec.BaseEnv = unit.ChildEnv
+		spec.ProcAttr = unit.ProcAttr
 	}
 	type runOut struct {
 		res harness.RunResult
@@ -638,6 +673,33 @@ func asFailure(err error) *harness.Failure {
 	return &harness.Failure{Stage: "runtime", Reason: "harness_error", Message: err.Error(), Retryable: true}
 }
 
+// prepareUnit 按 OS 隔离策略建每 run 的隔离单元；未配置 EgressAllow 时保持
+// 既有目录布局（返回 nil = 不做额外隔离，行为与 MISON-10 一致，向后兼容测试）。
+func (c *Client) prepareUnit(runID string) (*isolation.Unit, error) {
+	if len(c.cfg.EgressAllow) == 0 && c.cfg.RunUID == nil {
+		return nil, nil
+	}
+	ws := c.cfg.WorkspaceID
+	if ws == "" {
+		ws = "default"
+	}
+	pol, err := isolation.New(isolation.Policy{
+		Root: c.cfg.Workdir, WorkspaceID: ws, RunID: runID,
+		EgressAllow: c.cfg.EgressAllow, RunUID: c.cfg.RunUID,
+	})
+	if err != nil {
+		return nil, err
+	}
+	u, err := pol.PrepareUnit()
+	if err != nil {
+		return nil, err
+	}
+	u.ChildEnv = pol.Env(u)
+	u.ProcAttr = pol.SysProcAttr()
+	c.log.Printf("daemon: run %s 隔离机制: %v -> %s", runID, pol.Applied(u), u.Dir)
+	return u, nil
+}
+
 // prepareWorkdir 准备隔离工作目录：本机仓库 → git worktree（不污染主检出）；
 // 远端地址 → clone；都没有 → 空目录（无仓库场景，证据里的 head_sha 会缺失）。
 func (c *Client) prepareWorkdir(ctx context.Context, workdir string) error {
@@ -678,6 +740,12 @@ func (c *Client) collectEvidence(ctx context.Context, rh *runHandle, res harness
 		ev.HasTest = true
 		cmd := exec.CommandContext(ctx, "sh", "-c", c.cfg.TestCmd)
 		cmd.Dir = rh.workdir
+		if rh.env != nil {
+			cmd.Env = rh.env
+		}
+		if rh.procAttr != nil {
+			cmd.SysProcAttr = rh.procAttr
+		}
 		if err := cmd.Run(); err != nil {
 			var ee *exec.ExitError
 			if errors.As(err, &ee) {
