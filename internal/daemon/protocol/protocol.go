@@ -28,17 +28,17 @@ const MaxPayloadBytes = 512 * 1024
 
 // 下行（server -> daemon）消息类型。
 const (
-	TypeClaimOffer    = "claim.offer"
-	TypeRunPrepare    = "run.prepare"
-	TypeRunStart      = "run.start"
-	TypeRunSteer      = "run.steer"
-	TypeRunInterrupt  = "run.interrupt"
-	TypeRunCancel     = "run.cancel"
-	TypeLeaseLost     = "lease.lost"
-	TypeConfigSync    = "config.sync"
-	TypeHealthProbe   = "health.probe"
-	TypeAck           = "ack"  // server 对上行消息的应答
-	TypeNack          = "nack" // server 对上行消息的拒绝（含 fenced）
+	TypeClaimOffer   = "claim.offer"
+	TypeRunPrepare   = "run.prepare"
+	TypeRunStart     = "run.start"
+	TypeRunSteer     = "run.steer"
+	TypeRunInterrupt = "run.interrupt"
+	TypeRunCancel    = "run.cancel"
+	TypeLeaseLost    = "lease.lost"
+	TypeConfigSync   = "config.sync"
+	TypeHealthProbe  = "health.probe"
+	TypeAck          = "ack"  // server 对上行消息的应答
+	TypeNack         = "nack" // server 对上行消息的拒绝（含 fenced）
 )
 
 // 上行（daemon -> server）消息类型。
@@ -113,11 +113,11 @@ type HelloPayload struct {
 }
 
 type WelcomePayload struct {
-	ProtocolVersion     string `json:"protocol_version"`
-	RuntimeID           string `json:"runtime_id"`
-	LeaseTTLSeconds     int64  `json:"lease_ttl_seconds"`
-	RenewEverySeconds   int64  `json:"renew_every_seconds"`
-	MaxPayloadBytes     int    `json:"max_payload_bytes"`
+	ProtocolVersion   string `json:"protocol_version"`
+	RuntimeID         string `json:"runtime_id"`
+	LeaseTTLSeconds   int64  `json:"lease_ttl_seconds"`
+	RenewEverySeconds int64  `json:"renew_every_seconds"`
+	MaxPayloadBytes   int    `json:"max_payload_bytes"`
 }
 
 // ------------------------------------------------------------- 认领与准备
@@ -138,10 +138,10 @@ type ClaimAcceptPayload struct {
 
 // ClaimAcceptedData 是 claim.accept 的 ack.data：daemon 从此持有 lease_epoch。
 type ClaimAcceptedData struct {
-	RunID           string    `json:"run_id"`
-	LeaseEpoch      int64     `json:"lease_epoch"`
-	LeaseExpiresAt  time.Time `json:"lease_expires_at"`
-	State           string    `json:"state"`
+	RunID          string    `json:"run_id"`
+	LeaseEpoch     int64     `json:"lease_epoch"`
+	LeaseExpiresAt time.Time `json:"lease_expires_at"`
+	State          string    `json:"state"`
 }
 
 type ClaimDeferredPayload struct {
@@ -150,18 +150,18 @@ type ClaimDeferredPayload struct {
 }
 
 type RunPreparePayload struct {
-	RunID      string   `json:"run_id"`
-	LeaseEpoch int64    `json:"lease_epoch"`
-	IssueID    string   `json:"issue_id"`
-	AgentID    string   `json:"agent_id"`
-	RepoURL    string   `json:"repo_url,omitempty"`
-	Branch     string   `json:"branch,omitempty"`
-	Model      string   `json:"model,omitempty"`
-	Harness    string   `json:"harness,omitempty"`
+	RunID      string `json:"run_id"`
+	LeaseEpoch int64  `json:"lease_epoch"`
+	IssueID    string `json:"issue_id"`
+	AgentID    string `json:"agent_id"`
+	RepoURL    string `json:"repo_url,omitempty"`
+	Branch     string `json:"branch,omitempty"`
+	Model      string `json:"model,omitempty"`
+	Harness    string `json:"harness,omitempty"`
 	// WorkdirHint 是本机工作目录提示；workspace_unit 生命周期归 MISON-11。
-	WorkdirHint      string `json:"workdir_hint,omitempty"`
-	IdleTimeoutSecs  int64  `json:"idle_timeout_seconds,omitempty"`
-	WallTimeoutSecs  int64  `json:"wall_timeout_seconds,omitempty"`
+	WorkdirHint     string `json:"workdir_hint,omitempty"`
+	IdleTimeoutSecs int64  `json:"idle_timeout_seconds,omitempty"`
+	WallTimeoutSecs int64  `json:"wall_timeout_seconds,omitempty"`
 }
 
 type RunStartPayload struct {
@@ -190,14 +190,14 @@ type RunEventMsg struct {
 }
 
 type RunUsageMsg struct {
-	RunID      string `json:"run_id"`
-	LeaseEpoch int64  `json:"lease_epoch"`
-	Seq        int64  `json:"seq"` // 与其它上报共用同一 run 流序号（去重键）
-	Model      string `json:"model,omitempty"`
-	Input      int64  `json:"input"`
-	Output     int64  `json:"output"`
-	CacheRead  int64  `json:"cache_read,omitempty"`
-	UnknownCost bool  `json:"unknown_cost"`
+	RunID       string `json:"run_id"`
+	LeaseEpoch  int64  `json:"lease_epoch"`
+	Seq         int64  `json:"seq"` // 与其它上报共用同一 run 流序号（去重键）
+	Model       string `json:"model,omitempty"`
+	Input       int64  `json:"input"`
+	Output      int64  `json:"output"`
+	CacheRead   int64  `json:"cache_read,omitempty"`
+	UnknownCost bool   `json:"unknown_cost"`
 }
 
 type RunDoneMsg struct {
@@ -244,8 +244,8 @@ type RunAttachMsg struct {
 }
 
 type RunAttachedData struct {
-	RunState       string `json:"run_state"`
-	StoredMaxSeq   int64  `json:"stored_max_seq"`   // 服务端已持久化的最大 daemon seq
+	RunState       string    `json:"run_state"`
+	StoredMaxSeq   int64     `json:"stored_max_seq"` // 服务端已持久化的最大 daemon seq
 	LeaseExpiresAt time.Time `json:"lease_expires_at"`
 }
 
