@@ -15,6 +15,7 @@ sql:
       - "migrations/0012_notification_inbox.up.sql"
       - "migrations/0013_claim_record.up.sql"
       - "migrations/0014_skill_content.up.sql"
+      - "migrations/0015_feishu_inbound.up.sql"
     queries: "db/queries"
     gen:
       go:
