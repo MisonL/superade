@@ -171,3 +171,9 @@ export interface NotificationItem {
   id: string; kind: NotifyKind; read: boolean; ref: NotificationRef; created_at?: string;
 }
 export interface NotifyPref { channel: string; kind: string; enabled: boolean }
+
+// MISON-19 DoR 模板服务端化（与 internal/handler/register_m5f.go dorTemplateView 对齐）：
+// 建需求表单改从 GET /templates/dor 读取，替换 MISON-12 的前端硬编码。
+export interface DORTemplate {
+  id: string; name: string; description: string; acceptance: string;
+}

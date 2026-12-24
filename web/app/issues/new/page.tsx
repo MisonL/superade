@@ -1,28 +1,27 @@
 "use client";
 
 // 建需求（结构化验收 + DoR）：验收标准是清单文本（每行一条 - [ ]），
-// DoR 模板预填常见验收维度；ci_mode 默认 ci，无流水线仓库显式选 none。
+// DoR 模板来自服务端 GET /templates/dor（MISON-19，替换 MISON-12 前端硬编码）；
+// 「无（自己写）」是本地空选项，不依赖服务端内容。ci_mode 默认 ci，无流水线仓库显式选 none。
 
 import { useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
 import Shell from "../../../components/shell";
 import { get, post } from "../../../lib/api";
-import type { AgentInfo, Project } from "../../../lib/types";
+import type { AgentInfo, DORTemplate, Project } from "../../../lib/types";
 
-const DOR_TEMPLATES: Record<string, string> = {
-  功能开发: "- [ ] 验收行为：\n- [ ] 异常与边界：\n- [ ] 数据/权限影响：\n- [ ] 回滚方案：",
-  缺陷修复: "- [ ] 复现步骤通过：\n- [ ] 回归测试覆盖该路径：\n- [ ] 不引入新的失败模式：",
-  "无（自己写）": "",
-};
+// NONE 是纯 UI 哨兵（"不套模板，验收自己写"），不对应任何服务端模板 id。
+const NONE = "__none__";
 
 export default function NewIssuePage() {
   const router = useRouter();
   const [projects, setProjects] = useState<Project[]>([]);
   const [agents, setAgents] = useState<AgentInfo[]>([]);
+  const [templates, setTemplates] = useState<DORTemplate[]>([]);
   const [title, setTitle] = useState("");
   const [desc, setDesc] = useState("");
-  const [acceptance, setAcceptance] = useState(DOR_TEMPLATES["功能开发"]);
-  const [template, setTemplate] = useState("功能开发");
+  const [acceptance, setAcceptance] = useState("");
+  const [template, setTemplate] = useState(NONE);
   const [ciMode, setCiMode] = useState("ci");
   const [priority, setPriority] = useState("medium");
   const [project, setProject] = useState("");
@@ -34,7 +33,23 @@ export default function NewIssuePage() {
   useEffect(() => {
     get<{ items: Project[] }>("/projects").then((r) => setProjects(r.items || [])).catch(() => {});
     get<{ items: AgentInfo[] }>("/agents").then((r) => setAgents(r.items || [])).catch(() => {});
+    // 模板拉取失败不阻断建单：保持"自己写"即可（服务端仍是模板唯一数据源，这里只是兜底路径）。
+    get<{ items: DORTemplate[] }>("/templates/dor")
+      .then((r) => {
+        const items = r.items || [];
+        setTemplates(items);
+        if (items.length > 0) {
+          setTemplate(items[0].id);
+          setAcceptance(items[0].acceptance);
+        }
+      })
+      .catch(() => {});
   }, []);
+
+  function onTemplateChange(id: string) {
+    setTemplate(id);
+    setAcceptance(id === NONE ? "" : templates.find((t) => t.id === id)?.acceptance ?? "");
+  }
 
   async function submit(e: React.FormEvent) {
     e.preventDefault();
@@ -67,18 +82,13 @@ export default function NewIssuePage() {
         <div className="row">
           <div>
             <label>DoR 模板</label>
-            <select
-              value={template}
-              onChange={(e) => {
-                setTemplate(e.target.value);
-                setAcceptance(DOR_TEMPLATES[e.target.value]);
-              }}
-            >
-              {Object.keys(DOR_TEMPLATES).map((k) => (
-                <option key={k} value={k}>
-                  {k}
+            <select value={template} onChange={(e) => onTemplateChange(e.target.value)}>
+              {templates.map((t) => (
+                <option key={t.id} value={t.id}>
+                  {t.name}
                 </option>
               ))}
+              <option value={NONE}>无（自己写）</option>
             </select>
           </div>
           <div>
