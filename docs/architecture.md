@@ -68,6 +68,26 @@ cmd/*            → internal/handler → internal/service → internal/domain
   "看起来跑了"。
 - 私有项目沿用 MISON-14 的 `guardIssue`：非成员对 `/issues/{id}/context` 读写都按不存在处理。
 
+## 聚合与直读的可见性收窄（MISON-29）
+
+- 看板三视图与成本归因（`GET /dashboard/progress`、`GET /usage?group=issue|
+  agent|project`）在 SQL 内按调用者成员关系过滤：谓词与 `ListIssues` 完全同构
+  （`admin_bypass` 放行 / 未挂项目放行 / 私有项目要求 `project_member` 命中），
+  由 `service.viewerArgs` 单点翻译主体；私有项目的 run 计数、issue 标题与
+  项目名不经聚合向非成员泄露。`usage?group=agent` 联 issue 表只为收窄，
+  软删 issue 的历史用量仍计入 agent 归因（MISON-12 口径不变）。
+- PR 直读（`GET /prs/{id}`、`GET /prs/{id}/diff`、`GET /runs/{id}/prs`）沿
+  run→issue→project 链统一同形 404；无 run 归属（或 run 悬挂）的 PR 没有
+  项目可关联，维持空间级可读，与 `guardIssue` 的悬挂放行同口径；执行 agent
+  本人读自己 run 名下的 PR 不受限。以上均有 `mison29_rbac_tail_pg_test.go`
+  正负用例钉死。
+- `PATCH /projects/{id}/members/{memberType}/{memberId}` 是角色变更别名：
+  成员不存在按 404（加人仍走 POST upsert），写路径复用同一 upsert + 审计单点
+  （`previous_role` 记旧值，同角色重放不留痕）。
+- workspace owner 转让即时生效：membership 角色每请求回源，旧 owner 降级后
+  立即失去空间级治理例外（对其他人的私有项目及其 issue/聚合按不存在处理），
+  但对本人入表的私有项目仍按 `project_member` 可读。
+
 ## 数据库
 
 - PostgreSQL 17；DDL 在 `migrations/NNNN_*.up.sql`（附 `.down.sql`）。已编号：`0001_init`、

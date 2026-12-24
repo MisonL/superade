@@ -34,6 +34,15 @@
   登记 PR 与 run.prepare 要求仓库命中绑定且执行 agent 有 reach 授权，否则 403。
   成员/仓库每次实际写入同事务进审计链（`project_member.*`、`project_repo.*`），
   幂等重放不重复留痕。
+- **私有项目 RBAC 收尾**（MISON-29）：Web 新增项目详情页（`/projects/{id}`），
+  workspace owner/admin 可在页面内管理成员（增删、改角色）与绑定仓库，
+  非成员读私有项目按不存在展示；看板与成本聚合（`GET /dashboard/progress`、
+  `GET /usage?group=issue|agent|project`）按调用者成员关系收窄，私有项目的
+  run 计数、issue 标题与项目名不再经聚合泄露给非成员（owner/admin 治理例外、
+  未挂项目数据不受影响）。PR 直读口径钉死：`GET /prs/{id}`、
+  `GET /prs/{id}/diff`、`GET /runs/{id}/prs` 沿 run→issue→project 链对非成员
+  统一同形 404，执行 agent 本人豁免。新增 `PATCH /projects/{id}/members/
+  {memberType}/{memberId}` 角色变更别名（仅改已有成员，复用 upsert+审计单点）。
 - 可观测地基（`internal/observability`，SPEC-P1-01 §4 / ADR-015，M5-E）：
   Prometheus `/metrics`（匿名可拉、不走 JWT，自托管暴露边界见文档）——HTTP 请求
   计数/时延直方图（按 ServeMux 路由模板+方法+状态，未命中折叠 `not_found`）、
@@ -46,7 +55,6 @@
   层收口（敏感键整值替换 + 消息清扫 Bearer/key=value/DSN 密码段/裸 JWT），
   password/token/refresh 泄漏由负向测试钉死。`docs/observability.md`：指标目录、
   建议告警阈值（review 积压、blocked 率、回调拒绝率等）与值班 runbook。
-
 - CLI 最小集补齐（`cmd/cli`，SPEC-P1-03 §10）：`superade issue create|list|show`、
   `run list|show|log`（转录回放）、`review list|approve|reject --reason`、`daemon start`
   （封装 daemon 客户端，参数与 `cmd/daemon` 对齐）、`doctor`（server 可达 / 凭据有效 /
