@@ -39,8 +39,10 @@ type SteerOutcome struct {
 
 // routeSteer 在事务内决定 steer 的走向（不产生外部副作用）。
 func (s *Service) routeSteer(ctx context.Context, q *sqlc.Queries, wsID string, cm sqlc.Comment, run sqlc.Run) (SteerOutcome, error) {
+	// 未装配 SteerRouter（无 WS 层）时不做能力协商：只落 live_note 转录（既有语义），
+	// 不凭空降级出额外 run。装配了 router 才按 harness 能力决定投递或降级。
 	if s.steer == nil {
-		return SteerOutcome{}, nil
+		return SteerOutcome{Delivered: true}, nil
 	}
 	ag, err := q.GetAgent(ctx, sqlc.GetAgentParams{WorkspaceID: wsID, ID: run.AgentID})
 	if err != nil {
