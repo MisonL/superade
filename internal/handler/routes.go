@@ -92,6 +92,8 @@ func (h *Handler) Register(mux *http.ServeMux) {
 	if h.domain != nil {
 		h.registerProjectRBAC(mux)
 	}
+	// MISON-29：RBAC 收尾件路由（PATCH 角色变更别名；内部自守卫 domain nil）。
+	h.registerM5A2(mux)
 }
 
 func (h *Handler) rate(next http.HandlerFunc) http.HandlerFunc {

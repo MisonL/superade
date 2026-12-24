@@ -348,6 +348,55 @@ func (s *Service) RemoveProjectMember(ctx context.Context, sub authz.Subject, pr
 	return removed, err
 }
 
+// UpdateProjectMemberRole 是 PATCH /projects/{id}/members/{type}/{mid} 的落点
+// （MISON-29 别名）：仅改已有成员的角色，写路径复用 AddProjectMember 的 upsert +
+// 审计单点。成员不存在按 404（加人走 POST，PATCH 不隐式建员）。
+func (s *Service) UpdateProjectMemberRole(ctx context.Context, sub authz.Subject,
+	projectID, memberType, memberID, role string,
+) (sqlc.ProjectMember, error) {
+	wsID, err := s.requireScope(sub)
+	if err != nil {
+		return sqlc.ProjectMember{}, err
+	}
+	if err := s.authorize(ctx, sub, authz.VerbProjectMember, "project", projectID); err != nil {
+		return sqlc.ProjectMember{}, err
+	}
+	memberType = strings.TrimSpace(memberType)
+	if memberType != string(domain.ActorUser) && memberType != string(domain.ActorAgent) {
+		return sqlc.ProjectMember{}, errInvalid("invalid_member_type", "member_type 只能是 user|agent")
+	}
+	memberID = strings.TrimSpace(memberID)
+	if memberID == "" {
+		return sqlc.ProjectMember{}, errInvalid("member_id_required", "member_id 不能为空")
+	}
+	role = strings.TrimSpace(role)
+	switch role {
+	case "owner", "member", "readonly":
+	default:
+		return sqlc.ProjectMember{}, errInvalid("invalid_member_role", "role 只能是 owner|member|readonly")
+	}
+	var out sqlc.ProjectMember
+	err = s.wsTx(ctx, wsID, func(tx pgx.Tx, q *sqlc.Queries) error {
+		if _, err := guardProject(ctx, q, wsID, sub, projectID); err != nil {
+			return err
+		}
+		_, had, err := lookupProjectMember(ctx, q, wsID, projectID, memberType, memberID)
+		if err != nil {
+			return err
+		}
+		if !had {
+			return errNotFound("project_member", memberType+":"+memberID)
+		}
+		pm, _, _, err := addProjectMemberRow(ctx, tx, q, s, wsID, sub, projectID, memberType, memberID, role)
+		if err != nil {
+			return err
+		}
+		out = pm
+		return nil
+	})
+	return out, err
+}
+
 // ------------------------------------------------------------- project repos
 
 // ListProjectRepos 列项目绑定的仓库。私有项目对非成员不可见（404）。
