@@ -20,6 +20,7 @@ cmd/*            → internal/handler → internal/service → internal/domain
 | `internal/handler` | 传输层：路由、JWT 解析、作用域、授权收口、错误信封 `{"error":{code,message,details}}` |
 | `internal/store` | 连接池打开、迁移执行器（嵌入 `migrations/`），`sqlc/` 为生成的查询代码，勿手改 |
 | `internal/harness` | 执行 harness 适配接缝：统一 `Adapter`/能力协商 + registry（Claude Code、Qwen Code；`--harness auto` 按优先级选型） |
+| `internal/integration` | 外部生态协议适配（飞书出站长连接/事件规范化/自检；只认协议不碰数据库，入站事件交 `service` 三要件管道） |
 
 ## 一次写请求的路径
 

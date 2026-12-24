@@ -8,6 +8,33 @@
 
 ### Added
 
+- **飞书入站：出站长连接事件 → 身份映射 → 建 issue**（MISON-35，M3 / SPEC-P1-04 §一
+  「飞书事件走出站长连接，内网部署只需出站」+ SPEC-P1-01 §4 P1b Must「飞书接入最小版」入站半边）：
+  新增 `internal/integration/feishu` 协议组件——飞书事件订阅长连接客户端（自研 WS protobuf
+  帧封套：分片重组、3s 内先 ACK 后处理、应用级 ping/pong 心跳与静默断线检测、指数退避重连；
+  帧格式与官方 MIT 开源 Go SDK 生成代码及两个第三方客户端交叉核对，许可证审查结论记录在 PR，
+  未引入 SDK 以避免 gogo/protobuf 与其全量事件模型进依赖树）与连通性自检 REST 面
+  （tenant_access_token / bot 信息 / endpoint 申请）。集成配置端点
+  `PUT/GET /api/v1/integrations/feishu`（app_id + app_secret 经 SecretBox 信封落
+  secret scope=integration，只存 secret_ref；GET 全程脱敏绝不明文回显；轮换原地覆盖密文并
+  清验证态）与 `POST /api/v1/integrations/feishu/verify`（三步真实自检，成功后回写
+  bot_open_id 并置 active）；鉴权 `integration.manage`（仅 workspace owner/admin 的真人，
+  agent token 403）。入站：长连接事件规范化后进现有三要件管道（`external_event_dedup` 按
+  event_id 去重、事件类型 allowlist 缺省仅 `im.message.receive_v1`、身份映射 union_id 优先
+  回落 open_id，未绑定进 `pending_claim` 认领队列），与 HTTP 回调端点共享同一条管道与去重库，
+  不为飞书旁路；机器人自发消息按 machine 处理（不建单、不进认领队列，防回推自激）。
+  群消息→issue 最小映射：config 定义 chat_id→project 绑定，已绑定群内 @机器人 的文本消息建
+  issue（source='im'、originator_user_id=映射用户、标题取首行、正文取全文），同事务落
+  `channel_binding(direction='in', thread_id=message_id)`；迁移 `0015_feishu_inbound` 为其补
+  部分唯一索引（不同 event_id 重推同消息的幂等终防线，同消息重放绝不重复建单；down 可执行）。
+  观测：连接态 gauge、重连计数与 `inbound_callbacks{provider="feishu"}` 分判定入账；
+  全部拒绝/丢弃/挂起路径写事件脊柱。测试：假飞书 WS 服务端契约测试（连接/ACK/分片/卡片/
+  断线重连/凭据失败不泄密）、PG17 集成 e2e（配置脱敏、轮换清态、认领后建单、双路幂等重放、
+  伪造签名/未知类型/未绑定三拒绝路径入脊柱断言、跨模式共享去重、链自洽）；真实凭据不进 CI。
+  边界：回推/卡片/审批按钮归 M3-F；企微/钉钉仅枚举留位（P2）；多副本部署时各副本独立建连、
+  飞书按连接负载均衡投递，重复事件由去重与唯一索引兜底。
+
+
 - **MyGo 桌面开箱（内置 daemon / WebView 检测降级）**（MISON-34，M3 / SPEC-P1-01 §4 P1b Must、
   ADR-001 / ADR-015 端形态）：新增 `cmd/desktop`（`superade-desktop run|doctor|version`）与
   `internal/desktop` 核心包。桌面以子进程拉起并监管本机 server 与 embedded daemon：内核级

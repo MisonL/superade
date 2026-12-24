@@ -19,6 +19,7 @@ import (
 	"github.com/superade/superade/internal/crypto"
 	"github.com/superade/superade/internal/handler"
 	"github.com/superade/superade/internal/identity"
+	"github.com/superade/superade/internal/integration/feishu"
 	"github.com/superade/superade/internal/keystore"
 	"github.com/superade/superade/internal/observability"
 	"github.com/superade/superade/internal/service"
@@ -30,7 +31,8 @@ import (
 // newRouter 组装健康探针、/metrics 与业务 API。db 为空时只服务探针（没配数据库
 // 也能做容器就绪检查），此时 /api/v1 除 ping 外没有路由，ServeMux 自然回 404。
 // /metrics 始终挂载且不走 JWT（M5-E；自托管的访问边界见 docs/observability.md）。
-func newRouter(db *pgxpool.Pool, keys *keystore.Store, webhookBaseURL string, modelProviderHosts []string, m *observability.Metrics) (*http.ServeMux, error) {
+// 返回的 feishu 监督器（MISON-35）只在 db 装配成功时非 nil，由调用方挂到进程 ctx。
+func newRouter(db *pgxpool.Pool, keys *keystore.Store, webhookBaseURL string, modelProviderHosts []string, feishuBaseURL string, m *observability.Metrics) (*http.ServeMux, *feishu.Supervisor, error) {
 	mux := http.NewServeMux()
 	mux.Handle("GET /metrics", m.Handler())
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
@@ -53,47 +55,51 @@ func newRouter(db *pgxpool.Pool, keys *keystore.Store, webhookBaseURL string, mo
 	})
 	if db != nil {
 		if keys == nil {
-			return nil, errors.New("server: keystore required when database is configured")
+			return nil, nil, errors.New("server: keystore required when database is configured")
 		}
-		if err := mountAPI(mux, db, keys, webhookBaseURL, modelProviderHosts, m); err != nil {
-			return nil, err
+		sup, err := mountAPI(mux, db, keys, webhookBaseURL, modelProviderHosts, feishuBaseURL, m)
+		if err != nil {
+			return nil, nil, err
 		}
+		return mux, sup, nil
 	}
-	return mux, nil
+	return mux, nil, nil
 }
 
 // mountAPI 装配 M4-C（身份/授权/human_override）与 MISON-8（issue/run 领域服务）：
 // 两边共用同一把链密钥（keystore chain）、同一个 Gate 与同一个 Handler。
-func mountAPI(mux *http.ServeMux, db *pgxpool.Pool, keys *keystore.Store, webhookBaseURL string, modelProviderHosts []string, m *observability.Metrics) error {
+// MISON-35：同时产出飞书出站长连接监督器（随 server 进程承载——凭据是
+// workspace 级、事件要进多租户入站管道，daemon 侧单机身份不匹配该职责）。
+func mountAPI(mux *http.ServeMux, db *pgxpool.Pool, keys *keystore.Store, webhookBaseURL string, modelProviderHosts []string, feishuBaseURL string, m *observability.Metrics) (*feishu.Supervisor, error) {
 	jwtKey, err := keys.Key(keystore.KeyJWT)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	chainKey, err := keys.Key(keystore.KeyChain)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	dataKey, err := keys.Key(keystore.KeyData)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	iss, err := identity.NewTokenIssuer(jwtKey)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	env, err := crypto.NewEnvelope(dataKey, 1)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	appender := &audit.Appender{Key: chainKey, OnAppend: m.ObserveAuditAppend}
 	idsvc, err := identity.NewService(identity.Deps{Pool: db, Issuer: iss, Envelope: env, Chain: appender})
 	if err != nil {
-		return err
+		return nil, err
 	}
 	gate := authz.RBAC{}
 	override, err := service.NewOverride(db, gate, appender)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	hub := handler.NewDaemonHub(log.Default())
 	// MISON-11：证据核验以 VCS 该 SHA 的 CI 结论为唯一可信源、合并门调 VCS 合并 MR；
@@ -110,9 +116,11 @@ func mountAPI(mux *http.ServeMux, db *pgxpool.Pool, keys *keystore.Store, webhoo
 		Metrics:        m,
 		// MISON-23：BYO 供应商 base_url 白名单（空 = 服务层内置默认清单）。
 		ModelProviderHosts: modelProviderHosts,
+		// MISON-35：飞书开放平台域名（空 = open.feishu.cn，仅部署级可改）。
+		FeishuBaseURL: feishuBaseURL,
 	})
 	if err != nil {
-		return err
+		return nil, err
 	}
 	hub.SetService(domain)
 	// MISON-22：human_override 是"人已确认"的结论，同事务落进 issue_context，
@@ -123,10 +131,15 @@ func mountAPI(mux *http.ServeMux, db *pgxpool.Pool, keys *keystore.Store, webhoo
 		Domain: domain, Hub: hub, Log: log.Default(), Metrics: m,
 	})
 	if err != nil {
-		return err
+		return nil, err
 	}
 	h.Register(mux)
-	return nil
+	// MISON-35：飞书出站长连接监督器——按 active 集成行维持连接，
+	// 收到事件进同一条入站三要件管道；随进程 ctx 收尾。
+	sup := feishu.NewSupervisor(domain, feishu.SupervisorOptions{
+		Log: log.Default(), Metrics: m,
+	})
+	return sup, nil
 }
 
 // 启动即打印版本：自托管排障时第一件事就是确认线上跑的是哪个构建。
@@ -169,7 +182,7 @@ func main() {
 	}
 
 	m := observability.NewMetrics()
-	router, err := newRouter(db, keys, cfg.WebhookBaseURL, cfg.ModelProviderHosts, m)
+	router, sup, err := newRouter(db, keys, cfg.WebhookBaseURL, cfg.ModelProviderHosts, cfg.FeishuBaseURL, m)
 	if err != nil {
 		log.Fatalf("server: routes: %v", err)
 	}
@@ -183,10 +196,16 @@ func main() {
 	}()
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	if sup != nil {
+		go sup.Run(ctx) // MISON-35：长连接随进程启停
+	}
 	<-ctx.Done()
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	_ = srv.Shutdown(shutdownCtx)
+	if sup != nil {
+		_ = sup.WaitIdle(shutdownCtx) // 收干净自己起的连接再退出
+	}
 	log.Println("server stopped")
 }
 
