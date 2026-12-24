@@ -8,6 +8,14 @@
 
 ### Added
 
+- CLI 最小集补齐（`cmd/cli`，SPEC-P1-03 §10）：`superade issue create|list|show`、
+  `run list|show|log`（转录回放）、`review list|approve|reject --reason`、`daemon start`
+  （封装 daemon 客户端，参数与 `cmd/daemon` 对齐）、`doctor`（server 可达 / 凭据有效 /
+  runtime 在线三查）。统一机器可读契约：`--output json`（默认）成功 `{"ok","data"}`、
+  失败 `{"error":{"code","message","recover"}}` 且非 0 退出（1 运行时、2 用法）；多行文本
+  走文件参数；token 只从登录态文件或环境变量读取，不上命令行；只走公开 `/api/v1`，
+  评审 user-only 等服务端强制约束如实透出 403。`scripts/first-run.sh` 增加对应冒烟。
+
 - **Web 最小闭环 UI**（`web/`，Next.js + TypeScript + React）：登录/首启引导、项目、
   需求（结构化验收 + DoR 模板 + ci_mode）、派 run 与发布前路由预览（谁会跑/reason_code/
   冲突预告）、评论与 trigger_outcome 回显、PR diff、人审（批准并合并/打回返工）、
