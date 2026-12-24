@@ -8,6 +8,28 @@ import { useEffect, useState } from "react";
 import { get, getWorkspace, isLoggedIn, saveBundle, setWorkspace } from "../lib/api";
 import type { Me, Workspace } from "../lib/types";
 
+// useUnread 侧栏未读角标（MISON-17）：轻量 summary 轮询（30s）+ 路由切换即刷新。
+// 失败静默归零不打扰正文——角标是旁路信息，收件箱页里的数据才是权威。
+function useUnread(active: boolean): number {
+  const pathname = usePathname();
+  const [n, setN] = useState(0);
+  useEffect(() => {
+    if (!active) return;
+    let stop = false;
+    const load = () =>
+      get<{ unread_count: number }>("/notifications/summary")
+        .then((r) => !stop && setN(r.unread_count || 0))
+        .catch(() => {});
+    load();
+    const t = setInterval(load, 30000);
+    return () => {
+      stop = true;
+      clearInterval(t);
+    };
+  }, [active, pathname]);
+  return n;
+}
+
 export function useMe(): { me: Me | null; loading: boolean } {
   const router = useRouter();
   const [me, setMe] = useState<Me | null>(null);
@@ -40,16 +62,18 @@ export default function Shell({ children }: { children: React.ReactNode }) {
       .then((r) => setWorkspaces(r.workspaces || []))
       .catch(() => setWorkspaces([]));
   }, [me]);
+  const unread = useUnread(!!me && !loading);
 
   if (loading || !me) {
     return <main className="main"><p className="muted">载入中…</p></main>;
   }
-  const nav = [
+  const nav: { href: string; label: string; badge?: number }[] = [
     { href: "/dashboard", label: "看板" },
     { href: "/issues", label: "需求" },
     { href: "/projects", label: "项目" },
     { href: "/team", label: "数字员工" },
     { href: "/costs", label: "成本" },
+    { href: "/notifications", label: "通知", badge: unread },
   ];
   return (
     <div className="shell">
@@ -58,6 +82,7 @@ export default function Shell({ children }: { children: React.ReactNode }) {
         {nav.map((n) => (
           <Link key={n.href} href={n.href} className={"nav" + (pathname.startsWith(n.href) ? " on" : "")}>
             {n.label}
+            {!!n.badge && <span className="nav-badge">{n.badge > 99 ? "99+" : n.badge}</span>}
           </Link>
         ))}
         <div className="foot">
