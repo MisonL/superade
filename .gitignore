@@ -8,3 +8,8 @@
 /vendor/
 data/
 .DS_Store
+
+# Web (Next.js)
+web/.next/
+web/node_modules/
+web/next-env.d.ts
