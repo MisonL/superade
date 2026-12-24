@@ -25,12 +25,19 @@ export default function IssueDetailPage() {
   const [err, setErr] = useState("");
   const [lastOutcomes, setLastOutcomes] = useState<TriggerOutcome[]>([]);
   const [status, setStatus] = useState("");
+  // MISON-27：评论搜索（服务端 trigram 子串匹配，命中按相关度排）。
+  const [cq, setCq] = useState("");
+  const [cqApplied, setCqApplied] = useState("");
+
+  const loadComments = useCallback(() => {
+    const qs = cqApplied.trim() ? `?q=${encodeURIComponent(cqApplied.trim())}` : "";
+    get<{ items: Comment[] }>(`/issues/${id}/comments${qs}`).then((r) => setComments(r.items || [])).catch(() => {});
+  }, [id, cqApplied]);
 
   const load = useCallback(() => {
     get<Issue>(`/issues/${id}`)
       .then(setIssue)
       .catch((e) => setErr(String(e?.message || e)));
-    get<{ items: Comment[] }>(`/issues/${id}/comments`).then((r) => setComments(r.items || [])).catch(() => {});
     get<{ items: Run[] }>(`/issues/${id}/runs`).then(async (r) => {
       const withPrs: WithPRs[] = await Promise.all(
         (r.items || []).map(async (run) => {
@@ -46,6 +53,9 @@ export default function IssueDetailPage() {
     }).catch(() => {});
     get<{ items: AgentInfo[] }>("/agents").then((r) => setAgents(r.items || [])).catch(() => {});
   }, [id]);
+
+  // 评论单独随搜索词重载（不牵动 issue/run/agent 全量刷新）。
+  useEffect(loadComments, [loadComments]);
 
   useEffect(load, [load]);
 
@@ -161,8 +171,32 @@ export default function IssueDetailPage() {
           )}
 
           <section className="card">
-            <h2 style={{ fontSize: 17 }}>时间线</h2>
-            {comments.length === 0 && <p className="muted">还没有评论。</p>}
+            <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+              <h2 style={{ fontSize: 17, margin: 0 }}>时间线</h2>
+              <form
+                role="search"
+                style={{ marginLeft: "auto", display: "flex", gap: 6 }}
+                onSubmit={(e) => { e.preventDefault(); setCqApplied(cq); }}
+              >
+                <input
+                  aria-label="搜索评论"
+                  placeholder="搜索评论正文"
+                  value={cq}
+                  onChange={(e) => setCq(e.target.value)}
+                  style={{ minWidth: 180 }}
+                />
+                <button className="btn" type="submit">搜索</button>
+                {cqApplied && (
+                  <button className="btn" type="button" onClick={() => { setCq(""); setCqApplied(""); }}>清除</button>
+                )}
+              </form>
+            </div>
+            {cqApplied && (
+              <p className="muted small" style={{ marginBottom: 4 }}>搜索“{cqApplied}” · {comments.length} 条命中</p>
+            )}
+            {comments.length === 0 && (
+              <p className="muted">{cqApplied ? "没有命中的评论。" : "还没有评论。"}</p>
+            )}
             {comments.map((c) => (
               <div key={c.id} style={{ borderBottom: "1px solid var(--line)", padding: "8px 0" }}>
                 <span className={"badge " + (c.author_type === "agent" ? "accent" : "")}>
