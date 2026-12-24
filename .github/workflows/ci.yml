@@ -24,7 +24,7 @@ jobs:
       SUPERADE_TEST_DATABASE_URL: postgres://postgres@localhost:5432/superade_test?sslmode=disable
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
       - name: Install sqlc
@@ -83,7 +83,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
       - name: Desktop unit tests (监管/锁/WebView 降级决策/URL 解析)
