@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -130,6 +131,13 @@ func (s *Service) RegisterPR(ctx context.Context, sub authz.Subject, runID strin
 				}); err != nil {
 				return err
 			}
+			// MISON-22：PR 又推了新提交 -> 产出的 head_sha 跟着走（返工时要继承最新产出）。
+			if err := s.recordArtifactTx(ctx, tx, q, wsID, sub, run.IssueID, "pr", in.Reason, ContextArtifact{
+				Kind: "pr", URL: updated.Url, Number: updated.Number,
+				HeadSHA: updated.HeadSha, State: "updated", RunID: run.ID,
+			}); err != nil {
+				return err
+			}
 			out = updated
 			return nil
 		}
@@ -159,6 +167,13 @@ func (s *Service) RegisterPR(ctx context.Context, sub authz.Subject, runID strin
 				"event": "created", "pr_id": created.ID, "repo_id": created.RepoID, "repo_id_in": repoID,
 				"number": created.Number, "head_sha": created.HeadSha, "url": created.Url,
 			}); err != nil {
+			return err
+		}
+		// MISON-22：产出登记进上下文，下一个 run 继承的是"PR 在哪、head 是哪个"。
+		if err := s.recordArtifactTx(ctx, tx, q, wsID, sub, run.IssueID, "pr", in.Reason, ContextArtifact{
+			Kind: "pr", URL: created.Url, Number: created.Number,
+			HeadSHA: created.HeadSha, State: "open", RunID: run.ID,
+		}); err != nil {
 			return err
 		}
 		out = created
@@ -455,6 +470,14 @@ func (s *Service) mergePRTx(ctx context.Context, tx pgx.Tx, q *sqlc.Queries, wsI
 			"pr_id": updatedPR.ID, "run_id": run.ID, "head_sha": updatedPR.HeadSha,
 			"merged_by": mergedBy, "ci_ref": evidenceCIRef(run),
 		}); err != nil {
+		return sqlc.PrRef{}, sqlc.Run{}, err
+	}
+	// MISON-22：合入是"人已确认并落地"的结论，同事务写进上下文（产出标 merged +
+	// 一条已确认决策），后续 run 不再重复提同一件事。
+	if err := s.recordMergeTx(ctx, tx, q, wsID, sub, run.IssueID, reason, ContextArtifact{
+		Kind: "pr", URL: updatedPR.Url, Number: updatedPR.Number,
+		HeadSHA: updatedPR.HeadSha, State: "merged", RunID: run.ID,
+	}, "已合入 PR #"+strconv.FormatInt(updatedPR.Number, 10)+"（head_sha "+updatedPR.HeadSha+"）"); err != nil {
 		return sqlc.PrRef{}, sqlc.Run{}, err
 	}
 	return updatedPR, mergedRun, nil

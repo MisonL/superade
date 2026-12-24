@@ -1,0 +1,800 @@
+package service
+
+// MISON-22（M5-G）· P1a Must#13 回填：issue_context 的结构化状态与 run 注入摘要。
+//
+// 要解决的问题（SPEC-P1-01 §5「上下文：二次 run 继承前次 issue_context 决策与产物」）：
+// 打回返工与 inquire 续跑时，harness 只看得到 issue 正文，看不到"上一轮为什么被打回、
+// 人已确认过哪些决策、产出挂在哪个 head_sha"，于是每轮从零试探。
+//
+// 三条口径：
+//   - 状态是结构化字段集（字段 allowlist + 版本化 schema），不是整段自由文本；
+//     表里 0008 之后还钉了 jsonb_typeof(state)='object'，绕过服务层也塞不进裸文本。
+//   - 一个 issue 一行当前态，revision 单调递增；乐观并发由 expected_revision 表达，
+//     历史轨迹交给事件脊柱（每次实际写入同事务追加 issue_context.update），
+//     因此不再建 revision 表（SPEC-P1-02 §5 的 version 语义落在这列上）。
+//   - 写入方只有两类：user（PATCH）与服务端流程（评审打回、证据核验失败、inquire
+//     答复、人工 override、合入）。agent token 写不进来——Gate 的
+//     authz.VerbContextWrite 只放 user，服务层再守一道（与合并门同一手法）。
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"sort"
+	"strings"
+	"unicode/utf8"
+)
+
+// ContextSchemaVersion 是 state 的结构版本（写库与解析都按它校验，不兼容即显式报错）。
+const ContextSchemaVersion = 1
+
+// 上下文自身的审计 verb 与注入摘要上限。
+const (
+	auditContextUpdate = "issue_context.update"
+	// ContextSummaryMaxRunes 是注入 harness prompt 的摘要长度上限；超限显式打
+	// context_truncated 标记，绝不静默丢（SPEC-P1-01 §5 的"不得静默"口径）。
+	ContextSummaryMaxRunes = 3000
+	// ctxTruncMark 是摘要里固定可见的截断标记（客户端/测试都按它断言）。
+	ctxTruncMark = "context_truncated"
+
+	// ctxMaxStateBytes 是整份 state 的字节上限。各节的条数与长度上限按
+	// "最坏情况仍留有余量"配平（约 32KB），超限对用户是 400、对服务端流程是
+	// 显式 500，不靠截断把账做平。
+	ctxMaxStateBytes = 64 << 10
+)
+
+// 各节的条目上限与单字段长度上限（按 rune 计，中文不按字节被腰斩）。
+const (
+	ctxMaxDecisions    = 6
+	ctxMaxAcceptance   = 6
+	ctxMaxRework       = 4
+	ctxMaxArtifacts    = 5
+	ctxMaxRejected     = 5
+	ctxMaxQuestions    = 4
+	ctxMaxRequirements = 4
+
+	ctxMaxDecisionText   = 240
+	ctxMaxAcceptanceText = 200
+	ctxMaxAcceptNote     = 100
+	ctxMaxReworkReason   = 500
+	ctxMaxRequirement    = 120
+	ctxMaxRejectedText   = 200
+	ctxMaxRejectedReason = 100
+	ctxMaxQuestion       = 280
+	ctxMaxAnswer         = 280
+	ctxMaxNote           = 100
+	ctxMaxURL            = 200
+	ctxMaxSHA            = 64
+	ctxMaxID             = 64
+)
+
+// IssueContextState 是 issue_context.state 的结构化形态。字段即 allowlist：
+// 解析时未知键一律拒绝，不做"宽松兼容"，否则自由文本会从这里重新溜进来。
+type IssueContextState struct {
+	// SchemaVersion 落在 JSON 键 "v" 上，与列无关（版本升级时按它分派解析）。
+	SchemaVersion   int                  `json:"v"`
+	Decisions       []ContextDecision    `json:"decisions"`
+	Acceptance      []ContextAcceptance  `json:"acceptance"`
+	Rework          []ContextRework      `json:"rework"`
+	Artifacts       []ContextArtifact    `json:"artifacts"`
+	RejectedOptions []ContextRejectedOpt `json:"rejected_options"`
+	OpenQuestions   []ContextQuestion    `json:"open_questions"`
+}
+
+// ContextDecision 是人已确认的决策（含人工 override 这类旁路结论）。
+type ContextDecision struct {
+	Text   string `json:"text"`
+	Source string `json:"source,omitempty"` // manual | override | merge
+	UserID string `json:"user_id,omitempty"`
+	RunID  string `json:"run_id,omitempty"`
+	At     string `json:"at,omitempty"`
+}
+
+// ContextAcceptance 是验收标准的当前判定（人评审时看到的口径，供返工继承）。
+type ContextAcceptance struct {
+	Text    string `json:"text"`
+	Verdict string `json:"verdict"` // pending | met | unmet
+	Note    string `json:"note,omitempty"`
+}
+
+// ContextRework 是一次返工要求：来源可能是评审打回，也可能是证据核验失败。
+type ContextRework struct {
+	RunID        string   `json:"run_id,omitempty"`
+	Attempt      int      `json:"attempt,omitempty"`
+	Source       string   `json:"source"` // review | evidence | manual
+	Reason       string   `json:"reason"`
+	ReasonCode   string   `json:"reason_code,omitempty"`
+	Requirements []string `json:"requirements,omitempty"`
+	HeadSHA      string   `json:"head_sha,omitempty"`
+	At           string   `json:"at,omitempty"`
+}
+
+// ContextArtifact 是已产出的交付物（PR 与其 head_sha 是返工时最需要的两条事实）。
+type ContextArtifact struct {
+	Kind    string `json:"kind"` // pr | commit
+	URL     string `json:"url,omitempty"`
+	HeadSHA string `json:"head_sha,omitempty"`
+	State   string `json:"state"` // open | updated | merged
+	Number  int64  `json:"number,omitempty"`
+	RunID   string `json:"run_id,omitempty"`
+	Note    string `json:"note,omitempty"`
+	At      string `json:"at,omitempty"`
+}
+
+// ContextRejectedOpt 是被否决的方案（避免下一轮又提一遍）。
+type ContextRejectedOpt struct {
+	Text   string `json:"text"`
+	Reason string `json:"reason,omitempty"`
+	At     string `json:"at,omitempty"`
+}
+
+// ContextQuestion 是 inquire 抛出、等人类确认的项。
+type ContextQuestion struct {
+	ID         string `json:"id"`
+	Question   string `json:"question"`
+	RunID      string `json:"run_id,omitempty"`
+	Status     string `json:"status"` // open | answered
+	Answer     string `json:"answer,omitempty"`
+	AskedAt    string `json:"asked_at,omitempty"`
+	AnsweredAt string `json:"answered_at,omitempty"`
+}
+
+func newContextState() IssueContextState {
+	return IssueContextState{SchemaVersion: ContextSchemaVersion}
+}
+
+// ctxAllowedFields 是 state 的顶层键白名单（错误信息里也用它告诉调用方能写什么）。
+var ctxAllowedFields = []string{
+	"v", "decisions", "acceptance", "rework", "artifacts", "rejected_options", "open_questions",
+}
+
+var (
+	ctxDecisionSources = map[string]bool{"manual": true, "override": true, "merge": true, "": true}
+	ctxVerdicts        = map[string]bool{"pending": true, "met": true, "unmet": true}
+	ctxReworkSources   = map[string]bool{"review": true, "evidence": true, "manual": true}
+	ctxArtifactKinds   = map[string]bool{"pr": true, "commit": true}
+	ctxArtifactStates  = map[string]bool{"open": true, "updated": true, "merged": true}
+	ctxQuestionStatus  = map[string]bool{"open": true, "answered": true}
+)
+
+// ------------------------------------------------------------- 解析与校验
+
+// decodeContextKeys 按 allowlist 解析 PATCH 给出的 state 键集：未知键、错类型、
+// 超上限都在这一步显式拒绝（不宽松兼容，否则自由文本会从那里重新溜进来）。
+// 返回的节名列表告诉调用方这次实际替换了哪些节。
+func decodeContextKeys(want map[string]json.RawMessage) (IssueContextState, []string, error) {
+	out := newContextState()
+	var touched []string
+	keys := make([]string, 0, len(want))
+	for k := range want {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys) // 报错与审计都按固定顺序，不受 map 遍历随机性影响
+	for _, key := range keys {
+		val := want[key]
+		if !slicesContains(ctxAllowedFields, key) {
+			return out, nil, errInvalid("unknown_context_field",
+				"state 含未登记字段: "+sanitizeCtxKey(key)).
+				withDetails("allowed_fields", ctxAllowedFields)
+		}
+		if key == "v" {
+			var v int
+			if err := decodeStrictJSON(val, &v); err != nil {
+				return out, nil, ctxBadField(key, "必须是整数")
+			}
+			if v != ContextSchemaVersion {
+				return out, nil, errInvalid("unsupported_context_schema",
+					fmt.Sprintf("state.v 只支持 %d，收到 %d", ContextSchemaVersion, v))
+			}
+			out.SchemaVersion = v
+			continue
+		}
+		if isJSONNull(val) { // 显式 null = 清空该节
+			touched = append(touched, key)
+			continue
+		}
+		switch key {
+		case "decisions":
+			var v []ContextDecision
+			if err := decodeStrictJSON(val, &v); err != nil {
+				return out, nil, ctxBadField(key, err.Error())
+			}
+			out.Decisions = v
+		case "acceptance":
+			var v []ContextAcceptance
+			if err := decodeStrictJSON(val, &v); err != nil {
+				return out, nil, ctxBadField(key, err.Error())
+			}
+			out.Acceptance = v
+		case "rework":
+			var v []ContextRework
+			if err := decodeStrictJSON(val, &v); err != nil {
+				return out, nil, ctxBadField(key, err.Error())
+			}
+			out.Rework = v
+		case "artifacts":
+			var v []ContextArtifact
+			if err := decodeStrictJSON(val, &v); err != nil {
+				return out, nil, ctxBadField(key, err.Error())
+			}
+			out.Artifacts = v
+		case "rejected_options":
+			var v []ContextRejectedOpt
+			if err := decodeStrictJSON(val, &v); err != nil {
+				return out, nil, ctxBadField(key, err.Error())
+			}
+			out.RejectedOptions = v
+		case "open_questions":
+			var v []ContextQuestion
+			if err := decodeStrictJSON(val, &v); err != nil {
+				return out, nil, ctxBadField(key, err.Error())
+			}
+			out.OpenQuestions = v
+		}
+		touched = append(touched, key)
+	}
+	return out, touched, nil
+}
+
+// mergeContextKeys 把解析出的节盖到 base 上（PATCH 的"给出即整节替换"语义）。
+func mergeContextKeys(base IssueContextState, next IssueContextState, touched []string) IssueContextState {
+	out := base
+	for _, key := range touched {
+		switch key {
+		case "decisions":
+			out.Decisions = next.Decisions
+		case "acceptance":
+			out.Acceptance = next.Acceptance
+		case "rework":
+			out.Rework = next.Rework
+		case "artifacts":
+			out.Artifacts = next.Artifacts
+		case "rejected_options":
+			out.RejectedOptions = next.RejectedOptions
+		case "open_questions":
+			out.OpenQuestions = next.OpenQuestions
+		}
+	}
+	return out
+}
+
+// parseContextState 读回存量状态。未知版本或未知键一律报错：存量数据被静默丢掉
+// 比写失败更难查。
+func parseContextState(raw []byte) (IssueContextState, error) {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "{}" {
+		return newContextState(), nil
+	}
+	var probe map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(trimmed), &probe); err != nil {
+		return IssueContextState{}, newError(http.StatusInternalServerError, "invalid_context_state",
+			"issue_context.state 不是 JSON 对象，无法解析")
+	}
+	for key := range probe {
+		if !slicesContains(ctxAllowedFields, key) {
+			return IssueContextState{}, newError(http.StatusInternalServerError, "invalid_context_state",
+				"issue_context.state 含未登记字段: "+sanitizeCtxKey(key))
+		}
+	}
+	for _, key := range []string{"decisions", "acceptance", "rework", "artifacts", "rejected_options", "open_questions"} {
+		if val, ok := probe[key]; ok && !isJSONNull(val) && !bytes.HasPrefix(bytes.TrimSpace(val), []byte("[")) {
+			return IssueContextState{}, newError(http.StatusInternalServerError, "invalid_context_state",
+				"issue_context.state 的 "+key+" 不是数组")
+		}
+	}
+	var versioned struct {
+		V *int `json:"v"`
+	}
+	if err := json.Unmarshal([]byte(trimmed), &versioned); err != nil {
+		return IssueContextState{}, newError(http.StatusInternalServerError, "invalid_context_state",
+			"issue_context.state 的 schema 版本无法解析")
+	}
+	if versioned.V == nil || *versioned.V != ContextSchemaVersion {
+		got := -1
+		if versioned.V != nil {
+			got = *versioned.V
+		}
+		return IssueContextState{}, newError(http.StatusInternalServerError, "unsupported_context_schema",
+			fmt.Sprintf("issue_context.state 版本 %d 不被当前服务支持（需要 %d）", got, ContextSchemaVersion))
+	}
+	var out IssueContextState
+	if err := decodeStrictJSON([]byte(trimmed), &out); err != nil {
+		return IssueContextState{}, newError(http.StatusInternalServerError, "invalid_context_state",
+			"issue_context.state 不符合结构化 schema: "+err.Error())
+	}
+	if err := validateContextState(&out); err != nil {
+		if se, ok := err.(*Error); ok && se.Status < 500 {
+			return IssueContextState{}, newError(http.StatusInternalServerError, "invalid_context_state",
+				"issue_context.state 越界: "+se.Code)
+		}
+		return IssueContextState{}, err
+	}
+	return out, nil
+}
+
+// validateContextState 校验枚举、必填与上限，并把文本收敛（trim）后就地写回。
+func validateContextState(st *IssueContextState) error {
+	st.SchemaVersion = ContextSchemaVersion
+	if len(st.Decisions) > ctxMaxDecisions {
+		return ctxTooMany("decisions", ctxMaxDecisions)
+	}
+	for i, d := range st.Decisions {
+		st.Decisions[i].Text = strings.TrimSpace(d.Text)
+		if st.Decisions[i].Text == "" {
+			return ctxBadField("decisions", fmt.Sprintf("第 %d 项 text 不能为空", i+1))
+		}
+		if overRunes(st.Decisions[i].Text, ctxMaxDecisionText) {
+			return ctxTooLong("decisions", ctxMaxDecisionText)
+		}
+		if !ctxDecisionSources[d.Source] {
+			return ctxBadField("decisions", fmt.Sprintf("第 %d 项 source 只能是 manual|override|merge", i+1))
+		}
+		if err := ctxCheckIDs(d.UserID, d.RunID); err != nil {
+			return err
+		}
+	}
+	if len(st.Acceptance) > ctxMaxAcceptance {
+		return ctxTooMany("acceptance", ctxMaxAcceptance)
+	}
+	for i, a := range st.Acceptance {
+		st.Acceptance[i].Text = strings.TrimSpace(a.Text)
+		if st.Acceptance[i].Text == "" {
+			return ctxBadField("acceptance", fmt.Sprintf("第 %d 项 text 不能为空", i+1))
+		}
+		if overRunes(st.Acceptance[i].Text, ctxMaxAcceptanceText) {
+			return ctxTooLong("acceptance", ctxMaxAcceptanceText)
+		}
+		if !ctxVerdicts[a.Verdict] {
+			return ctxBadField("acceptance", fmt.Sprintf("第 %d 项 verdict 只能是 pending|met|unmet", i+1))
+		}
+		if overRunes(a.Note, ctxMaxAcceptNote) {
+			return ctxTooLong("acceptance", ctxMaxAcceptNote)
+		}
+	}
+	if len(st.Rework) > ctxMaxRework {
+		return ctxTooMany("rework", ctxMaxRework)
+	}
+	for i, rw := range st.Rework {
+		st.Rework[i].Reason = strings.TrimSpace(rw.Reason)
+		if st.Rework[i].Reason == "" {
+			return ctxBadField("rework", fmt.Sprintf("第 %d 项 reason 不能为空", i+1))
+		}
+		if overRunes(st.Rework[i].Reason, ctxMaxReworkReason) {
+			return ctxTooLong("rework", ctxMaxReworkReason)
+		}
+		if !ctxReworkSources[rw.Source] {
+			return ctxBadField("rework", fmt.Sprintf("第 %d 项 source 只能是 review|evidence|manual", i+1))
+		}
+		if len(rw.Requirements) > ctxMaxRequirements {
+			return ctxTooMany("rework.requirements", ctxMaxRequirements)
+		}
+		for j, req := range rw.Requirements {
+			if overRunes(req, ctxMaxRequirement) {
+				return ctxTooLong("rework.requirements", ctxMaxRequirement)
+			}
+			st.Rework[i].Requirements[j] = strings.TrimSpace(req)
+		}
+		if overRunes(rw.HeadSHA, ctxMaxSHA) {
+			return ctxTooLong("rework.head_sha", ctxMaxSHA)
+		}
+		if err := ctxCheckIDs(rw.RunID, rw.ReasonCode); err != nil {
+			return err
+		}
+	}
+	if len(st.Artifacts) > ctxMaxArtifacts {
+		return ctxTooMany("artifacts", ctxMaxArtifacts)
+	}
+	for i, ar := range st.Artifacts {
+		if !ctxArtifactKinds[ar.Kind] {
+			return ctxBadField("artifacts", fmt.Sprintf("第 %d 项 kind 只能是 pr|commit", i+1))
+		}
+		if !ctxArtifactStates[ar.State] {
+			return ctxBadField("artifacts", fmt.Sprintf("第 %d 项 state 只能是 open|updated|merged", i+1))
+		}
+		if overRunes(ar.URL, ctxMaxURL) {
+			return ctxTooLong("artifacts.url", ctxMaxURL)
+		}
+		if overRunes(ar.HeadSHA, ctxMaxSHA) {
+			return ctxTooLong("artifacts.head_sha", ctxMaxSHA)
+		}
+		if overRunes(ar.Note, ctxMaxNote) {
+			return ctxTooLong("artifacts.note", ctxMaxNote)
+		}
+		if ar.URL == "" && ar.HeadSHA == "" {
+			return ctxBadField("artifacts", fmt.Sprintf("第 %d 项至少要给 url 或 head_sha", i+1))
+		}
+		if err := ctxCheckIDs(ar.RunID); err != nil {
+			return err
+		}
+	}
+	if len(st.RejectedOptions) > ctxMaxRejected {
+		return ctxTooMany("rejected_options", ctxMaxRejected)
+	}
+	for i, ro := range st.RejectedOptions {
+		st.RejectedOptions[i].Text = strings.TrimSpace(ro.Text)
+		if st.RejectedOptions[i].Text == "" {
+			return ctxBadField("rejected_options", fmt.Sprintf("第 %d 项 text 不能为空", i+1))
+		}
+		if overRunes(st.RejectedOptions[i].Text, ctxMaxRejectedText) {
+			return ctxTooLong("rejected_options", ctxMaxRejectedText)
+		}
+		if overRunes(ro.Reason, ctxMaxRejectedReason) {
+			return ctxTooLong("rejected_options.reason", ctxMaxRejectedReason)
+		}
+	}
+	if len(st.OpenQuestions) > ctxMaxQuestions {
+		return ctxTooMany("open_questions", ctxMaxQuestions)
+	}
+	for i, q := range st.OpenQuestions {
+		st.OpenQuestions[i].Question = strings.TrimSpace(q.Question)
+		if st.OpenQuestions[i].Question == "" {
+			return ctxBadField("open_questions", fmt.Sprintf("第 %d 项 question 不能为空", i+1))
+		}
+		if overRunes(st.OpenQuestions[i].Question, ctxMaxQuestion) {
+			return ctxTooLong("open_questions", ctxMaxQuestion)
+		}
+		if overRunes(q.Answer, ctxMaxAnswer) {
+			return ctxTooLong("open_questions.answer", ctxMaxAnswer)
+		}
+		if !ctxQuestionStatus[q.Status] {
+			return ctxBadField("open_questions", fmt.Sprintf("第 %d 项 status 只能是 open|answered", i+1))
+		}
+		if q.Status == "answered" && strings.TrimSpace(q.Answer) == "" {
+			return ctxBadField("open_questions", fmt.Sprintf("第 %d 项 status=answered 时要给 answer", i+1))
+		}
+		if strings.TrimSpace(q.ID) == "" {
+			return ctxBadField("open_questions", fmt.Sprintf("第 %d 项 id 不能为空", i+1))
+		}
+		if overRunes(q.ID, ctxMaxID) {
+			return ctxTooLong("open_questions.id", ctxMaxID)
+		}
+		if err := ctxCheckIDs(q.RunID); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func ctxCheckIDs(vals ...string) error {
+	for _, v := range vals {
+		if overRunes(v, ctxMaxID) {
+			return ctxTooLong("id", ctxMaxID)
+		}
+	}
+	return nil
+}
+
+func ctxBadField(field, why string) *Error {
+	return errInvalid("invalid_context_field", field+": "+why)
+}
+
+func ctxTooLong(field string, max int) *Error {
+	return errInvalid("context_value_too_long",
+		fmt.Sprintf("%s 单条文本超过 %d 字符上限", field, max)).
+		withDetails("field", field, "max_runes", max)
+}
+
+func ctxTooMany(field string, max int) *Error {
+	return errInvalid("context_too_many_items",
+		fmt.Sprintf("%s 条目数超过 %d 上限", field, max)).
+		withDetails("field", field, "max_items", max)
+}
+
+func decodeStrictJSON(raw []byte, dst any) error {
+	dec := json.NewDecoder(strings.NewReader(string(raw)))
+	dec.DisallowUnknownFields()
+	return dec.Decode(dst)
+}
+
+func isJSONNull(raw json.RawMessage) bool {
+	return strings.TrimSpace(string(raw)) == "null"
+}
+
+// sanitizeCtxKey 把未知键收敛成可安全回显的形状：只留 [a-z0-9_]，最长 40 字符。
+// 错误信封不回显用户原文（httpx 的同一口径），未知键可能是任意内容。
+func sanitizeCtxKey(k string) string {
+	var b strings.Builder
+	for _, r := range k {
+		if b.Len() >= 40 {
+			break
+		}
+		switch {
+		case r >= 'a' && r <= 'z', r >= '0' && r <= '9', r == '_':
+			b.WriteRune(r)
+		}
+	}
+	if b.Len() == 0 {
+		return "(未命名)"
+	}
+	return b.String()
+}
+
+func overRunes(s string, max int) bool { return utf8.RuneCountInString(s) > max }
+
+func cutRunes(s string, max int) (string, bool) {
+	if utf8.RuneCountInString(s) <= max {
+		return s, false
+	}
+	r := []rune(s)
+	return string(r[:max]), true
+}
+
+func slicesContains(list []string, v string) bool {
+	for _, x := range list {
+		if x == v {
+			return true
+		}
+	}
+	return false
+}
+
+// ------------------------------------------------------------------ 收敛
+
+// clampContext 把服务端流程带进来的超长文本与超额条目收进上限，返回被裁过的路径。
+// 人提交的 PATCH 走 validateContextState 直接 400（不吃用户的字），这里只处理
+// "机器生成的文本本身没上限"的情况（评审原因、评论正文），并且把裁剪结果写进
+// 审计 payload——裁了要看得见，不静默。
+func clampContext(st *IssueContextState) []string {
+	var clamped []string
+	cut := func(path string, max int, v *string) {
+		if next, trimmed := cutRunes(strings.TrimSpace(*v), max); trimmed {
+			*v = next
+			clamped = append(clamped, path)
+		} else {
+			*v = next
+		}
+	}
+	for i := range st.Decisions {
+		cut(fmt.Sprintf("decisions[%d].text", i), ctxMaxDecisionText, &st.Decisions[i].Text)
+		cut(fmt.Sprintf("decisions[%d].user_id", i), ctxMaxID, &st.Decisions[i].UserID)
+		cut(fmt.Sprintf("decisions[%d].run_id", i), ctxMaxID, &st.Decisions[i].RunID)
+	}
+	if len(st.Decisions) > ctxMaxDecisions {
+		st.Decisions = st.Decisions[len(st.Decisions)-ctxMaxDecisions:]
+		clamped = append(clamped, "decisions[]")
+	}
+	for i := range st.Acceptance {
+		cut(fmt.Sprintf("acceptance[%d].text", i), ctxMaxAcceptanceText, &st.Acceptance[i].Text)
+		cut(fmt.Sprintf("acceptance[%d].note", i), ctxMaxAcceptNote, &st.Acceptance[i].Note)
+	}
+	if len(st.Acceptance) > ctxMaxAcceptance {
+		st.Acceptance = st.Acceptance[len(st.Acceptance)-ctxMaxAcceptance:]
+		clamped = append(clamped, "acceptance[]")
+	}
+	for i := range st.Rework {
+		cut(fmt.Sprintf("rework[%d].reason", i), ctxMaxReworkReason, &st.Rework[i].Reason)
+		cut(fmt.Sprintf("rework[%d].head_sha", i), ctxMaxSHA, &st.Rework[i].HeadSHA)
+		cut(fmt.Sprintf("rework[%d].run_id", i), ctxMaxID, &st.Rework[i].RunID)
+		for j := range st.Rework[i].Requirements {
+			cut(fmt.Sprintf("rework[%d].requirements[%d]", i, j), ctxMaxRequirement, &st.Rework[i].Requirements[j])
+		}
+		if len(st.Rework[i].Requirements) > ctxMaxRequirements {
+			st.Rework[i].Requirements = st.Rework[i].Requirements[len(st.Rework[i].Requirements)-ctxMaxRequirements:]
+			clamped = append(clamped, fmt.Sprintf("rework[%d].requirements[]", i))
+		}
+	}
+	if len(st.Rework) > ctxMaxRework {
+		st.Rework = st.Rework[len(st.Rework)-ctxMaxRework:]
+		clamped = append(clamped, "rework[]")
+	}
+	for i := range st.Artifacts {
+		cut(fmt.Sprintf("artifacts[%d].url", i), ctxMaxURL, &st.Artifacts[i].URL)
+		cut(fmt.Sprintf("artifacts[%d].head_sha", i), ctxMaxSHA, &st.Artifacts[i].HeadSHA)
+		cut(fmt.Sprintf("artifacts[%d].note", i), ctxMaxNote, &st.Artifacts[i].Note)
+		cut(fmt.Sprintf("artifacts[%d].run_id", i), ctxMaxID, &st.Artifacts[i].RunID)
+	}
+	if len(st.Artifacts) > ctxMaxArtifacts {
+		st.Artifacts = st.Artifacts[len(st.Artifacts)-ctxMaxArtifacts:]
+		clamped = append(clamped, "artifacts[]")
+	}
+	for i := range st.RejectedOptions {
+		cut(fmt.Sprintf("rejected_options[%d].text", i), ctxMaxRejectedText, &st.RejectedOptions[i].Text)
+		cut(fmt.Sprintf("rejected_options[%d].reason", i), ctxMaxRejectedReason, &st.RejectedOptions[i].Reason)
+	}
+	if len(st.RejectedOptions) > ctxMaxRejected {
+		st.RejectedOptions = st.RejectedOptions[len(st.RejectedOptions)-ctxMaxRejected:]
+		clamped = append(clamped, "rejected_options[]")
+	}
+	for i := range st.OpenQuestions {
+		cut(fmt.Sprintf("open_questions[%d].question", i), ctxMaxQuestion, &st.OpenQuestions[i].Question)
+		cut(fmt.Sprintf("open_questions[%d].answer", i), ctxMaxAnswer, &st.OpenQuestions[i].Answer)
+		cut(fmt.Sprintf("open_questions[%d].run_id", i), ctxMaxID, &st.OpenQuestions[i].RunID)
+	}
+	if len(st.OpenQuestions) > ctxMaxQuestions {
+		st.OpenQuestions = st.OpenQuestions[len(st.OpenQuestions)-ctxMaxQuestions:]
+		clamped = append(clamped, "open_questions[]")
+	}
+	return clamped
+}
+
+// ------------------------------------------------------------------ 摘要
+
+// ctxBlock 是摘要里的一个分节。
+type ctxBlock struct {
+	title string
+	lines []string
+}
+
+// Summary 把结构化状态渲染成注入 harness prompt 的摘要文本。
+//
+// 分节按"对下一轮行为的影响"从高到低排：返工要求 > 待确认项 > 已确认决策 >
+// 已产出 > 验收判定 > 被否决方案；同一节内最新在前。超出 limit 时从尾部（最低
+// 优先级）开始省略，并显式追加 context_truncated 标记行——绝不静默丢内容。
+func (st IssueContextState) Summary(limit int) (string, bool) {
+	if limit <= 0 {
+		limit = ContextSummaryMaxRunes
+	}
+	blocks := st.summaryBlocks()
+	var kept []string
+	omitted := 0
+	used := 0
+	for i, b := range blocks {
+		if len(b.lines) == 0 {
+			continue
+		}
+		chunk := append([]string{b.title}, b.lines...)
+		cost := 0
+		for _, l := range chunk {
+			cost += utf8.RuneCountInString(l) + 1
+		}
+		if used+cost > limit {
+			if len(kept) == 0 {
+				// 最高优先级节即便超限也必须留下（返工原因被挤掉就等于没继承）。
+				joined := strings.Join(chunk, "\n")
+				head, _ := cutRunes(joined, limit)
+				kept = append(kept, strings.Split(head, "\n")...)
+				omitted++
+				break
+			}
+			for _, rest := range blocks[i:] {
+				omitted += len(rest.lines)
+			}
+			break
+		}
+		kept = append(kept, chunk...)
+		used += cost
+	}
+	if len(kept) == 0 {
+		return "", false
+	}
+	out := strings.Join(kept, "\n")
+	truncated := false
+	if omitted > 0 {
+		truncated = true
+		out += fmt.Sprintf("\n- %s: 摘要超过 %d 字符上限，省略了 %d 条低优先级条目", ctxTruncMark, limit, omitted)
+	}
+	return out, truncated
+}
+
+func (st IssueContextState) summaryBlocks() []ctxBlock {
+	return []ctxBlock{
+		{title: "- 被打回/返工要求（最新在前）:", lines: ctxReworkLines(st.Rework)},
+		{title: "- 待确认项:", lines: ctxQuestionLines(st.OpenQuestions)},
+		{title: "- 已确认决策:", lines: ctxDecisionLines(st.Decisions)},
+		{title: "- 已产出:", lines: ctxArtifactLines(st.Artifacts)},
+		{title: "- 验收标准判定:", lines: ctxAcceptanceLines(st.Acceptance)},
+		{title: "- 被否决方案:", lines: ctxRejectedLines(st.RejectedOptions)},
+	}
+}
+
+func ctxReworkLines(items []ContextRework) []string {
+	out := make([]string, 0, len(items))
+	for i := len(items) - 1; i >= 0; i-- {
+		r := items[i]
+		tag := fmt.Sprintf("[%s", r.Source)
+		if r.Attempt > 0 {
+			tag += fmt.Sprintf(" · 第%d次", r.Attempt)
+		}
+		if r.RunID != "" {
+			tag += " · run " + r.RunID
+		}
+		if r.ReasonCode != "" {
+			tag += " · " + r.ReasonCode
+		}
+		if r.HeadSHA != "" {
+			tag += " · head " + r.HeadSHA
+		}
+		tag += "]"
+		line := fmt.Sprintf("  1. %s %s", tag, r.Reason)
+		for _, req := range r.Requirements {
+			line += "；要求: " + req
+		}
+		out = append(out, line)
+	}
+	return out
+}
+
+func ctxQuestionLines(items []ContextQuestion) []string {
+	out := make([]string, 0, len(items))
+	for i := len(items) - 1; i >= 0; i-- {
+		q := items[i]
+		line := fmt.Sprintf("  1. [%s] %s", q.Status, q.Question)
+		if q.Answer != "" {
+			line += " -> 人已答复: " + q.Answer
+		}
+		out = append(out, line)
+	}
+	return out
+}
+
+func ctxDecisionLines(items []ContextDecision) []string {
+	out := make([]string, 0, len(items))
+	for i := len(items) - 1; i >= 0; i-- {
+		d := items[i]
+		line := fmt.Sprintf("  1. %s", d.Text)
+		if d.Source != "" && d.Source != "manual" {
+			line += " (来源 " + d.Source + ")"
+		}
+		out = append(out, line)
+	}
+	return out
+}
+
+func ctxArtifactLines(items []ContextArtifact) []string {
+	out := make([]string, 0, len(items))
+	for i := len(items) - 1; i >= 0; i-- {
+		a := items[i]
+		line := fmt.Sprintf("  1. [%s %s] head_sha=%s", a.Kind, a.State, a.HeadSHA)
+		if a.Number > 0 {
+			line += fmt.Sprintf(" #%d", a.Number)
+		}
+		if a.URL != "" {
+			line += " " + a.URL
+		}
+		out = append(out, line)
+	}
+	return out
+}
+
+func ctxAcceptanceLines(items []ContextAcceptance) []string {
+	out := make([]string, 0, len(items))
+	for i := len(items) - 1; i >= 0; i-- {
+		a := items[i]
+		line := fmt.Sprintf("  1. [%s] %s", a.Verdict, a.Text)
+		if a.Note != "" {
+			line += " -- " + a.Note
+		}
+		out = append(out, line)
+	}
+	return out
+}
+
+func ctxRejectedLines(items []ContextRejectedOpt) []string {
+	out := make([]string, 0, len(items))
+	for i := len(items) - 1; i >= 0; i-- {
+		r := items[i]
+		line := fmt.Sprintf("  1. %s", r.Text)
+		if r.Reason != "" {
+			line += " (否决原因: " + r.Reason + ")"
+		}
+		out = append(out, line)
+	}
+	return out
+}
+
+// stateJSON 序列化状态（键序由 encoding/json 按结构体字段顺序给出，稳定可断言）。
+func stateJSON(st IssueContextState) ([]byte, error) {
+	st.SchemaVersion = ContextSchemaVersion
+	raw, err := json.Marshal(st)
+	if err != nil {
+		return nil, err
+	}
+	if len(raw) > ctxMaxStateBytes {
+		// 服务端流程走到这里说明各节上限配平了：宁可 500 响出来，也不截断状态。
+		return nil, newError(http.StatusInternalServerError, "context_state_too_large",
+			fmt.Sprintf("结构化状态超过 %d 字节上限", ctxMaxStateBytes)).
+			withDetails("max_bytes", ctxMaxStateBytes, "actual_bytes", len(raw))
+	}
+	return raw, nil
+}
+
+// sameContext 比较两份状态是否等价（空切片与 nil 同义，避免"没改也涨 revision"）。
+func sameContext(a, b IssueContextState) bool {
+	ja, err1 := stateJSON(a)
+	jb, err2 := stateJSON(b)
+	if err1 != nil || err2 != nil {
+		return false
+	}
+	return bytes.Equal(ja, jb)
+}

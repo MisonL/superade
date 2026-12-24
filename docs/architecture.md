@@ -47,8 +47,32 @@ cmd/*            → internal/handler → internal/service → internal/domain
 - 以上每次实际写入同事务写事件脊柱（`project_member.add/remove`、
   `project_repo.bind/unbind`）；幂等重放不产生重复审计。
 
+## issue_context 与 run 注入（MISON-22）
+
+- `issue_context` 是"每个 issue 一行当前态 + `revision` 单调递增"：PATCH 必须带
+  `expected_revision`，不匹配即 409 `revision_conflict`（回当前 revision）。历史轨迹不在
+  表里另建版本行，而是由事件脊柱承担——每次实际写入同事务追加 `issue_context.update`，
+  payload 带整份 state，旧版本可回查。等价重放不涨 revision、不留痕。
+- `state` 是结构化 schema（`v=1`）加字段 allowlist：已确认决策 / 验收判定 / 被打回原因与
+  要求 / 已产出（PR、head_sha）/ 被否决方案 / 待确认项。未知键、坏枚举、超上限都显式 400；
+  库侧 0008 钉了 `jsonb_typeof(state)='object'`，绕过服务层也塞不进整段自由文本。
+- 写入方只有两类：user 走 `PATCH /api/v1/issues/{id}/context`（Gate 的
+  `authz.VerbContextWrite` 只放 user，服务层再守一道，agent token 一律 403）；
+  服务端流程走 `internal/service/issue_context_state.go` 的各 `record*Tx`——评审打回、
+  证据核验失败、inquire 抛出与答复、人工 override、PR 登记与合入，都在各自业务写的
+  同一事务里，因此不存在"打回了但上下文没跟上"的中间态。
+- 注入方是 `service.RunPrompt`（`run.prepare`/`run.start` 唯一的提示词组装点）：摘要按
+  "对下一轮行为的影响"排序（返工要求 > 待确认项 > 决策 > 产出 > 验收 > 被否决），
+  上限 3000 字符，超限显式打 `context_truncated` 标记并随 `run.start` 回传 daemon 记日志。
+  读不到上下文一律让 `run.start` 失败，不静默少注入一段——那等于把 Must#13 降级成
+  "看起来跑了"。
+- 私有项目沿用 MISON-14 的 `guardIssue`：非成员对 `/issues/{id}/context` 读写都按不存在处理。
+
 ## 数据库
 
 - PostgreSQL 17；DDL 在 `migrations/NNNN_*.up.sql`（附 `.down.sql`）。已编号：`0001_init`、
-  `0002_identity`、`0003_issue_run_domain`。新增迁移顺延编号，不回改已发布的。
+  `0002_identity`、`0003_issue_run_domain`、`0004_run_event_src`、`0005_pr_unit_lifecycle`、
+  `0006_inbound_callback`、`0008_issue_context`。编号不回改已发布的；`0007` 按 MISON-5
+  分工表预留给预算迁移（MISON-18），并行 issue 不自挑编号。
+  新增迁移要同时把 `*.up.sql` 追加进 `sqlc.yaml` 的 schema 列表，并跑 `sqlc vet && sqlc diff`。
 - 查询由 `sqlc` 从 `db/queries/*.sql` 生成到 `internal/store/sqlc`；修改后跑 `make sqlc` 并提交生成物。

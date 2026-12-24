@@ -533,6 +533,7 @@ func (h *Handler) sendRunStart(ctx context.Context, c *daemonConn, run sqlc.Run,
 	}
 	_ = c.push(protocol.TypeRunStart, protocol.RunStartPayload{
 		RunID: run.ID, LeaseEpoch: epoch, Prompt: rp.Prompt,
+		ContextRevision: rp.ContextRevision, ContextTruncated: rp.ContextTruncated,
 	})
 }
 

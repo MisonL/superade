@@ -192,11 +192,13 @@ type Issue struct {
 }
 
 type IssueContext struct {
-	IssueID     string    `json:"issue_id"`
-	WorkspaceID string    `json:"workspace_id"`
-	State       []byte    `json:"state"`
-	Revision    int32     `json:"revision"`
-	UpdatedAt   time.Time `json:"updated_at"`
+	IssueID       string    `json:"issue_id"`
+	WorkspaceID   string    `json:"workspace_id"`
+	State         []byte    `json:"state"`
+	Revision      int32     `json:"revision"`
+	UpdatedAt     time.Time `json:"updated_at"`
+	UpdatedByType *string   `json:"updated_by_type"`
+	UpdatedBy     *string   `json:"updated_by"`
 }
 
 type IssueStatus struct {

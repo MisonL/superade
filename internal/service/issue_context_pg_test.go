@@ -1,0 +1,479 @@
+package service
+
+// MISON-22（M5-G）· P1a Must#13 服务层验收：
+//   - 打回/证据核验失败/inquire 答复/合入/override 这些写方都同事务落 issue_context 并留痕；
+//   - 二次 run（返工、续跑）的 harness prompt 真带上上一轮的返工原因与 head_sha
+//     —— 断言的是拼出来的提示词内容，不是"某函数被调用了几次"；
+//   - expected_revision 乐观并发（并发 PATCH 后者 409）、revision 单调、跨 workspace
+//     与私有项目按不存在处理、agent 不能直接写。
+
+import (
+	"context"
+	"encoding/json"
+	"strings"
+	"testing"
+
+	"github.com/superade/superade/internal/authz"
+	"github.com/superade/superade/internal/domain"
+	"github.com/superade/superade/internal/ids"
+	"github.com/superade/superade/internal/store/sqlc"
+)
+
+// runErr3 丢掉三返回值前两个，只留 error（同 runErr，为 3 值调用而设）。
+func runErr3[T any, U any](v T, w U, err error) error { return err }
+
+// ctxView 读回某 issue 的结构化状态（失败即 fatal）。
+func (h *harness) ctxView(sub authz.Subject, issueID string) IssueContextView {
+	h.t.Helper()
+	v, err := h.svc.GetIssueContext(context.Background(), sub, issueID)
+	if err != nil {
+		h.t.Fatalf("get issue_context: %v", err)
+	}
+	return v
+}
+
+// mustPatch 走 user 的 PATCH（expected 为 nil 时故意不带，用来验 400）。
+func (h *harness) mustPatch(sub authz.Subject, issueID string, expected *int32, reason string,
+	state json.RawMessage,
+) (IssueContextView, bool, error) {
+	h.t.Helper()
+	return h.svc.PatchIssueContext(context.Background(), sub, issueID, ContextPatchInput{
+		ExpectedRevision: expected, Reason: reason, State: state,
+	})
+}
+
+// mustPrompt 组装某 run 的 harness prompt。
+func (h *harness) mustPrompt(sub authz.Subject, runID string) RunPromptResult {
+	h.t.Helper()
+	rp, err := h.svc.RunPrompt(context.Background(), sub, runID)
+	if err != nil {
+		h.t.Fatalf("run prompt: %v", err)
+	}
+	return rp
+}
+
+func i32(v int32) *int32 { return &v }
+
+// TestIssueContextReworkInheritedByReworkRun 是 Must#13 的主干用例：
+// 同一 issue 上被打回后，返工 run 的 prompt 必须含上一轮的打回原因、返工要求与 head_sha。
+func TestIssueContextReworkInheritedByReworkRun(t *testing.T) {
+	h := newHarness(t)
+	h.svc = h.service(ciVerifier{accept: true})
+	ctx := context.Background()
+	iss := h.issue(h.user, h.project().ID)
+	run, _ := h.enqueue(h.user, iss.ID, "agent-1")
+	epoch := h.toWorking(run.ID)
+	if _, err := h.done(h.agent1, run.ID, epoch, goodEvidence()); err != nil {
+		t.Fatalf("done: %v", err)
+	}
+	// 首轮 prompt：还没有任何上下文，不该出现注入段。
+	first := h.mustPrompt(h.agent1, run.ID)
+	if strings.Contains(first.Prompt, "## 前次上下文") {
+		t.Fatalf("空上下文不应注入段落:\n%s", first.Prompt)
+	}
+	if first.ContextRevision != 0 || first.ContextTruncated {
+		t.Fatalf("首轮上下文标记 = rev %d truncated %v", first.ContextRevision, first.ContextTruncated)
+	}
+
+	const reason = "金额对平口径错了，导出要按分位算"
+	requirement := "补一条跨店汇总的用例"
+	if _, err := h.svc.ReviewRun(ctx, h.user, run.ID, ReviewInput{
+		Decision: "reject", Reason: reason, Requirements: []string{requirement},
+	}); err != nil {
+		t.Fatalf("review reject: %v", err)
+	}
+
+	view := h.ctxView(h.user, iss.ID)
+	if view.Row.Revision != 1 {
+		t.Fatalf("revision = %d, want 1", view.Row.Revision)
+	}
+	if len(view.State.Rework) != 1 {
+		t.Fatalf("rework = %+v", view.State.Rework)
+	}
+	rw := view.State.Rework[0]
+	if rw.Source != "review" || rw.Reason != reason || rw.HeadSHA != "sha-abc" || rw.Attempt != 1 || rw.RunID != run.ID {
+		t.Fatalf("被打回事实记错: %+v", rw)
+	}
+	if len(rw.Requirements) != 1 || rw.Requirements[0] != requirement {
+		t.Fatalf("返工要求 = %+v", rw.Requirements)
+	}
+	if view.Row.UpdatedByType == nil || *view.Row.UpdatedByType != string(domain.ActorUser) {
+		t.Fatalf("updated_by_type = %v, want user", view.Row.UpdatedByType)
+	}
+	if n := countVerb(h.events(h.ws), auditContextUpdate); n != 1 {
+		t.Fatalf("issue_context.update 事件 = %d, want 1", n)
+	}
+
+	// 返工：run 回 queued（attempt+1），重新认领跑到 working，再取 prompt。
+	if run2 := h.mustRunState(run.ID); run2 != domain.RunQueued {
+		t.Fatalf("打回后 run = %s, want queued", run2)
+	}
+	h.toWorking(run.ID)
+	again := h.mustPrompt(h.agent1, run.ID)
+	for _, want := range []string{reason, requirement, "sha-abc", "## 前次上下文", "revision 1"} {
+		if !strings.Contains(again.Prompt, want) {
+			t.Fatalf("返工 prompt 缺 %q:\n%s", want, again.Prompt)
+		}
+	}
+	if again.ContextRevision != 1 || again.ContextTruncated {
+		t.Fatalf("注入标记 = rev %d truncated %v, want 1/false", again.ContextRevision, again.ContextTruncated)
+	}
+	if strings.Contains(again.Prompt, ctxTruncMark) {
+		t.Fatal("未超限不应出现截断标记")
+	}
+}
+
+func (h *harness) mustRunState(runID string) string {
+	h.t.Helper()
+	run, err := h.svc.GetRun(context.Background(), h.user, runID)
+	if err != nil {
+		h.t.Fatalf("get run: %v", err)
+	}
+	return run.State
+}
+
+// TestIssueContextEvidenceRejectionRecorded 覆盖"证据核验失败也是写入方"：
+// 被拒的 reason_code 与 head_sha 进上下文，重跑的 prompt 继承得到。
+func TestIssueContextEvidenceRejectionRecorded(t *testing.T) {
+	h := newHarness(t)
+	h.svc = h.service(ciVerifier{accept: false})
+	iss := h.issue(h.user, h.project().ID)
+	run, _ := h.enqueue(h.user, iss.ID, "agent-1")
+	epoch := h.toWorking(run.ID)
+	_, err := h.done(h.agent1, run.ID, epoch, goodEvidence())
+	se := mustSvcErr(t, err)
+	if se.Code != "evidence_unverified" {
+		t.Fatalf("done = %s, want evidence_unverified", se.Code)
+	}
+
+	view := h.ctxView(h.user, iss.ID)
+	if len(view.State.Rework) != 1 {
+		t.Fatalf("rework = %+v", view.State.Rework)
+	}
+	rw := view.State.Rework[0]
+	if rw.Source != "evidence" || rw.ReasonCode != "ci_red" || rw.HeadSHA != "sha-abc" {
+		t.Fatalf("核验失败记错: %+v", rw)
+	}
+
+	// blocked -> queued -> ... -> working：续跑 prompt 带得上"流水线未通过"。
+	h.resumeWorking(run.ID)
+	rp := h.mustPrompt(h.agent1, run.ID)
+	for _, want := range []string{"流水线未通过", "ci_red", "sha-abc"} {
+		if !strings.Contains(rp.Prompt, want) {
+			t.Fatalf("续跑 prompt 缺 %q:\n%s", want, rp.Prompt)
+		}
+	}
+}
+
+// TestIssueContextInquireAnswerAndResume 覆盖 inquire 链：
+// agent 提问 -> 问题进上下文且 run 阻塞；人答复 -> 留痕；续跑 -> prompt 继承答复。
+func TestIssueContextInquireAnswerAndResume(t *testing.T) {
+	h := newHarness(t)
+	h.svc = h.service(ciVerifier{accept: true})
+	ctx := context.Background()
+	iss := h.issue(h.user, h.project().ID)
+	run, _ := h.enqueue(h.user, iss.ID, "agent-1")
+	h.toWorking(run.ID)
+
+	const question = "对账金额按元还是按分位？"
+	if _, err := h.svc.CreateComment(ctx, h.agent1, CreateCommentInput{
+		IssueID: iss.ID, Content: question, Intent: string(domain.IntentInquire),
+		Mentions: []MentionInput{{Kind: "run", ID: run.ID}},
+	}); err != nil {
+		t.Fatalf("inquire comment: %v", err)
+	}
+	view := h.ctxView(h.user, iss.ID)
+	if len(view.State.OpenQuestions) != 1 {
+		t.Fatalf("questions = %+v", view.State.OpenQuestions)
+	}
+	q0 := view.State.OpenQuestions[0]
+	if q0.Status != "open" || q0.Question != question || q0.RunID != run.ID {
+		t.Fatalf("待确认项记错: %+v", q0)
+	}
+	if st := h.mustRunState(run.ID); st != domain.RunBlocked {
+		t.Fatalf("inquire 后 run = %s, want blocked", st)
+	}
+
+	const answer = "按分位，不要四舍五入"
+	if _, err := h.svc.CreateComment(ctx, h.user, CreateCommentInput{
+		IssueID: iss.ID, Content: answer,
+	}); err != nil {
+		t.Fatalf("answer comment: %v", err)
+	}
+	view = h.ctxView(h.user, iss.ID)
+	if view.Row.Revision != 2 {
+		t.Fatalf("revision = %d, want 2（提问 + 答复各一次）", view.Row.Revision)
+	}
+	q0 = view.State.OpenQuestions[0]
+	if q0.Status != "answered" || q0.Answer != answer || q0.AnsweredAt == "" {
+		t.Fatalf("答复没留痕: %+v", q0)
+	}
+	if n := countVerb(h.events(h.ws), auditContextUpdate); n != 2 {
+		t.Fatalf("issue_context.update 事件 = %d, want 2", n)
+	}
+
+	// 人答复后续跑（SPEC §3 的 blocked -> queued）。
+	if _, err := h.svc.TransitionRun(ctx, h.user, run.ID,
+		TransitionInput{To: domain.RunQueued, Reason: "answer_given"}); err != nil {
+		t.Fatalf("resume: %v", err)
+	}
+	h.toWorking(run.ID)
+	rp := h.mustPrompt(h.agent1, run.ID)
+	for _, want := range []string{question, answer, "人已答复"} {
+		if !strings.Contains(rp.Prompt, want) {
+			t.Fatalf("续跑 prompt 缺 %q:\n%s", want, rp.Prompt)
+		}
+	}
+}
+
+// TestIssueContextPRAndMergeRecorded 覆盖 PR 登记与合入两个写入方。
+func TestIssueContextPRAndMergeRecorded(t *testing.T) {
+	p := newPRHarness(t)
+	ctx := context.Background()
+	iss, run := p.startRun("ci")
+	epoch := p.toWorking(run.ID)
+
+	p.seedMR(7, prTestHead, "opened")
+	pr, _ := p.registerPR(run.ID, PRInput{Reason: "对账导出"})
+	view := p.ctxView(p.user, iss.ID)
+	if len(view.State.Artifacts) != 1 {
+		t.Fatalf("artifacts = %+v", view.State.Artifacts)
+	}
+	ar := view.State.Artifacts[0]
+	if ar.Kind != "pr" || ar.Number != 7 || ar.State != "open" || ar.HeadSHA != prTestHead || ar.URL != prTestURL {
+		t.Fatalf("产出记错: %+v", ar)
+	}
+
+	// 同一 PR 再登记同一个 head：幂等，不涨 revision。
+	if _, replayed, err := p.svc.RegisterPR(ctx, p.agent1, run.ID,
+		PRInput{URL: prTestURL, HeadSHA: prTestHead, Number: ptrInt64(7)}); err != nil {
+		t.Fatalf("re-register: %v", err)
+	} else if !replayed {
+		t.Fatal("重复登记应命中幂等重放")
+	}
+	if got := p.ctxView(p.user, iss.ID).Row.Revision; got != view.Row.Revision {
+		t.Fatalf("幂等重放不该涨 revision: %d -> %d", view.Row.Revision, got)
+	}
+
+	p.seedPipeline(prTestHead, "success")
+	ev := goodEvidence()
+	ev.HeadSHA = prTestHead
+	if _, err := p.done(p.agent1, run.ID, epoch, ev); err != nil {
+		t.Fatalf("done: %v", err)
+	}
+	if _, _, err := p.svc.MergePR(ctx, p.user, pr.ID, MergePRInput{ExpectedHeadSHA: prTestHead, Reason: "LGTM"}); err != nil {
+		t.Fatalf("merge: %v", err)
+	}
+	view = p.ctxView(p.user, iss.ID)
+	if len(view.State.Artifacts) != 1 || view.State.Artifacts[0].State != "merged" {
+		t.Fatalf("合入后产出 = %+v", view.State.Artifacts)
+	}
+	if len(view.State.Decisions) != 1 || !strings.Contains(view.State.Decisions[0].Text, "已合入 PR #7") {
+		t.Fatalf("合入决策 = %+v", view.State.Decisions)
+	}
+	if view.State.Decisions[0].Source != "merge" {
+		t.Fatalf("决策来源 = %s", view.State.Decisions[0].Source)
+	}
+	// 合入后的 prompt 不再需要重做：产出与决策都在摘要里。
+	rp := p.mustPrompt(p.agent1, run.ID)
+	for _, want := range []string{prTestHead, "merged", "已合入 PR #7"} {
+		if !strings.Contains(rp.Prompt, want) {
+			t.Fatalf("合入后 prompt 缺 %q:\n%s", want, rp.Prompt)
+		}
+	}
+}
+
+func ptrInt64(v int64) *int64 { return &v }
+
+// TestIssueContextPatchConcurrencyAndGuards 覆盖 PATCH 的并发与边界：
+// 缺 expected_revision 400、同 revision 并发后者 409、revision 单调、
+// 未知字段/超限显式 400、等价内容不涨 revision、agent 不能写、跨空间与私有项目按不存在。
+func TestIssueContextPatchConcurrencyAndGuards(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+	iss := h.issue(h.user, h.project().ID)
+	patchBody := `{"decisions":[{"text":"导出走异步任务","source":"manual"}]}`
+
+	// 缺 expected_revision：并发控制不是可选项。
+	if se := mustSvcErr(t, runErr3(h.svc.PatchIssueContext(ctx, h.user, iss.ID, ContextPatchInput{
+		Reason: "记一条决策", State: json.RawMessage(patchBody),
+	}))); se.Code != "expected_revision_required" {
+		t.Fatalf("缺 expected_revision = %+v", se)
+	}
+	// reason 必填（要进审计）。
+	if se := mustSvcErr(t, runErr3(h.svc.PatchIssueContext(ctx, h.user, iss.ID, ContextPatchInput{
+		ExpectedRevision: i32(0), State: json.RawMessage(patchBody),
+	}))); se.Code != "reason_required" {
+		t.Fatalf("缺 reason = %+v", se)
+	}
+	// 首次写入：expected 0 -> revision 1。
+	v1, unchanged, err := h.mustPatch(h.user, iss.ID, i32(0), "定下导出形态", json.RawMessage(patchBody))
+	if err != nil {
+		t.Fatalf("first patch: %v", err)
+	}
+	if unchanged {
+		t.Fatal("首次写入不该报 unchanged")
+	}
+	if v1.Row.Revision != 1 {
+		t.Fatalf("revision = %d, want 1", v1.Row.Revision)
+	}
+	if len(v1.State.Decisions) != 1 || v1.State.SchemaVersion != ContextSchemaVersion {
+		t.Fatalf("state = %+v", v1.State)
+	}
+
+	// 并发 PATCH 同一个 revision：后者 409 + reason_code。
+	v2, _, err := h.mustPatch(h.user, iss.ID, i32(1), "补验收判定",
+		json.RawMessage(`{"acceptance":[{"text":"金额对平","verdict":"met"}]}`))
+	if err != nil {
+		t.Fatalf("second patch: %v", err)
+	}
+	if v2.Row.Revision != 2 {
+		t.Fatalf("revision = %d, want 2", v2.Row.Revision)
+	}
+	se := mustSvcErr(t, runErr3(h.svc.PatchIssueContext(ctx, h.user, iss.ID, ContextPatchInput{
+		ExpectedRevision: i32(1), Reason: " stale 重放", State: json.RawMessage(patchBody),
+	})))
+	if se.Status != 409 || se.Code != "revision_conflict" {
+		t.Fatalf("并发 PATCH = %+v, want 409/revision_conflict", se)
+	}
+	if se.Details["reason_code"] != "revision_conflict" || se.Details["current_revision"] != int32(2) {
+		t.Fatalf("409 details = %v", se.Details)
+	}
+
+	// 等价内容再写：unchanged，不涨 revision、不留痕。
+	before := len(h.events(h.ws))
+	v3, unchanged, err := h.mustPatch(h.user, iss.ID, i32(2), "重放同一份决策", json.RawMessage(
+		`{"decisions":[{"text":"导出走异步任务","source":"manual"}],"acceptance":[{"text":"金额对平","verdict":"met"}]}`))
+	if err != nil {
+		t.Fatalf("idempotent patch: %v", err)
+	}
+	if !unchanged || v3.Row.Revision != 2 {
+		t.Fatalf("unchanged = %v revision = %d", unchanged, v3.Row.Revision)
+	}
+	if len(h.events(h.ws)) != before {
+		t.Fatal("等价重放不该新增审计事件")
+	}
+
+	// 字段 allowlist 与上限。
+	if se := mustSvcErr(t, runErr3(h.svc.PatchIssueContext(ctx, h.user, iss.ID, ContextPatchInput{
+		ExpectedRevision: i32(2), Reason: "塞自由文本", State: json.RawMessage(`{"notes":"整段自由文本"}`),
+	}))); se.Code != "unknown_context_field" {
+		t.Fatalf("未知字段 = %+v", se)
+	}
+	if se := mustSvcErr(t, runErr3(h.svc.PatchIssueContext(ctx, h.user, iss.ID, ContextPatchInput{
+		ExpectedRevision: i32(2), Reason: "越界 verdict",
+		State: json.RawMessage(`{"acceptance":[{"text":"x","verdict":"kinda"}]}`),
+	}))); se.Code != "invalid_context_field" {
+		t.Fatalf("坏枚举 = %+v", se)
+	}
+	long := `{"decisions":[{"text":"` + strings.Repeat("长", ctxMaxDecisionText+1) + `"}]}`
+	if se := mustSvcErr(t, runErr3(h.svc.PatchIssueContext(ctx, h.user, iss.ID, ContextPatchInput{
+		ExpectedRevision: i32(2), Reason: "超单条上限", State: json.RawMessage(long),
+	}))); se.Code != "context_value_too_long" {
+		t.Fatalf("超长 = %+v", se)
+	}
+	var many []map[string]string
+	for i := 0; i <= ctxMaxDecisions; i++ {
+		many = append(many, map[string]string{"text": "决策" + string(rune('a'+i%26)) + strings.Repeat("x", i)})
+	}
+	manyRaw, _ := json.Marshal(map[string]any{"decisions": many})
+	if se := mustSvcErr(t, runErr3(h.svc.PatchIssueContext(ctx, h.user, iss.ID, ContextPatchInput{
+		ExpectedRevision: i32(2), Reason: "超条目上限", State: manyRaw,
+	}))); se.Code != "context_too_many_items" {
+		t.Fatalf("超条目 = %+v", se)
+	}
+	// 版本不匹配显式拒绝，不按当前版本瞎解。
+	if se := mustSvcErr(t, runErr3(h.svc.PatchIssueContext(ctx, h.user, iss.ID, ContextPatchInput{
+		ExpectedRevision: i32(2), Reason: "换 schema", State: json.RawMessage(`{"v":99,"decisions":[]}`),
+	}))); se.Code != "unsupported_context_schema" {
+		t.Fatalf("版本 = %+v", se)
+	}
+
+	// agent token 不得直接写上下文。
+	if se := mustSvcErr(t, runErr3(h.svc.PatchIssueContext(ctx, h.agent1, iss.ID, ContextPatchInput{
+		ExpectedRevision: i32(2), Reason: "agent 自述", State: json.RawMessage(patchBody),
+	}))); se.Status != 403 || se.Code != "actor_not_allowed" {
+		t.Fatalf("agent PATCH = %+v, want 403/actor_not_allowed", se)
+	}
+	// 跨 workspace 读被拒（按不存在）。
+	if se := mustSvcErr(t, runErr(h.svc.GetIssueContext(ctx, h.unknown, iss.ID))); se.Status != 404 {
+		t.Fatalf("跨空间 GET = %+v, want 404", se)
+	}
+	if se := mustSvcErr(t, runErr3(h.svc.PatchIssueContext(ctx, h.unknown, iss.ID, ContextPatchInput{
+		ExpectedRevision: i32(2), Reason: "越界改", State: json.RawMessage(patchBody),
+	}))); se.Status != 404 {
+		t.Fatalf("跨空间 PATCH = %+v, want 404", se)
+	}
+	// 私有项目的非成员：读不到也写不进（复用 MISON-14 的可见性判定）。
+	priv, err := h.svc.CreateProject(ctx, h.user, "结算私有", "priv", "private")
+	if err != nil {
+		t.Fatalf("private project: %v", err)
+	}
+	privIss := h.issue(h.user, priv.ID)
+	pleb := h.seedUser("pleb-ctx")
+	if se := mustSvcErr(t, runErr(h.svc.GetIssueContext(ctx, pleb, privIss.ID))); se.Status != 404 {
+		t.Fatalf("非成员 GET = %+v, want 404", se)
+	}
+	if se := mustSvcErr(t, runErr3(h.svc.PatchIssueContext(ctx, pleb, privIss.ID, ContextPatchInput{
+		ExpectedRevision: i32(0), Reason: "非成员写", State: json.RawMessage(patchBody),
+	}))); se.Status != 404 {
+		t.Fatalf("非成员 PATCH = %+v, want 404", se)
+	}
+	// readonly 角色不可写。
+	ro := authz.Subject{ActorType: string(domain.ActorUser), ActorID: "user-ro",
+		WorkspaceID: h.ws, ExplicitRole: "readonly"}
+	if _, err := h.q.CreateUser(ctx, sqlc.CreateUserParams{ID: "user-ro", Email: "ro@ctx.invalid", Name: "ro"}); err != nil {
+		t.Fatalf("create ro user: %v", err)
+	}
+	if _, err := h.q.CreateMembership(ctx, sqlc.CreateMembershipParams{
+		ID: ids.New(), WorkspaceID: h.ws, UserID: "user-ro", Role: "readonly",
+	}); err != nil {
+		t.Fatalf("create ro membership: %v", err)
+	}
+	if se := mustSvcErr(t, runErr3(h.svc.PatchIssueContext(ctx, ro, iss.ID, ContextPatchInput{
+		ExpectedRevision: i32(2), Reason: "只读想写", State: json.RawMessage(patchBody),
+	}))); se.Status != 403 {
+		t.Fatalf("readonly PATCH = %+v, want 403", se)
+	}
+	h.verifyChain(h.ws)
+}
+
+// TestIssueContextAuditCarriesState 钉住"历史轨迹在事件脊柱里"：每次写入的审计
+// payload 带 revision 与整份 state，因此旧版本可回查（不再建 revision 表的前提）。
+func TestIssueContextAuditCarriesState(t *testing.T) {
+	h := newHarness(t)
+	iss := h.issue(h.user, h.project().ID)
+	if _, _, err := h.mustPatch(h.user, iss.ID, i32(0), "记决策",
+		json.RawMessage(`{"decisions":[{"text":"先做导出","source":"manual"}]}`)); err != nil {
+		t.Fatalf("patch: %v", err)
+	}
+	evs := h.events(h.ws)
+	var found *sqlc.Event
+	for i := range evs {
+		if evs[i].Verb == auditContextUpdate {
+			found = &evs[i]
+		}
+	}
+	if found == nil {
+		t.Fatal("没有 issue_context.update 事件")
+	}
+	var pl struct {
+		Revision     int32          `json:"revision"`
+		FromRevision int32          `json:"from_revision"`
+		Source       string         `json:"source"`
+		Sections     map[string]int `json:"sections"`
+		State        map[string]any `json:"state"`
+	}
+	if err := json.Unmarshal(found.Payload, &pl); err != nil {
+		t.Fatalf("payload: %v", err)
+	}
+	if pl.Revision != 1 || pl.FromRevision != 0 || pl.Source != "manual_patch" {
+		t.Fatalf("payload 形状 = %+v", pl)
+	}
+	if pl.Sections["decisions"] != 1 {
+		t.Fatalf("sections = %v", pl.Sections)
+	}
+	if _, ok := pl.State["decisions"]; !ok {
+		t.Fatalf("payload 里没有 state 全文: %s", found.Payload)
+	}
+}

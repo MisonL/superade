@@ -473,6 +473,14 @@ func (s *Service) applyRunTransition(
 			if err != nil {
 				return transitionOutcome{}, err
 			}
+			// MISON-22：证据缺失也是一条返工要求，返工 run 的 prompt 要看得见原因。
+			if err := s.recordReworkTx(ctx, tx, q, wsID, sub, run.IssueID, "evidence", "missing_evidence",
+				ContextRework{
+					RunID: run.ID, Attempt: int(run.Attempt) + 1, Source: "evidence",
+					Reason: "run.done 必须携带证据才能进评审", ReasonCode: "missing_evidence",
+				}); err != nil {
+				return transitionOutcome{}, err
+			}
 			return transitionOutcome{
 				run: blocked,
 				rejected: errConflict("missing_evidence", "run.done 必须携带证据才能进评审").
@@ -486,6 +494,16 @@ func (s *Service) applyRunTransition(
 		if !verdict.Accepted {
 			blocked, err := s.markBlocked(ctx, tx, q, wsID, sub, run, verdict.ReasonCode)
 			if err != nil {
+				return transitionOutcome{}, err
+			}
+			// MISON-22：核验失败与打回同性质（这一轮不算交付）。带 reason_code 与被拒的
+			// head_sha 进上下文，下一轮才不会再拿同一个 head 顶回来。
+			if err := s.recordReworkTx(ctx, tx, q, wsID, sub, run.IssueID, "evidence", verdict.ReasonCode,
+				ContextRework{
+					RunID: run.ID, Attempt: int(run.Attempt) + 1, Source: "evidence",
+					Reason: verdict.Detail, ReasonCode: verdict.ReasonCode,
+					HeadSHA: strings.TrimSpace(in.Evidence.HeadSHA),
+				}); err != nil {
 				return transitionOutcome{}, err
 			}
 			return transitionOutcome{
@@ -587,6 +605,13 @@ func (s *Service) applyRunTransition(
 	if err := s.recycleUnitForTransition(ctx, tx, q, wsID, sub, run, from, to); err != nil {
 		return transitionOutcome{}, err
 	}
+	// 6b) MISON-22：人答复后续跑（blocked -> queued）时把待确认项收成已答复，
+	// 续跑的 run.start 才继承得到"人已答过"。没有待确认项时不写不审计。
+	if from == domain.RunBlocked && to == domain.RunQueued {
+		if err := s.answerOpenQuestionTx(ctx, tx, q, wsID, sub, run.IssueID, run.ID, in.Reason); err != nil {
+			return transitionOutcome{}, err
+		}
+	}
 
 	lease, _ := q.GetLease(ctx, run.ID)
 	if _, err := s.appendAudit(ctx, tx, wsID, sub,
@@ -686,6 +711,8 @@ type ReviewInput struct {
 	Decision        string // approve | reject
 	Reason          string
 	ExpectedHeadSHA string
+	// Requirements 是打回时附带的返工要求（可选，进 issue_context 供下一轮继承）。
+	Requirements []string
 }
 
 // ReviewRun 评审门：只有 user 能把 run 推离 review；打回必须带原因。
@@ -773,6 +800,22 @@ func (s *Service) ReviewRun(ctx context.Context, sub authz.Subject, runID string
 			CiRef: optStr(evidenceCIRef(run)),
 		}); err != nil {
 			return newError(httpStatusInternal, "review_decision", err.Error())
+		}
+		// MISON-22：打回必须把原因与要求写进上下文（Must#13 的"二次 run 继承"就靠这条）；
+		// 批准且没走 PR 合并门（ci_mode=none 降级等）时，把已核验的 head 记成产出。
+		if decision == "reject" {
+			if err := s.recordReworkTx(ctx, tx, q, wsID, sub, run.IssueID, "review", in.Reason, ContextRework{
+				RunID: runID, Attempt: int(run.Attempt) + 1, Source: "review",
+				Reason: in.Reason, Requirements: in.Requirements, HeadSHA: headSHA,
+			}); err != nil {
+				return err
+			}
+		} else if headSHA != "" {
+			if err := s.recordMergeTx(ctx, tx, q, wsID, sub, run.IssueID, in.Reason, ContextArtifact{
+				Kind: "commit", HeadSHA: headSHA, State: "merged", RunID: runID, Note: "评审批准，无 PR 直合",
+			}, ""); err != nil {
+				return err
+			}
 		}
 		out = res.run
 		return nil

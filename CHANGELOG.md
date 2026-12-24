@@ -8,6 +8,23 @@
 
 ### Added
 
+- **issue_context 结构化状态与 run 注入摘要**（MISON-22，P1a Must#13 回填）：
+  `GET|PATCH /api/v1/issues/{id}/context` 首次接线 0001 建好但零引用的 `issue_context` 表。
+  `state` 是版本化 schema（`v=1`）加字段 allowlist——已确认决策 / 验收标准判定 / 被打回原因与要求 /
+  已产出（PR 与 head_sha）/ 被否决方案 / 待确认项，未知字段与整段自由文本一律 400。
+  PATCH 必带 `expected_revision`（乐观并发，冲突 `409 revision_conflict` 并回当前 revision）
+  与 `reason`；`revision` 单调递增，等价重放不涨版本、不留痕。写入方只有 user 与服务端流程：
+  评审打回、证据核验失败（`missing_evidence`/`evidence_unverified`）、inquire 抛出与答复、
+  人工 override、PR 登记与合入，全部与事件脊柱同事务（新增审计 verb
+  `issue_context.update`，payload 含整份 state，历史可由链重放）。
+  注入侧：`run.prepare`/`run.start` 组装 harness prompt 时带上上下文摘要，
+  打回返工的新 attempt 与 inquire 续跑因此继承上一轮原因、要求与 head_sha；
+  摘要上限 3000 字符，超限显式打 `context_truncated` 标记并随 `run.start` 回传 daemon
+  记日志，绝不静默截断。私有项目可见性沿用 MISON-14 的 `guardIssue`，非成员按不存在处理。
+- 迁移 `0008_issue_context`（up/down 成对）：给 `issue_context` 补 `updated_by_type`/`updated_by`，
+  钉住 `revision >= 1`、`state` 必须是 JSON 对象、`workspace_id` 外键，并加 `(workspace_id, issue_id)`
+  索引。编号按 MISON-5 分工表预留（0007 归 MISON-18 预算），存量无数据迁移。
+
 - **私有项目 RBAC 完整**（MISON-14）：`GET|POST|DELETE /projects/{id}/members`
   （成员增删列，仅 workspace owner/admin 可写；建项目者自动入表为 owner 成员）、
   `GET|POST|DELETE /projects/{id}/repos`（仓库绑定/解绑，幂等）。

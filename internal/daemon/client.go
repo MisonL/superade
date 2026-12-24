@@ -446,6 +446,11 @@ func (c *Client) runLoop(conn *wsConn, rh *runHandle) {
 		return
 	}
 
+	// MISON-22：上下文摘要超限是显式可见的事实（server 侧已打 context_truncated 标记）。
+	if start.ContextTruncated {
+		c.log.Printf("daemon: run %s 的 issue_context 摘要已截断（revision %d）", rh.runID, start.ContextRevision)
+	}
+
 	// 4) 跑 harness：事件进 chan，续租/取消走单独协程。
 	events := make(chan harness.StreamEvent, 256)
 	sess, err := c.cfg.Adapter.NewSession(ctx)

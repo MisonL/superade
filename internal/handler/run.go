@@ -155,6 +155,8 @@ type reviewReq struct {
 	Decision        string `json:"decision"`
 	Reason          string `json:"reason"`
 	ExpectedHeadSHA string `json:"expected_head_sha"`
+	// Requirements 是打回时附带的返工要求，进 issue_context 供下一轮 run 继承（MISON-22）。
+	Requirements []string `json:"requirements"`
 }
 
 func (h *Handler) reviewRun(w http.ResponseWriter, r *http.Request, _ context.Context, p *identity.Principal) {
@@ -165,6 +167,7 @@ func (h *Handler) reviewRun(w http.ResponseWriter, r *http.Request, _ context.Co
 	}
 	run, err := h.domain.ReviewRun(r.Context(), sub, r.PathValue("id"), service.ReviewInput{
 		Decision: req.Decision, Reason: req.Reason, ExpectedHeadSHA: req.ExpectedHeadSHA,
+		Requirements: req.Requirements,
 	})
 	if err != nil {
 		h.mapDomainError(r.Context(), w, err)

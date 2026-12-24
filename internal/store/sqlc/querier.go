@@ -45,6 +45,7 @@ type Querier interface {
 	CreateEncryptionKey(ctx context.Context, arg CreateEncryptionKeyParams) (EncryptionKey, error)
 	CreateInvitation(ctx context.Context, arg CreateInvitationParams) (Invitation, error)
 	CreateIssue(ctx context.Context, arg CreateIssueParams) (Issue, error)
+	CreateIssueContext(ctx context.Context, arg CreateIssueContextParams) (IssueContext, error)
 	// 幂等铺默认状态集：workspace 可能由 M4-C 的 identity 建（它不知道 issue_status 目录），
 	// 也可能由领域侧建，所以 seeding 必须能重复执行且并发安全。
 	CreateIssueStatus(ctx context.Context, arg CreateIssueStatusParams) error
@@ -93,6 +94,13 @@ type Querier interface {
 	GetInvitationByToken(ctx context.Context, token string) (Invitation, error)
 	GetIssue(ctx context.Context, arg GetIssueParams) (Issue, error)
 	GetIssueByNumber(ctx context.Context, arg GetIssueByNumberParams) (Issue, error)
+	// issue_context 结构化状态（MISON-22 / M5-G）：当前态读写与乐观并发。
+	// 约定（SPEC-P1-03 §1、SPEC-P1-01 §5）：
+	//   - 一个 issue 一行，revision 单调递增；PATCH 带 expected_revision，不匹配即 409；
+	//   - 所有查询都带 workspace_id，不依赖调用方传对参数（跨空间按不存在处理）；
+	//   - 写入统一走服务层：与事件脊柱同事务，因此这里只提供 CAS，不提供裸 UPDATE。
+	GetIssueContext(ctx context.Context, arg GetIssueContextParams) (IssueContext, error)
+	GetIssueContextForUpdate(ctx context.Context, arg GetIssueContextForUpdateParams) (IssueContext, error)
 	GetIssueStatus(ctx context.Context, arg GetIssueStatusParams) (IssueStatus, error)
 	// 证据核验与合并都看该 run 的开放 PR（最新一条）。
 	GetLatestOpenPRRefByRun(ctx context.Context, arg GetLatestOpenPRRefByRunParams) (PrRef, error)
@@ -221,6 +229,8 @@ type Querier interface {
 	UpdateInvitationStatus(ctx context.Context, arg UpdateInvitationStatusParams) (Invitation, error)
 	UpdateIssue(ctx context.Context, arg UpdateIssueParams) (Issue, error)
 	UpdateIssueAssignee(ctx context.Context, arg UpdateIssueAssigneeParams) (Issue, error)
+	// revision = $4 不成立即 0 行：调用方据此回 409 revision_conflict（并发写不静默覆盖）。
+	UpdateIssueContextCAS(ctx context.Context, arg UpdateIssueContextCASParams) (IssueContext, error)
 	UpdateIssueStatus(ctx context.Context, arg UpdateIssueStatusParams) (Issue, error)
 	UpdateMembershipRole(ctx context.Context, arg UpdateMembershipRoleParams) (Membership, error)
 	// PR 更新推送：head/base/url 变更新，旧的 head_sha_verified 作废。

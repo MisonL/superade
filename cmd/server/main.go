@@ -112,6 +112,9 @@ func mountAPI(mux *http.ServeMux, db *pgxpool.Pool, keys *keystore.Store, webhoo
 		return err
 	}
 	hub.SetService(domain)
+	// MISON-22：human_override 是"人已确认"的结论，同事务落进 issue_context，
+	// 返工与续跑的 run 才继承得到这条旁路（未接线时 override 保持原行为）。
+	override.SetIssueContextSink(domain)
 	h, err := handler.New(handler.Deps{
 		Identity: idsvc, Issuer: iss, Gate: gate, Override: override,
 		Domain: domain, Hub: hub, Log: log.Default(), Metrics: m,

@@ -97,6 +97,8 @@ func (h *Handler) Register(mux *http.ServeMux) {
 	if h.domain != nil {
 		h.registerProjectRBAC(mux)
 	}
+	// MISON-22：issue_context 结构化状态（GET/PATCH /issues/{id}/context）。
+	h.registerIssueContext(mux)
 }
 
 func (h *Handler) rate(next http.HandlerFunc) http.HandlerFunc {
