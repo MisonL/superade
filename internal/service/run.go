@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"strings"
 	"time"
 
@@ -14,6 +15,7 @@ import (
 	"github.com/superade/superade/internal/domain"
 	"github.com/superade/superade/internal/ids"
 	"github.com/superade/superade/internal/store/sqlc"
+	"github.com/superade/superade/internal/vcs"
 )
 
 // EvidenceInput 是 run.done 携带的证据（SPEC-P1-03 §4）。
@@ -36,28 +38,36 @@ func (e EvidenceInput) complete() bool {
 		e.HasTest
 }
 
-// Verdict 是服务端对证据的核验结论。
+// Verdict 是服务端对证据的核验结论。CIRef 是可信源回给的流水线引用（仅 ci 来源有）。
 type Verdict struct {
 	Accepted   bool
 	VerifiedBy string // ci | daemon | human_override
 	ReasonCode string
 	Detail     string
+	CIRef      string
 }
 
-// EvidenceVerifier 是证据可信源抽象。真实 CI 回读（取 VCS 上该 SHA 的流水线结论）
-// 属 MISON-11；本 issue 只提供接口 + 默认实现，且默认实现绝不放行自证证据。
+// EvidenceVerifier 是证据可信源抽象：真实 CI 回读（取 VCS 上该 SHA 的流水线结论）
+// 由 DefaultVerifier 在装配了 vcs.Client 时实现（SPEC-P1-03 §4）。
 type EvidenceVerifier interface {
 	Verify(ctx context.Context, q *sqlc.Queries, run sqlc.Run, sub authz.Subject, ev EvidenceInput) (Verdict, error)
 }
 
 // DefaultVerifier 按 SPEC-P1-03 §4 与 SPEC-P1-04 一.7 判定：
 //   - 证据字段不全 → incomplete_evidence
-//   - ci_mode=none → daemon 隔离执行且测试通过即放行，来源记 daemon（降级但不永久阻塞）
-//   - ci_mode=ci → 必须来自可信 CI 源；未接 VCS 时显式拒绝，不拿调用方自称当结论
 //   - human_override → 仅 workspace admin / project owner，且必须走事件脊柱审计
-type DefaultVerifier struct{}
+//   - ci_mode=none → daemon 隔离执行且测试通过即放行，来源记 daemon（降级但不永久阻塞）
+//   - ci_mode=ci → 以 VCS 该 SHA 的 CI 结论为唯一可信源：
+//     1) 该 run 必须有开放 PR（否则 pr_required）；
+//     2) 证据 head_sha 必须等于已登记 PR head 与 VCS 上 MR 的实际 tip（否则 head_sha_not_pr_tip）；
+//     3) 该 SHA 必须有 success 状态的流水线（否则 ci_pipeline_missing / ci_not_green）。
+//     调用方自称的 verified_by 不作为放行依据；未装配 VCS 时显式拒绝（ci_source_unavailable）。
+type DefaultVerifier struct {
+	VCS    vcs.Client
+	Tokens RepoTokenSource
+}
 
-func (DefaultVerifier) Verify(_ context.Context, _ *sqlc.Queries, run sqlc.Run, sub authz.Subject, ev EvidenceInput) (Verdict, error) {
+func (v DefaultVerifier) Verify(ctx context.Context, q *sqlc.Queries, run sqlc.Run, sub authz.Subject, ev EvidenceInput) (Verdict, error) {
 	if !ev.complete() {
 		return Verdict{ReasonCode: "incomplete_evidence",
 			Detail: "run.done 需要 head_sha / test_cmd / log_hash 与测试执行标记"}, nil
@@ -81,8 +91,98 @@ func (DefaultVerifier) Verify(_ context.Context, _ *sqlc.Queries, run sqlc.Run, 
 		return Verdict{ReasonCode: "daemon_self_attested",
 			Detail: "ci_mode=ci 时 daemon 自报结论不作为放行依据"}, nil
 	}
-	return Verdict{ReasonCode: "ci_source_unavailable",
-		Detail: "缺少可信 CI 结论（VCS 回读在 MISON-11 接入），证据未核验"}, nil
+	if v.VCS == nil {
+		return Verdict{ReasonCode: "ci_source_unavailable",
+			Detail: "未接入 VCS CI 回读，ci_mode=ci 的证据无法核验"}, nil
+	}
+	return v.verifyWithVCS(ctx, q, run, ev)
+}
+
+// verifyWithVCS 走真实 VCS 回读：head_sha == PR tip 且该 SHA 的流水线 success。
+func (v DefaultVerifier) verifyWithVCS(ctx context.Context, q *sqlc.Queries, run sqlc.Run, ev EvidenceInput) (Verdict, error) {
+	if q == nil {
+		return Verdict{ReasonCode: "ci_source_unavailable", Detail: "缺少查询上下文"}, nil
+	}
+	pr, err := q.GetLatestOpenPRRefByRun(ctx, sqlc.GetLatestOpenPRRefByRunParams{
+		WorkspaceID: run.WorkspaceID, RunID: &run.ID,
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Verdict{ReasonCode: "pr_required",
+			Detail: "ci_mode=ci：需先登记 PR（POST /runs/{id}/pr）并核验 head_sha==PR tip"}, nil
+	}
+	if err != nil {
+		return Verdict{}, err
+	}
+	if pr.HeadSha != ev.HeadSHA {
+		return Verdict{ReasonCode: "head_sha_not_pr_tip",
+			Detail: "证据 head_sha 与已登记 PR 的 head 不一致"}, nil
+	}
+	repo, err := q.GetRepo(ctx, sqlc.GetRepoParams{WorkspaceID: run.WorkspaceID, ID: pr.RepoID})
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return Verdict{ReasonCode: "pr_repo_missing", Detail: "PR 指向的仓库不存在"}, nil
+		}
+		return Verdict{}, err
+	}
+	ref, err := v.vcsRef(ctx, q, repo)
+	if err != nil {
+		return Verdict{}, err
+	}
+	mr, err := v.VCS.MergeRequestForIID(ctx, ref, pr.Number)
+	if err != nil {
+		return vcsFailureVerdict(err, "读取 PR tip 失败"), nil
+	}
+	if mr.SHA != ev.HeadSHA {
+		return Verdict{ReasonCode: "head_sha_not_pr_tip",
+			Detail: "VCS 上 PR 的实际 tip 与证据 head_sha 不一致"}, nil
+	}
+	pl, err := v.VCS.PipelineForSHA(ctx, ref, ev.HeadSHA)
+	if err != nil {
+		return vcsFailureVerdict(err, "回读流水线失败"), nil
+	}
+	if pl.SHA != "" && pl.SHA != ev.HeadSHA {
+		return Verdict{ReasonCode: "ci_sha_mismatch", Detail: "流水线结论不属于证据 head_sha"}, nil
+	}
+	if pl.Status != "success" {
+		return Verdict{ReasonCode: "ci_not_green", Detail: "流水线状态为 " + pl.Status}, nil
+	}
+	ciRef := strings.TrimSpace(pl.WebURL)
+	if ciRef == "" {
+		ciRef = fmt.Sprintf("gitlab:pipeline:%d", pl.ID)
+	}
+	return Verdict{Accepted: true, VerifiedBy: domain.VerifiedByCI, CIRef: ciRef,
+		Detail: "VCS CI 结论 success（head_sha==PR tip）"}, nil
+}
+
+func (v DefaultVerifier) vcsRef(ctx context.Context, q *sqlc.Queries, repo sqlc.Repo) (vcs.RepoRef, error) {
+	base, err := vcs.BaseURLFromCloneURL(repo.CloneUrl)
+	if err != nil {
+		return vcs.RepoRef{}, newError(httpStatusInternal, "repo_clone_url", err.Error())
+	}
+	ref := vcs.RepoRef{HostKind: repo.HostKind, BaseURL: base, ProjectID: repo.ExternalID}
+	if v.Tokens != nil {
+		tok, err := v.Tokens.RepoToken(ctx, q, repo)
+		if err != nil {
+			return vcs.RepoRef{}, newError(httpStatusInternal, "repo_token", err.Error())
+		}
+		ref.Token = tok
+	}
+	return ref, nil
+}
+
+// vcsFailureVerdict 把 VCS 调用失败归成"未核验"（不是放行，也不是 500）：
+// 缺/不匹配 → Blocked 是 SPEC-P1-03 §4 的规定；detail 不含凭据。
+func vcsFailureVerdict(err error, prefix string) Verdict {
+	switch {
+	case errors.Is(err, vcs.ErrPipelineNotFound):
+		return Verdict{ReasonCode: "ci_pipeline_missing", Detail: "该 head_sha 没有流水线记录"}
+	case errors.Is(err, vcs.ErrMergeRequestNotFound):
+		return Verdict{ReasonCode: "pr_not_found_on_vcs", Detail: "VCS 上找不到该 MR"}
+	case errors.Is(err, vcs.ErrUnauthorized):
+		return Verdict{ReasonCode: "vcs_unauthorized", Detail: "VCS 凭证被拒"}
+	default:
+		return Verdict{ReasonCode: "vcs_unavailable", Detail: prefix + ": " + err.Error()}
+	}
 }
 
 // EnqueueInput 是 run 入队入参。
@@ -354,6 +454,7 @@ func (s *Service) applyRunTransition(
 	params := sqlc.TransitionRunStateParams{WorkspaceID: wsID, ID: run.ID, State: from, State_2: to}
 
 	// 3) 进 review 前必须过证据核验；漏传或未通过可信核验都按 SPEC 落 blocked
+	var ciVerifiedHead string
 	if domain.NeedsEvidence(to) {
 		if in.Evidence == nil {
 			blocked, err := s.markBlocked(ctx, tx, q, wsID, sub, run, "missing_evidence")
@@ -381,12 +482,16 @@ func (s *Service) applyRunTransition(
 					withDetails("reason_code", verdict.ReasonCode, "state", blocked.State, "from", from),
 			}, nil
 		}
+		ciRef := strings.TrimSpace(in.Evidence.CIRef)
+		if strings.TrimSpace(verdict.CIRef) != "" {
+			ciRef = verdict.CIRef // 可信源回的流水线引用优先（调用方的 ci_ref 只是自称）
+		}
 		ev, err := marshalJSON(map[string]any{
 			"head_sha":          in.Evidence.HeadSHA,
 			"test_cmd":          in.Evidence.TestCmd,
 			"test_exit":         in.Evidence.TestExit,
 			"log_hash":          in.Evidence.LogHash,
-			"ci_ref":            in.Evidence.CIRef,
+			"ci_ref":            ciRef,
 			"summary":           in.Evidence.Summary,
 			"verified_by":       verdict.VerifiedBy,
 			"verified_at":       s.now().UTC().Format(time.RFC3339Nano),
@@ -401,6 +506,9 @@ func (s *Service) applyRunTransition(
 		params.EvidenceHeadSha = strPtr(in.Evidence.HeadSHA)
 		params.HeadSha = strPtr(in.Evidence.HeadSHA)
 		params.ReviewRequestedAt = &now
+		if verdict.VerifiedBy == domain.VerifiedByCI {
+			ciVerifiedHead = in.Evidence.HeadSHA
+		}
 		if err := s.RequestIssueReview(ctx, tx, wsID, run.IssueID); err != nil {
 			return transitionOutcome{}, err
 		}
@@ -436,6 +544,21 @@ func (s *Service) applyRunTransition(
 		return transitionOutcome{}, newError(httpStatusInternal, "transition_run", err.Error())
 	}
 
+	// 证据经 VCS CI 核验通过时，把同一 head 的开放 PR 行标 head_sha_verified（评审/合并门的展示依据）。
+	if ciVerifiedHead != "" {
+		if pr, perr := q.GetLatestOpenPRRefByRun(ctx, sqlc.GetLatestOpenPRRefByRunParams{
+			WorkspaceID: wsID, RunID: &run.ID,
+		}); perr == nil && pr.HeadSha == ciVerifiedHead && !pr.HeadShaVerified {
+			if _, merr := q.MarkPRRefHeadVerified(ctx, sqlc.MarkPRRefHeadVerifiedParams{
+				WorkspaceID: wsID, ID: pr.ID,
+			}); merr != nil {
+				return transitionOutcome{}, newError(httpStatusInternal, "mark_pr_verified", merr.Error())
+			}
+		} else if perr != nil && !errors.Is(perr, pgx.ErrNoRows) {
+			return transitionOutcome{}, newError(httpStatusInternal, "get_pr", perr.Error())
+		}
+	}
+
 	// 5) 租约收尾：认领建租约，离开占用态释放（cancelling 仍等 daemon ack，不提前放）
 	if to == domain.RunClaimed {
 		if _, err := s.acquireLease(ctx, tx, wsID, updated, in.RuntimeID); err != nil {
@@ -445,6 +568,11 @@ func (s *Service) applyRunTransition(
 		if err := s.releaseLease(ctx, tx, run.ID, updated); err != nil {
 			return transitionOutcome{}, err
 		}
+	}
+	// 6) 工作副本回收（MISON-11）：按目标态把 active unit 标 merged/abandoned/dirty。
+	// blocked 不回收（人答复后续跑复用同一副本）；同事务写 unit.recycle 审计。
+	if err := s.recycleUnitForTransition(ctx, tx, q, wsID, sub, run, from, to); err != nil {
+		return transitionOutcome{}, err
 	}
 
 	lease, _ := q.GetLease(ctx, run.ID)
@@ -543,6 +671,13 @@ type ReviewInput struct {
 }
 
 // ReviewRun 评审门：只有 user 能把 run 推离 review；打回必须带原因。
+//
+// MISON-11 起：
+//   - approve：若该 run 有未合并 PR，走合并门（mergePRTx：核 head==PR tip、调 VCS 合并、
+//     标 PR merged、同事务留 review_decision 与审计）；无 PR（例如 ci_mode=none 的降级仓库）
+//     则按原路直接进 merged。两种路径都只允许 user。
+//   - reject：run 退回 queued，attempt+1（返工/新 attempt，受 max_attempts 约束），
+//     写入带原因的 review_decision，工作副本标 abandoned（下次认领新建）。
 func (s *Service) ReviewRun(ctx context.Context, sub authz.Subject, runID string, in ReviewInput) (sqlc.Run, error) {
 	wsID, err := s.requireScope(sub)
 	if err != nil {
@@ -580,6 +715,24 @@ func (s *Service) ReviewRun(ctx context.Context, sub authz.Subject, runID string
 			return errConflict("head_sha_mismatch", "评审时的 head 已变，请重新看 diff").
 				withDetails("expected", in.ExpectedHeadSHA, "current", headSHA)
 		}
+		if decision == "approve" {
+			// 有未合并 PR → 走合并门（PR 必须存在且 tip 与证据 head 一致才放行）。
+			pr, perr := q.GetLatestOpenPRRefByRun(ctx, sqlc.GetLatestOpenPRRefByRunParams{
+				WorkspaceID: wsID, RunID: &run.ID,
+			})
+			if perr == nil {
+				pr2, run2, merr := s.mergePRTx(ctx, tx, q, wsID, sub, pr, run, in.ExpectedHeadSHA, in.Reason)
+				if merr != nil {
+					return merr
+				}
+				out = run2
+				_ = pr2
+				return nil
+			}
+			if !errors.Is(perr, pgx.ErrNoRows) {
+				return newError(httpStatusInternal, "get_pr", perr.Error())
+			}
+		}
 		to := domain.RunMerged
 		if decision == "reject" {
 			to = domain.RunQueued
@@ -595,7 +748,8 @@ func (s *Service) ReviewRun(ctx context.Context, sub authz.Subject, runID string
 		}
 		if _, err := q.CreateReviewDecision(ctx, sqlc.CreateReviewDecisionParams{
 			ID: ids.New(), WorkspaceID: wsID, RunID: runID, ReviewerID: sub.ActorID,
-			Decision: decision, Reason: in.Reason, HeadSha: headSHA, CiRef: nil,
+			Decision: decision, Reason: in.Reason, HeadSha: headSHA,
+			CiRef: optStr(evidenceCIRef(run)),
 		}); err != nil {
 			return newError(httpStatusInternal, "review_decision", err.Error())
 		}

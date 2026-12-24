@@ -6,6 +6,7 @@ sql:
       - "migrations/0001_init.up.sql"
       - "migrations/0002_identity.up.sql"
       - "migrations/0003_issue_run_domain.up.sql"
+      - "migrations/0005_pr_unit_lifecycle.up.sql"
     queries: "db/queries"
     gen:
       go:

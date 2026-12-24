@@ -55,7 +55,7 @@ func TestRunHappyPathWithCI(t *testing.T) {
 	evs := h.events(h.ws)
 	want := []string{
 		"workspace.create", "project.create", "issue.create",
-		"run.enqueue", "run.claim", "run.transition", "run.transition", "run.transition",
+		"run.enqueue", "run.claim", "unit.create", "run.transition", "run.transition", "run.transition",
 	}
 	if len(evs) < len(want) {
 		t.Fatalf("events too few: %v", verbs(evs))

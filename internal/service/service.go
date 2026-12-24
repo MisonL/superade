@@ -20,6 +20,7 @@ import (
 	"github.com/superade/superade/internal/audit"
 	"github.com/superade/superade/internal/authz"
 	"github.com/superade/superade/internal/store/sqlc"
+	"github.com/superade/superade/internal/vcs"
 )
 
 // 默认租约参数（SPEC-P1-03 §7：TTL 45s、续租 20s）。
@@ -36,6 +37,9 @@ type Service struct {
 	verify   EvidenceVerifier
 	leaseTTL time.Duration
 	now      func() time.Time
+	// VCS 是证据核验/合并门的代码托管客户端；nil 时 ci_mode=ci 一律 ci_source_unavailable。
+	vcs       vcs.Client
+	vcsTokens RepoTokenSource
 }
 
 // Options 是可选依赖；缺省即安全默认（证据核验默认拒绝、租约 45s）。
@@ -44,6 +48,10 @@ type Options struct {
 	Verifier EvidenceVerifier
 	LeaseTTL time.Duration
 	Now      func() time.Time
+	// VCS 非空时，默认 verifier 会回读该 SHA 的 CI 结论；同时合并门会调 VCS 合并 MR。
+	VCS vcs.Client
+	// VCSTokens 解析仓库访问凭据（secret 信封解密）；nil 则匿名访问。
+	VCSTokens RepoTokenSource
 }
 
 // New 组装服务。pool 与 chain 必需：没有链密钥就写不出可验证的事件脊柱，
@@ -56,19 +64,22 @@ func New(pool *pgxpool.Pool, chain *audit.Appender, opts Options) (*Service, err
 		return nil, errors.New("service: nil audit appender (chain key required)")
 	}
 	s := &Service{
-		pool:     pool,
-		chain:    chain,
-		gate:     opts.Gate,
-		verify:   opts.Verifier,
-		leaseTTL: opts.LeaseTTL,
-		now:      opts.Now,
+		pool:      pool,
+		chain:     chain,
+		gate:      opts.Gate,
+		verify:    opts.Verifier,
+		leaseTTL:  opts.LeaseTTL,
+		now:       opts.Now,
+		vcs:       opts.VCS,
+		vcsTokens: opts.VCSTokens,
 	}
 	if s.gate == nil {
 		// 授权判定与 M4-C 同一套矩阵（authz.RBAC）：不在这里另立一套规则。
 		s.gate = authz.RBAC{}
 	}
 	if s.verify == nil {
-		s.verify = DefaultVerifier{}
+		// 默认 verifier 用装配好的 VCS 客户端做真实 CI 回读（未装配时显式拒绝）。
+		s.verify = DefaultVerifier{VCS: s.vcs, Tokens: s.vcsTokens}
 	}
 	if s.leaseTTL <= 0 {
 		s.leaseTTL = defaultLeaseTTL

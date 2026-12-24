@@ -224,3 +224,53 @@ func toEvent(e sqlc.RunEvent) eventView {
 		Seq: e.Seq, Kind: e.Kind, Payload: json.RawMessage(e.Payload), CreatedAt: ts(e.CreatedAt),
 	}
 }
+
+type prView struct {
+	ID              string  `json:"id"`
+	WorkspaceID     string  `json:"workspace_id"`
+	RunID           string  `json:"run_id,omitempty"`
+	RepoID          string  `json:"repo_id"`
+	Number          int64   `json:"number"`
+	URL             string  `json:"url"`
+	HeadSHA         string  `json:"head_sha"`
+	BaseSHA         string  `json:"base_sha,omitempty"`
+	ReviewState     string  `json:"review_state"`
+	Merged          bool    `json:"merged"`
+	MergedAt        *string `json:"merged_at,omitempty"`
+	MergedBy        string  `json:"merged_by,omitempty"`
+	HeadSHAVerified bool    `json:"head_sha_verified"`
+	CreatedAt       *string `json:"created_at,omitempty"`
+}
+
+func toPR(p sqlc.PrRef) prView {
+	return prView{
+		ID: p.ID, WorkspaceID: p.WorkspaceID, RunID: nz(p.RunID), RepoID: p.RepoID,
+		Number: p.Number, URL: p.Url, HeadSHA: p.HeadSha, BaseSHA: nz(p.BaseSha),
+		ReviewState: p.ReviewState, Merged: p.Merged, MergedAt: tsp(p.MergedAt),
+		MergedBy: nz(p.MergedBy), HeadSHAVerified: p.HeadShaVerified, CreatedAt: ts(p.CreatedAt),
+	}
+}
+
+type unitView struct {
+	ID           string  `json:"id"`
+	WorkspaceID  string  `json:"workspace_id"`
+	RunID        string  `json:"run_id,omitempty"`
+	RepoID       string  `json:"repo_id,omitempty"`
+	Kind         string  `json:"kind"`
+	Branch       string  `json:"branch,omitempty"`
+	Path         string  `json:"path,omitempty"`
+	ParentUnitID string  `json:"parent_unit_id,omitempty"`
+	Status       string  `json:"status"`
+	LastActiveAt *string `json:"last_active_at,omitempty"`
+	RecycledAt   *string `json:"recycled_at,omitempty"`
+	CreatedAt    *string `json:"created_at,omitempty"`
+}
+
+func toUnit(u sqlc.WorkspaceUnit) unitView {
+	return unitView{
+		ID: u.ID, WorkspaceID: u.WorkspaceID, RunID: nz(u.RunID), RepoID: nz(u.RepoID),
+		Kind: u.Kind, Branch: nz(u.Branch), Path: nz(u.Path), ParentUnitID: nz(u.ParentUnitID),
+		Status: u.Status, LastActiveAt: tsp(u.LastActiveAt), RecycledAt: tsp(u.RecycledAt),
+		CreatedAt: ts(u.CreatedAt),
+	}
+}
