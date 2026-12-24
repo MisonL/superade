@@ -16,6 +16,8 @@ const KIND_LABEL: Record<NotifyKind, { text: string; tone: string }> = {
   rejected: { text: "已打回", tone: "bad" },
   blocked: { text: "已阻塞", tone: "bad" },
   merged: { text: "已合并", tone: "ok" },
+  budget_warn: { text: "预算预警", tone: "warn" },
+  budget_over: { text: "预算超限", tone: "bad" },
 };
 const KIND_LABEL_FALLBACK = { text: "通知", tone: "info" };
 
@@ -25,6 +27,8 @@ const MUTE_KINDS: { kind: string; label: string }[] = [
   { kind: "rejected", label: "评审打回" },
   { kind: "blocked", label: "运行阻塞" },
   { kind: "merged", label: "合并完成" },
+  { kind: "budget_warn", label: "预算预警" },
+  { kind: "budget_over", label: "预算超限" },
 ];
 
 function fmtTime(iso?: string): string {
