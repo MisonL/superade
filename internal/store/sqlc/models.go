@@ -402,6 +402,26 @@ type Run struct {
 	EndedAt            *time.Time `json:"ended_at"`
 }
 
+type RunCostCheck struct {
+	RunID            string    `json:"run_id"`
+	WorkspaceID      string    `json:"workspace_id"`
+	Status           string    `json:"status"`
+	ReasonCode       string    `json:"reason_code"`
+	Model            *string   `json:"model"`
+	ProviderID       *string   `json:"provider_id"`
+	PriceID          *string   `json:"price_id"`
+	PriceVersion     *int32    `json:"price_version"`
+	CompletionTs     time.Time `json:"completion_ts"`
+	Final            bool      `json:"final"`
+	UsageIn          *int64    `json:"usage_in"`
+	UsageOut         *int64    `json:"usage_out"`
+	UsageCache       *int64    `json:"usage_cache"`
+	ReportedMicrousd *int64    `json:"reported_microusd"`
+	RecostMicrousd   *int64    `json:"recost_microusd"`
+	DeltaMicrousd    *int64    `json:"delta_microusd"`
+	CheckedAt        time.Time `json:"checked_at"`
+}
+
 type RunEvent struct {
 	RunID     string    `json:"run_id"`
 	Seq       int64     `json:"seq"`
@@ -418,6 +438,8 @@ type RunUsage struct {
 	OutTok       int64   `json:"out_tok"`
 	CostMicrousd *int64  `json:"cost_microusd"`
 	UnknownCost  bool    `json:"unknown_cost"`
+	CacheReadTok int64   `json:"cache_read_tok"`
+	ProviderID   *string `json:"provider_id"`
 }
 
 type Runtime struct {

@@ -34,6 +34,10 @@ const (
 	// MISON-18：预算配置写侧（PUT/DELETE /budget）。仅 workspace owner/admin 的真人
 	// （SPEC-P1-03 §1「仅 admin/owner 可改，写审计」）；读侧走通用 read，由查询收窄私有项目。
 	VerbBudgetManage = "budget.manage"
+	// MISON-23（M5-H）：模型供应商/价目写面与成本核验触发。配置价目=钱的口径，
+	// 仅 workspace owner/admin 的用户身份可写；agent token 一律 403（SPEC-P1-01 §4 Must#4）。
+	// 读面沿用 VerbRead（成员可读，便于 Web 展示）。
+	VerbModelConfig = "model_config.manage"
 )
 
 // rolesFor 是 verb -> 允许的 membership 角色。
@@ -64,6 +68,8 @@ var rolesFor = map[string]map[string]bool{
 	VerbInboxWrite: {"owner": true, "admin": true, "member": true, "readonly": true},
 	// MISON-18：预算是治理配置，member/readonly 不可改（只有 owner/admin）。
 	VerbBudgetManage: {"owner": true, "admin": true},
+	// 价目与供应商是成本核验的口径源：写收紧到 owner/admin（MISON-23）。
+	VerbModelConfig: {"owner": true, "admin": true},
 }
 
 // actorsFor 是 verb -> 允许的 actor 类型。缺省 = user/agent/system 均可（角色表继续收紧）。
@@ -85,6 +91,8 @@ var actorsFor = map[string]map[string]bool{
 	VerbContextWrite: {"user": true},
 	VerbInboxRead:    {"user": true},
 	VerbInboxWrite:   {"user": true},
+	// MISON-23 的边界：agent token 不得改价目/供应商（BYO 配置归人管），成本核验同口。
+	VerbModelConfig: {"user": true},
 }
 
 // RBAC 是 M1 最小权限矩阵的 Gate 实现（ADR-014 §2：判定收口单一入口）。

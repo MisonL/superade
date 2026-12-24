@@ -15,9 +15,10 @@ import (
 	"github.com/superade/superade/migrations"
 )
 
-// const wantTables 是迁移后的建表总数（48 张；0002 新增 auth_session，
-// 0007 新增 budget/budget_alert），与 SPEC-P1-04 的 DDL 清单一致；新增迁移时同步更新。
-const wantTables = 48
+// const wantTables 是迁移全量后的建表总数（46 张基线：0001 建 45 + 0002 的 auth_session；
+// 0007 补 budget/budget_alert = 48；0009 再补 run_cost_check = 49；0006/0008 只加列/约束不建表）。
+// 新增迁移时同步更新，与 SPEC-P1-04 的 DDL 清单对账。
+const wantTables = 49
 
 // TestMigrationRoundTripPostgres 在真实 PostgreSQL 上验证 up -> down -> up 往返，
 // 并顺带验证 sqlc 生成代码对 jsonb/bytea/timestamptz 的映射。
@@ -65,7 +66,7 @@ func TestMigrationRoundTripPostgres(t *testing.T) {
 		t.Fatalf("health: %v", err)
 	}
 
-	// up -> 45 张表
+	// up -> 47 张表
 	if err := store.Migrate(ctx, pool, migrations.Dir(), ".", true); err != nil {
 		t.Fatalf("migrate up: %v", err)
 	}
@@ -82,7 +83,7 @@ func TestMigrationRoundTripPostgres(t *testing.T) {
 		t.Fatalf("after down: got %d tables, want 0 (down 未删干净)", got)
 	}
 
-	// 再次 up -> 45 张表（验证 down 后可以重新建起）
+	// 再次 up -> 47 张表（验证 down 后可以重新建起）
 	if err := store.Migrate(ctx, pool, migrations.Dir(), ".", true); err != nil {
 		t.Fatalf("migrate up again: %v", err)
 	}

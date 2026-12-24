@@ -8,6 +8,7 @@
 
 ### Added
 
+<<<<<<< HEAD
 - **软性预算告警与按人成本归因**（MISON-18，M5-C，SPEC-P1-03 §1 budget/usage、SPEC-P1-01 §6）：
   预算是治理信号不是门禁——超限只写台账与通知，run 照常排队、上报、走状态机，
   全链路没有任何读路径把预算当拦截条件。
@@ -34,6 +35,31 @@
   正常/预警/超限三态标记、停用与未知价注记；归因维度加"按人"；收件箱补两类预算
   通知的标签与静音开关。
 
+=======
+- **模型供应商与价目 CRUD（BYO）+ run 成本核验对账**（MISON-23，P1a Must#4）：接线 0001 建好但
+  零引用的 `model_provider` / `model_price`。`GET|POST|PUT|DELETE /api/v1/model-providers`
+  与 `GET|POST /api/v1/model-prices`（另有 `GET /model-prices/{id}`、
+  `GET /model-prices/effective?model&at`）：写面仅 workspace owner/admin 的用户身份
+  （新 verb `model_config.manage`，agent token 一律 403），读面成员可用，跨空间按不存在处理。
+  `base_url` 走 https-only + 域名 allowlist（内置 DeepSeek/Qwen 等主流 BYO 端点，部署方可用
+  `SUPERADE_MODEL_PROVIDER_HOSTS` 逗号分隔覆盖），IP 字面量的 loopback/私有/链路本地段
+  （含 169.254.169.254 元数据地址）在任何配置下直接拒绝，拒绝都带 `reason_code`。
+  API key 只写入 `secret`（`scope='model'`，信封加密，轮换原地覆盖同一行），任何读接口、
+  审计事件与服务端日志出口都不出现明文（负向测试 grep 响应/事件链/日志三处）。
+  改价语义：只增不改不删——`POST /model-prices` 服务端分配 `version = max+1`，价目无
+  PUT/DELETE 出口（405），取价按 run 完成时刻生效（`effective_from` 边界跨界断言）。
+  核验内核 `run_cost_check`（migration `0009_model_cost`，up/down 成对）：
+  `run.usage` 落库同事务写预览核验、`TransitionRun` 落到完成态时补终态核验（单点覆盖
+  done/failed/override/取消 ack 全部路径），管理员可经 `POST /api/v1/runs/{id}/cost-check`
+  重核，成员经 `GET /api/v1/runs/{id}/cost-check` 观察。重算口径
+  `Σ floor(tok × price / 1_000_000)`（价目单位 = 微美元/每 1M token，含 `price_cache_read`）：
+  一致 → `cost_verified`；不符 → `cost_mismatch` + 偏差量；缺价/有缓存用量但无缓存单价 →
+  `unknown_cost` 并显式钉住 `run_usage.unknown_cost`（不按 0 计入）。终态核验锁定
+  `final + 用量指纹`，改价后历史 run 的核验结果与取价锚点不变；返工产生新用量后再完成才重锚。
+  `run_usage` 补 `cache_read_tok`/`provider_id` 两列（此前 cache_read 上报了却从未落库）；
+  `run.usage` 协议新增可选 `cost_microusd`/`provider_id` 字段供 daemon 上报折算值对账，
+  旧 daemon 不上报时服务端重算值即权威成本。聚合展示由 MISON-18 消费本表列组。
+>>>>>>> origin/main
 - **通知与收件箱**（MISON-17，SPEC-P1-01 §4-11 Should、ADR-017 简报透明化）：
   事件驱动站内通知接线 0001 建好但零引用的 `notification`/`user_notify_pref` 表——
   run 进待评审（`review`）、评审打回（`rejected`）、运行阻塞（`blocked`，含证据门拒绝与

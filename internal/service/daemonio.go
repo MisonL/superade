@@ -309,6 +309,7 @@ type RunUsageInput struct {
 	Epoch        int64
 	Seq          int64
 	Model        string
+	ProviderID   string
 	InputTokens  int64
 	OutputTokens int64
 	CacheRead    int64
@@ -330,7 +331,8 @@ func (s *Service) ReportRunUsage(ctx context.Context, sub authz.Subject, in RunU
 		return false, errInvalid("usage_negative", "用量字段不能为负")
 	}
 	payload, _ := json.Marshal(map[string]any{
-		"model": in.Model, "input_tokens": in.InputTokens, "output_tokens": in.OutputTokens,
+		"model": in.Model, "provider_id": in.ProviderID,
+		"input_tokens": in.InputTokens, "output_tokens": in.OutputTokens,
 		"cache_read_input_tokens": in.CacheRead, "cost_microusd": in.CostMicrousd,
 		"unknown_cost": in.UnknownCost,
 	})
@@ -366,9 +368,15 @@ func (s *Service) ReportRunUsage(ctx context.Context, sub authz.Subject, in RunU
 		}
 		if _, uerr := q.ApplyRunUsage(ctx, sqlc.ApplyRunUsageParams{
 			RunID: run.ID, InTok: in.InputTokens, OutTok: in.OutputTokens,
+			CacheReadTok: in.CacheRead, ProviderID: optStr(in.ProviderID),
 			UnknownCost: unknown, Model: optStr(in.Model), CostMicrousd: optInt8(in.CostMicrousd),
 		}); uerr != nil {
 			return newError(httpStatusInternal, "apply_run_usage", uerr.Error())
+		}
+		// MISON-23：用量落库与成本核验同一事务——要么一起成功，要么一起回滚重传，
+		// 不允许出现"有用量、核验行缺失/半写"的静默中间态。
+		if _, cerr := s.verifyRunCostTx(ctx, q, wsID, run); cerr != nil {
+			return cerr
 		}
 		// MISON-18：用量入账后评估软性预算告警（同事务）。告警只写台账与通知，
 		// 不影响本次上报的成立；评估出错随整体回滚，daemon 重连重放同 seq 可重试。
@@ -461,6 +469,7 @@ func (s *Service) RunDone(ctx context.Context, sub authz.Subject, in RunDoneInpu
 		return sqlc.Run{}, err
 	}
 	// 断线重放/重连重发 run.done：run 已结束则幂等成功，不报错也不重复迁移。
+	// 终态成本核验由 TransitionRun 出口单点触发（见 run.go），重放路径不再补核。
 	if cur.State == domain.RunReview || cur.State == domain.RunMerged {
 		return cur, nil
 	}
@@ -501,6 +510,8 @@ func (s *Service) DaemonRunFailed(ctx context.Context, sub authz.Subject, in Run
 	if !domain.Occupied(cur.State) {
 		return cur, nil // 终态重放：幂等
 	}
+	// 终态成本核验由 TransitionRun 出口单点触发（见 run.go）；failed 也是本轮收尾，
+	// retryable 重试成功后终态核验会按新用量指纹重锚。
 	return s.TransitionRun(ctx, sub, in.RunID, TransitionInput{
 		To: domain.RunFailed, Reason: in.Reason, LeaseEpoch: &in.Epoch,
 		RuntimeID: derefStr(cur.RuntimeID), Retryable: in.Retryable,

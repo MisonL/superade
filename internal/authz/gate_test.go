@@ -45,7 +45,7 @@ func mustDeny(t *testing.T, g Gate, s Subject, a Action) {
 // 验收点：agent token 调 done/merge/review 必须 403（SPEC-P1-03 §1 端点级鉴权）。
 func TestAgentDeniedTerminalVerbs(t *testing.T) {
 	g := RBAC{}
-	for _, v := range []string{VerbDone, VerbMerge, VerbReview, VerbOverride, VerbInvite, VerbDelete, VerbAgentToken, VerbRoleManage, VerbProjectMember, VerbProjectRepo} {
+	for _, v := range []string{VerbDone, VerbMerge, VerbReview, VerbOverride, VerbInvite, VerbDelete, VerbAgentToken, VerbRoleManage, VerbProjectMember, VerbProjectRepo, VerbModelConfig} {
 		mustDeny(t, g, agentSub(), act(v))
 	}
 	mustAllow(t, g, agentSub(), act(VerbWrite))

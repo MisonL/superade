@@ -82,36 +82,45 @@ func (q *Queries) AppendRunEvent(ctx context.Context, arg AppendRunEventParams) 
 }
 
 const applyRunUsage = `-- name: ApplyRunUsage :one
-INSERT INTO run_usage (run_id, model, in_tok, out_tok, cost_microusd, unknown_cost)
-VALUES ($1, $5, $2, $3, $6, $4)
+INSERT INTO run_usage (run_id, model, in_tok, out_tok, cache_read_tok, provider_id, cost_microusd, unknown_cost)
+VALUES ($1, $6, $2, $3, $4, $7, $8, $5)
 ON CONFLICT (run_id) DO UPDATE SET
   in_tok = run_usage.in_tok + EXCLUDED.in_tok,
   out_tok = run_usage.out_tok + EXCLUDED.out_tok,
+  cache_read_tok = run_usage.cache_read_tok + EXCLUDED.cache_read_tok,
   model = COALESCE(EXCLUDED.model, run_usage.model),
+  provider_id = COALESCE(EXCLUDED.provider_id, run_usage.provider_id),
   cost_microusd = COALESCE(run_usage.cost_microusd, 0) + COALESCE(EXCLUDED.cost_microusd, 0),
   unknown_cost = run_usage.unknown_cost OR EXCLUDED.unknown_cost
-RETURNING run_id, model, in_tok, out_tok, cost_microusd, unknown_cost
+RETURNING run_id, model, in_tok, out_tok, cost_microusd, unknown_cost, cache_read_tok, provider_id
 `
 
 type ApplyRunUsageParams struct {
 	RunID        string  `json:"run_id"`
 	InTok        int64   `json:"in_tok"`
 	OutTok       int64   `json:"out_tok"`
+	CacheReadTok int64   `json:"cache_read_tok"`
 	UnknownCost  bool    `json:"unknown_cost"`
 	Model        *string `json:"model"`
+	ProviderID   *string `json:"provider_id"`
 	CostMicrousd *int64  `json:"cost_microusd"`
 }
 
 // 计费只在 InsertDaemonRunEvent 真正插入新行后同事务执行：重放的 usage 事件
 // 不会走到这里，杜绝断线重放重复计费（SPEC-P1-03 §2）。多次上报按累加合并
 // （resume 续跑会分多段报告用量）。
+// MISON-23：补 cache_read_tok（核验按 price_cache_read 重算的数据源，daemon 早已上报
+// 却从未落库）与 provider_id（归因到具体 BYO 供应商）。cost_microusd 仍是 daemon 上报值，
+// 服务端不在此改写它——核验结果单独进 run_cost_check，对账口径见 model_cost.sql。
 func (q *Queries) ApplyRunUsage(ctx context.Context, arg ApplyRunUsageParams) (RunUsage, error) {
 	row := q.db.QueryRow(ctx, applyRunUsage,
 		arg.RunID,
 		arg.InTok,
 		arg.OutTok,
+		arg.CacheReadTok,
 		arg.UnknownCost,
 		arg.Model,
+		arg.ProviderID,
 		arg.CostMicrousd,
 	)
 	var i RunUsage
@@ -122,6 +131,8 @@ func (q *Queries) ApplyRunUsage(ctx context.Context, arg ApplyRunUsageParams) (R
 		&i.OutTok,
 		&i.CostMicrousd,
 		&i.UnknownCost,
+		&i.CacheReadTok,
+		&i.ProviderID,
 	)
 	return i, err
 }
@@ -464,7 +475,7 @@ func (q *Queries) GetRunForUpdate(ctx context.Context, arg GetRunForUpdateParams
 }
 
 const getRunUsage = `-- name: GetRunUsage :one
-SELECT run_id, model, in_tok, out_tok, cost_microusd, unknown_cost FROM run_usage WHERE run_id = $1
+SELECT run_id, model, in_tok, out_tok, cost_microusd, unknown_cost, cache_read_tok, provider_id FROM run_usage WHERE run_id = $1
 `
 
 // 读单 run 的累计用量（验收/测试与后续计费展示用）。
@@ -478,6 +489,8 @@ func (q *Queries) GetRunUsage(ctx context.Context, runID string) (RunUsage, erro
 		&i.OutTok,
 		&i.CostMicrousd,
 		&i.UnknownCost,
+		&i.CacheReadTok,
+		&i.ProviderID,
 	)
 	return i, err
 }

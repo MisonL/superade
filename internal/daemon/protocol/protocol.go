@@ -194,14 +194,16 @@ type RunEventMsg struct {
 }
 
 type RunUsageMsg struct {
-	RunID       string `json:"run_id"`
-	LeaseEpoch  int64  `json:"lease_epoch"`
-	Seq         int64  `json:"seq"` // 与其它上报共用同一 run 流序号（去重键）
-	Model       string `json:"model,omitempty"`
-	Input       int64  `json:"input"`
-	Output      int64  `json:"output"`
-	CacheRead   int64  `json:"cache_read,omitempty"`
-	UnknownCost bool   `json:"unknown_cost"`
+	RunID        string `json:"run_id"`
+	LeaseEpoch   int64  `json:"lease_epoch"`
+	Seq          int64  `json:"seq"` // 与其它上报共用同一 run 流序号（去重键）
+	Model        string `json:"model,omitempty"`
+	ProviderID   string `json:"provider_id,omitempty"`
+	Input        int64  `json:"input"`
+	Output       int64  `json:"output"`
+	CacheRead    int64  `json:"cache_read,omitempty"`
+	CostMicrousd int64  `json:"cost_microusd,omitempty"` // daemon 侧折算值；服务端按价目重算对账（MISON-23）
+	UnknownCost  bool   `json:"unknown_cost"`
 }
 
 type RunDoneMsg struct {

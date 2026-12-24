@@ -385,6 +385,14 @@ func (s *Service) TransitionRun(ctx context.Context, sub authz.Subject, runID st
 	if rejected != nil {
 		return out, rejected
 	}
+	// MISON-23：迁移落到完成态（review/merged/cancelled/failed）时补一次终态成本核验，
+	// 单点挂在状态机出口，覆盖 daemon done/failed、人工 override、取消 ack 等全部路径。
+	// 核验故障不拖累状态机结论：warn 日志可见，管理员可经 POST /runs/{id}/cost-check 重核。
+	if costCompleteStates(out.State) {
+		if _, cerr := s.FinalRunCostCheck(ctx, wsID, runID); cerr != nil {
+			s.logCostCheckWarn(ctx, runID, cerr)
+		}
+	}
 	return out, nil
 }
 

@@ -10,6 +10,7 @@ sql:
       - "migrations/0005_pr_unit_lifecycle.up.sql"
       - "migrations/0007_budget.up.sql"
       - "migrations/0008_issue_context.up.sql"
+      - "migrations/0009_model_cost.up.sql"
       - "migrations/0012_notification_inbox.up.sql"
     queries: "db/queries"
     gen:
