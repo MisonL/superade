@@ -148,7 +148,12 @@ func (v DefaultVerifier) verifyWithVCS(ctx context.Context, q *sqlc.Queries, run
 	}
 	ciRef := strings.TrimSpace(pl.WebURL)
 	if ciRef == "" {
-		ciRef = fmt.Sprintf("gitlab:pipeline:%d", pl.ID)
+		// MISON-30：Gitee check run 等适配器可能不回页面 URL，稳定引用按实际 host_kind 生成。
+		kind := ref.HostKind
+		if kind == "" {
+			kind = "gitlab"
+		}
+		ciRef = fmt.Sprintf("%s:pipeline:%d", kind, pl.ID)
 	}
 	return Verdict{Accepted: true, VerifiedBy: domain.VerifiedByCI, CIRef: ciRef,
 		Detail: "VCS CI 结论 success（head_sha==PR tip）"}, nil

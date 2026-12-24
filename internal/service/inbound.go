@@ -12,6 +12,10 @@ package service
 //   签名头 = 行.header_name，值 = hmac-sha256(ts || "." || body) 的 hex/base64，容忍 "sha256=" 前缀；
 //   时间戳头 = X-Event-Timestamp（unix 秒），必须存在且与服务器相差 ≤300s；
 //   事件 id  = X-Event-Id 头或 payload.event_id，缺省回落 sha256(body) 前 32 位。
+// MISON-30 起按行.sign_algo 分派：gitee-sign 走 Gitee 仓库 WebHook 原生验签
+// （X-Gitee-Token = base64(HMAC-SHA256(timestamp + LF + secret))，timestamp 取
+// X-Gitee-Timestamp 毫秒；事件名/身份从 Gitee payload 归一）；时间窗、去重、
+// allowlist、身份映射要件不变。
 
 import (
 	"context"
@@ -317,13 +321,16 @@ func (e inboundEvent) allow(cfg webhookConfig) bool {
 }
 
 // verifySignature 执行要件 (a) 的验签与时间窗；返回 (拒绝 verdict, 解析出的事件, 系统错误)。
+// sign_algo 决定验签分支：hmac-sha256 = 三要件自拟契约；gitee-sign = Gitee 仓库 WebHook
+// 官方签名（两分支共用同一密钥信封、同一时间窗与同一去重/allowlist 管道）。
 func (s *Service) verifySignature(ctx context.Context, cfg webhookConfig, header http.Header, body []byte) (*InboundVerdict, inboundEvent, error) {
 	var ev inboundEvent
 	bad := func(status int, code, msg string) *InboundVerdict {
 		return &InboundVerdict{Status: status, Body: map[string]any{"error": code, "message": msg}}
 	}
-	if !strings.EqualFold(cfg.SignAlgo, "hmac-sha256") {
-		return bad(http.StatusUnauthorized, "unsupported_sign_algo", "sign_algo 仅支持 hmac-sha256"), ev, nil
+	giteeMode := strings.EqualFold(cfg.SignAlgo, vcs.GiteeSignAlgo)
+	if !giteeMode && !strings.EqualFold(cfg.SignAlgo, "hmac-sha256") {
+		return bad(http.StatusUnauthorized, "unsupported_sign_algo", "sign_algo 仅支持 hmac-sha256 / gitee-sign"), ev, nil
 	}
 	if cfg.SecretRef == "" {
 		return bad(http.StatusUnauthorized, "secret_missing", "回调密钥未配置"), ev, nil
@@ -334,6 +341,9 @@ func (s *Service) verifySignature(ctx context.Context, cfg webhookConfig, header
 	secret, err := s.secrets.Open(ctx, s.q(), cfg.SecretRef)
 	if err != nil {
 		return bad(http.StatusUnauthorized, "secret_unreadable", "回调密钥不可解出"), ev, nil
+	}
+	if giteeMode {
+		return s.verifyGiteeSignature(cfg, secret, header, body)
 	}
 	sigHdr := strings.TrimSpace(header.Get(cfg.HeaderName))
 	if sigHdr == "" {
@@ -363,6 +373,50 @@ func (s *Service) verifySignature(ctx context.Context, cfg webhookConfig, header
 	if err := json.Unmarshal(body, &ev); err != nil {
 		return bad(http.StatusBadRequest, "invalid_json", "事件体不是合法 JSON"), ev, nil
 	}
+	return nil, ev, nil
+}
+
+// verifyGiteeSignature 是 gitee-sign 的要件 (a) 分支：Gitee 以毫秒时间戳头 + 签名头投递，
+// 签名算法与头名解析委托 vcs 适配层（Gitee 公开文档口径）。事件名与外部身份在此归一进
+// canonical 词表（push/merge_request/... + sender.login），随后的去重、allowlist、
+// 身份映射与 hmac-sha256 分支共用同一条 processInbound 管道。
+// 时间窗仍取三要件统一的 ±300s——比 Gitee 自身声明的 1 小时严格，防换体重放的敞口。
+func (s *Service) verifyGiteeSignature(cfg webhookConfig, secret []byte, header http.Header, body []byte) (*InboundVerdict, inboundEvent, error) {
+	var ev inboundEvent
+	bad := func(status int, code, msg string) *InboundVerdict {
+		return &InboundVerdict{Status: status, Body: map[string]any{"error": code, "message": msg}}
+	}
+	headerName := strings.TrimSpace(cfg.HeaderName)
+	if headerName == "" {
+		headerName = "X-Gitee-Token"
+	}
+	tokenHdr := strings.TrimSpace(header.Get(headerName))
+	if tokenHdr == "" {
+		return bad(http.StatusUnauthorized, "signature_missing", "缺少 Gitee 签名头"), ev, nil
+	}
+	sig, ts := vcs.GiteeTokenParts(tokenHdr, header.Get("X-Gitee-Timestamp"))
+	if ts == "" {
+		return bad(http.StatusUnauthorized, "timestamp_missing", "缺少或非法的 X-Gitee-Timestamp"), ev, nil
+	}
+	ms, terr := strconv.ParseInt(ts, 10, 64)
+	if terr != nil {
+		return bad(http.StatusUnauthorized, "timestamp_missing", "X-Gitee-Timestamp 不是毫秒时间戳"), ev, nil
+	}
+	d := s.now().Sub(time.UnixMilli(ms))
+	if d < 0 {
+		d = -d
+	}
+	if d > inboundClockSkew {
+		return bad(http.StatusUnauthorized, "timestamp_stale", "时间窗超过 ±300s，疑似重放"), ev, nil
+	}
+	if !vcs.VerifyGiteeSignature(string(secret), sig, ts) {
+		return bad(http.StatusUnauthorized, "signature_invalid", "Gitee 签名校验失败"), ev, nil
+	}
+	gp, perr := vcs.ParseGiteeWebhookPayload(header, body)
+	if perr != nil {
+		return bad(http.StatusBadRequest, "invalid_json", "事件体不是合法 JSON"), ev, nil
+	}
+	ev = inboundEvent{Event: gp.Event, ExternalUserID: gp.SenderID}
 	return nil, ev, nil
 }
 
@@ -469,13 +523,19 @@ func (s *Service) VerifyRepo(ctx context.Context, sub authz.Subject, repoID stri
 		return nil, err
 	}
 	kinds := []string{"pipeline", "merge_request", "push"}
+	// 验签配置跟托管侧真实投递协议对齐：GitLab/自拟契约用 hmac-sha256；
+	// Gitee 用其官方 WebHook 签名（processInbound 按 sign_algo 分支，管道同一条）。
+	signAlgo, headerName := "hmac-sha256", "x-superade-signature"
+	if repo.HostKind == "gitee" {
+		signAlgo, headerName = vcs.GiteeSignAlgo, "X-Gitee-Token"
+	}
 	if _, err := q.UpsertRepoWebhook(ctx, sqlc.UpsertRepoWebhookParams{
 		ID: ids.New(), RepoID: repo.ID, EventKinds: kinds, SecretRef: &secretID,
-		SignAlgo: "hmac-sha256", HeaderName: "x-superade-signature",
+		SignAlgo: signAlgo, HeaderName: headerName,
 	}); err != nil {
 		return nil, newError(httpStatusInternal, "upsert_repo_webhook", err.Error())
 	}
-	hook := map[string]any{"configured": false, "sign_algo": "hmac-sha256"}
+	hook := map[string]any{"configured": false, "sign_algo": signAlgo}
 	switch {
 	case s.webhookBaseURL == "":
 		hook["reason"] = "webhook_base_url_not_configured"
