@@ -24,6 +24,16 @@ jobs:
           tag="${GITHUB_REF_NAME#v}"
           grep -qE "^## \[${tag}\]" CHANGELOG.md || {
             echo "CHANGELOG.md 缺少 ## [${tag}] 段，拒绝发布"; exit 1; }
+      - name: Extract CHANGELOG section for release body
+        run: |
+          tag="${GITHUB_REF_NAME#v}"
+          awk -v ver="[$tag]" '
+            index($0, "## " ver) == 1 { on = 1; next }
+            on && /^## \[/ { exit }
+            on && /^\[[^]]+\]: / { exit }
+            on { print }
+          ' CHANGELOG.md > release-notes.md
+          test -s release-notes.md || { echo "CHANGELOG 段为空，拒绝发布"; exit 1; }
       - name: Build dist for 4 platforms with checksums
         run: make dist VERSION="${GITHUB_REF_NAME}"
       - name: Smoke-test the linux/amd64 artifact
@@ -37,7 +47,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           draft: true
-          generate_release_notes: true
+          body_path: release-notes.md
           files: |
             dist/*.tar.gz
             dist/*_checksums.txt
