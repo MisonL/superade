@@ -8,6 +8,27 @@
 
 ### Added
 
+- **通知与收件箱**（MISON-17，SPEC-P1-01 §4-11 Should、ADR-017 简报透明化）：
+  事件驱动站内通知接线 0001 建好但零引用的 `notification`/`user_notify_pref` 表——
+  run 进待评审（`review`）、评审打回（`rejected`）、运行阻塞（`blocked`，含证据门拒绝与
+  inquire 协作路径）、合并完成（`merged`）四类事件与业务写同事务投递，失败随迁移一起
+  回滚，不存在"状态变了却没人被通知"的静默中间态。受众=issue 发起人+项目人成员
+  （agent 成员不收、真人 actor 不给自己发、发起人兼成员只收一份）；投递前按
+  `user_notify_pref(channel=inapp, kind)` 判静音，`'*'` 通配整渠道，静音只影响后续投递。
+  收件箱 API：`GET /api/v1/notifications?unread=`（含 `unread_count`）、
+  `GET /notifications/summary`（角标轻量轮询）、`POST /notifications/{id}/read`、
+  `POST /notifications/read-all`（均幂等）、`GET|PUT /notifications/prefs`（未接通渠道
+  与未知 kind 显式 400）。行查询按 `(workspace_id, user_id)` 双限定：跨人/跨空间一律
+  404/空箱，不泄露他人是否收到过；agent token 全部 403（Gate `inbox.read|write` 只放
+  user，服务层再兜一道）。通知携带投递时冻结的 ref 快照（issue id/number/标题、run id、
+  原因截断 200 字符），Web 端列表与跳转不回查业务表。
+  Web 端：侧栏「通知」项带未读角标（30s 轮询 + 路由切换刷新），`/notifications`
+  收件箱页支持只看未读/单条已读/全部已读/跳转对应需求与运行回放，并给出按类型与
+  通配的静音开关。
+- 迁移 `0012_notification_inbox`（up/down 成对）：`notification` 补 `ref JSONB` 与
+  `(workspace_id, user_id, read, created_at DESC)` 收件箱索引；`user_notify_pref` 补
+  `kind` 列并把主键收紧为 `(workspace_id, user_id, channel, kind)`（历史行回填 `'*'`
+  保持整渠道开关语义）。编号避开 MISON-5 分工表预留的 0007/0009/0010/0011，存量无数据迁移。
 - **issue_context 结构化状态与 run 注入摘要**（MISON-22，P1a Must#13 回填）：
   `GET|PATCH /api/v1/issues/{id}/context` 首次接线 0001 建好但零引用的 `issue_context` 表。
   `state` 是版本化 schema（`v=1`）加字段 allowlist——已确认决策 / 验收标准判定 / 被打回原因与要求 /
