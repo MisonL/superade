@@ -233,7 +233,14 @@ func (s *claudeSession) execute(ctx context.Context, spec LaunchSpec) (RunResult
 		cmd.Dir = spec.WorktreePath
 	}
 	cmd.Stdin = strings.NewReader(spec.Prompt)
-	cmd.Env = append(os.Environ(), spec.Env...)
+	base := spec.BaseEnv
+	if base == nil {
+		base = os.Environ()
+	}
+	cmd.Env = append(base, spec.Env...)
+	if spec.ProcAttr != nil {
+		cmd.SysProcAttr = spec.ProcAttr
+	}
 	setProcessGroup(cmd)
 
 	stdout, err := cmd.StdoutPipe()

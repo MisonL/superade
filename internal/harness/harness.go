@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"syscall"
 	"time"
 )
 
@@ -29,6 +30,10 @@ type LaunchSpec struct {
 	OnEvent func(StreamEvent)
 	// Env 是运行期注入的额外环境变量（key=value），不落盘、不进日志。
 	Env []string
+	// BaseEnv 非空时替代 os.Environ() 作为子进程基础环境（OS 级隔离的洗除结果）。
+	BaseEnv []string
+	// ProcAttr 非 nil 时以该属性启动进程（root 下降权；nil 沿用当前身份）。
+	ProcAttr *syscall.SysProcAttr
 	// IdleTimeout 无输出看门狗；WallTimeout 整段运行上限。零值取默认。
 	IdleTimeout time.Duration
 	WallTimeout time.Duration
