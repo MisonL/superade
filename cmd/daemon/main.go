@@ -16,7 +16,8 @@ import (
 )
 
 // daemon 主程序（MISON-10）：连接 server 的 /api/v1/daemon/ws，注册本机 harness 能力，
-// 认领 run 并拉起 Claude Code headless 进程，把转录事件/用量/结论写回服务端。
+// 认领 run 并按 registry 选型拉起 harness headless 进程（MISON-31：Claude Code / Qwen Code），
+// 把转录事件/用量/结论写回服务端。
 func main() {
 	var (
 		serverURL = flag.String("server", envOr("SUPERADE_SERVER_URL", "ws://127.0.0.1:8080/api/v1/daemon/ws"), "server WS 地址")
@@ -28,8 +29,10 @@ func main() {
 		repoURL   = flag.String("repo", "", "仓库克隆地址（可选；MISON-11 接管 workspace_unit 生命周期）")
 		branch    = flag.String("branch", "", "目标分支")
 		testCmd   = flag.String("test-cmd", envOr("SUPERADE_TEST_CMD", ""), "完成后在工作目录执行的声明测试命令")
-		harnessNm = flag.String("harness", "claude-code", "harness 名称")
+		harnessNm = flag.String("harness", "auto",
+			"harness 名称：auto=按注册表优先级自动选型（claude-code → qwen-code）；显式名称=只用该 harness")
 		claudeBin = flag.String("claude-bin", envOr("SUPERADE_CLAUDE_BIN", ""), "claude 可执行文件路径（默认走 PATH）")
+		qwenBin   = flag.String("qwen-bin", envOr("SUPERADE_QWEN_BIN", ""), "qwen（Qwen Code）可执行文件路径（默认走 PATH）")
 		idle      = flag.Duration("idle-timeout", 10*time.Minute, "无输出看门狗")
 		wall      = flag.Duration("wall-timeout", 30*time.Minute, "整段运行上限")
 
@@ -46,7 +49,9 @@ func main() {
 		os.Exit(2)
 	}
 
-	adapter := harness.ClaudeCodeAdapter{ExecPath: *claudeBin}
+	// MISON-31：daemon 从 registry 取适配器；--harness auto 按优先级探测选型，
+	// hello 上报全部可用 harness 及能力，run.prepare 点名后本机按名执行。
+	reg := harness.StandardRegistry(*claudeBin, *qwenBin)
 	var runUIDP *uint32
 	if *runUID > 0 {
 		u := uint32(*runUID)
@@ -54,7 +59,7 @@ func main() {
 	}
 	client, err := daemon.New(daemon.Config{
 		ServerURL: *serverURL, Token: *token, WorkspaceID: *workspace,
-		RuntimeName: *rtName, Slots: *slots, HarnessName: *harnessNm, Adapter: adapter,
+		RuntimeName: *rtName, Slots: *slots, HarnessName: *harnessNm, Registry: reg,
 		Workdir: *workdir, RepoURL: *repoURL, Branch: *branch, TestCmd: *testCmd,
 		IdleTimeout: *idle, WallTimeout: *wall, Log: log.Default(),
 		EgressAllow: splitList(*egress), EnvAllow: splitList(*envAllow), RunUID: runUIDP,

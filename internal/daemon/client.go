@@ -1,5 +1,6 @@
 // Package daemon 是 SuperADE daemon 侧客户端（MISON-10）：
-// 连接 server WS → 注册 runtime 能力 → 认领 offer → 拉起本机 harness（Claude Code headless）
+// 连接 server WS → 注册 runtime 能力 → 认领 offer → 拉起本机 harness
+// （MISON-31 起经 registry 多适配器选型：Claude Code / Qwen Code，--harness auto 按优先级探测）
 // → 把转录事件/用量/结论按 seq 上报并等 ack → 断线后 run.attach 续传。
 package daemon
 
@@ -14,6 +15,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -35,8 +37,16 @@ type Config struct {
 	WorkspaceID string
 	RuntimeName string
 	Slots       int
+	// HarnessName 是 harness 选择："" 或 "auto" = 按 Registry 注册顺序自动选型
+	// （MISON-31，探测通过的第 1 个为主）；显式名称 = 只用该 harness（Registry 里
+	// 必须存在，且探测失败即启动失败，不静默换）。无 Registry 时保留 MISON-10
+	// 的单适配器语义（"" 取 Adapter.Name()）。
 	HarnessName string
 	Adapter     harness.Adapter
+	// Registry 非空时启用多 harness 注册表（cmd/daemon 与 superade daemon start
+	// 构造 StandardRegistry）：hello 按优先级上报全部探测通过的 harness，
+	// run.prepare.harness 由服务端点名、daemon 从表里取对应适配器。
+	Registry *harness.Registry
 
 	Workdir     string // 每个 run 的工作目录建在 Workdir/<run_id>
 	RepoDir     string // 本机已有仓库路径：每个 run 从它 git worktree add 出独立工作目录
@@ -69,6 +79,18 @@ type Client struct {
 	runs   map[string]*runHandle
 	conn   *wsConn
 	connCh chan struct{} // conn 就绪信号（重连后唤醒等待者）
+
+	// MISON-31 harness 选型态：entries 是优先级序的候选集；detected/primary 随
+	// 每次 hello 的探测结果刷新（runLoop 按 run.prepare 点名的 harness 取适配器）。
+	entries  []harnessEntry
+	detected map[string]harnessEntry
+	primary  string
+}
+
+// harnessEntry 是一个候选适配器；label 是 hello/run.prepare 协议里用的 harness 名。
+type harnessEntry struct {
+	label   string
+	adapter harness.Adapter
 }
 
 // New 校验配置并建客户端。
@@ -76,14 +98,12 @@ func New(cfg Config) (*Client, error) {
 	if strings.TrimSpace(cfg.ServerURL) == "" || strings.TrimSpace(cfg.Token) == "" {
 		return nil, errors.New("daemon: ServerURL 与 Token 必填")
 	}
-	if cfg.Adapter == nil {
-		return nil, errors.New("daemon: 需要 harness Adapter")
+	entries, err := normalizeHarnesses(cfg)
+	if err != nil {
+		return nil, err
 	}
 	if cfg.Slots <= 0 {
 		cfg.Slots = 1
-	}
-	if cfg.HarnessName == "" {
-		cfg.HarnessName = cfg.Adapter.Name()
 	}
 	if cfg.Workdir == "" {
 		dir, err := os.MkdirTemp("", "superade-daemon-*")
@@ -102,7 +122,35 @@ func New(cfg Config) (*Client, error) {
 	if lg == nil {
 		lg = log.Default()
 	}
-	return &Client{cfg: cfg, log: lg, runs: map[string]*runHandle{}, connCh: make(chan struct{}, 1)}, nil
+	return &Client{cfg: cfg, log: lg, runs: map[string]*runHandle{},
+		connCh: make(chan struct{}, 1), entries: entries}, nil
+}
+
+// normalizeHarnesses 把 Config 的 Adapter/Registry/HarnessName 归一为优先级候选集。
+func normalizeHarnesses(cfg Config) ([]harnessEntry, error) {
+	want := strings.TrimSpace(cfg.HarnessName)
+	if cfg.Registry != nil && len(cfg.Registry.OrderedAdapters()) > 0 {
+		if want == "" || want == "auto" {
+			out := make([]harnessEntry, 0, len(cfg.Registry.OrderedAdapters()))
+			for _, a := range cfg.Registry.OrderedAdapters() {
+				out = append(out, harnessEntry{label: a.Name(), adapter: a})
+			}
+			return out, nil
+		}
+		a, ok := cfg.Registry.Get(want)
+		if !ok {
+			return nil, fmt.Errorf("daemon: registry 中没有 harness %q（已注册: %s）",
+				want, strings.Join(cfg.Registry.Names(), ", "))
+		}
+		return []harnessEntry{{label: want, adapter: a}}, nil
+	}
+	if cfg.Adapter == nil {
+		return nil, errors.New("daemon: 需要 harness Adapter 或 Registry")
+	}
+	if want == "" || want == "auto" {
+		want = cfg.Adapter.Name()
+	}
+	return []harnessEntry{{label: want, adapter: cfg.Adapter}}, nil
 }
 
 // Run 是 daemon 主循环：连接 → 服务 → 断线重连，直到 ctx 结束。
@@ -136,17 +184,16 @@ func (c *Client) serve(ctx context.Context) error {
 	}
 	defer conn.close()
 
-	// 1) hello / welcome
-	caps, err := c.cfg.Adapter.Detect(ctx)
+	// 1) hello / welcome：逐候选探测（能力协商），只上报可用 harness，
+	//    列表顺序即 daemon 侧优先级（服务端 run.prepare 默认点名第 1 个）。
+	infos, detected, primary, err := c.detectHarnesses(ctx)
 	if err != nil {
-		return fmt.Errorf("harness detect: %w", err)
+		return err
 	}
 	hello := protocol.HelloPayload{
 		ProtocolVersion: protocol.Version, RuntimeName: c.cfg.RuntimeName,
 		OS: runtime.GOOS, Arch: runtime.GOARCH, Slots: c.cfg.Slots,
-		Harnesses: []protocol.HarnessInfo{{
-			Name: c.cfg.HarnessName, Capabilities: capsMap(caps),
-		}},
+		Harnesses: infos,
 	}
 	if err := conn.send(protocol.TypeHello, hello); err != nil {
 		return fmt.Errorf("hello: %w", err)
@@ -166,6 +213,9 @@ func (c *Client) serve(ctx context.Context) error {
 		return fmt.Errorf("server protocol %q 不兼容", welcome.ProtocolVersion)
 	}
 	c.setConn(conn)
+	c.mu.Lock()
+	c.detected, c.primary = detected, primary
+	c.mu.Unlock()
 
 	// 2) 重连续传：对仍在跑的 run 发 run.attach，按服务端已落库 seq 裁剪重放。
 	c.resumeActiveRuns(ctx, conn)
@@ -457,7 +507,15 @@ func (c *Client) runLoop(conn *wsConn, rh *runHandle) {
 
 	// 4) 跑 harness：事件进 chan，续租/取消走单独协程。
 	events := make(chan harness.StreamEvent, 256)
-	sess, err := c.cfg.Adapter.NewSession(ctx)
+	// MISON-31 选型链路：run.prepare 点名 harness（空 = 本连接主 harness），
+	// 从注册表取适配器；点名不可用要显式失败，不静默换。
+	adapter, harnessLabel, err := c.resolveAdapter(prep.Harness)
+	if err != nil {
+		c.failRun(ctx, rh, "start", "harness_unavailable", err.Error(), false)
+		return
+	}
+	c.log.Printf("daemon: run %s 使用 harness %s", rh.runID, harnessLabel)
+	sess, err := adapter.NewSession(ctx)
 	if err != nil {
 		c.failRun(ctx, rh, "start", "session_create_failed", err.Error(), true)
 		return
@@ -768,10 +826,56 @@ func (c *Client) collectEvidence(ctx context.Context, rh *runHandle, res harness
 }
 
 func capsMap(c harness.Capabilities) map[string]bool {
-	return map[string]bool{
-		"resume": c.Resume, "steer_in_flight": c.SteerInFlight, "interrupt": c.Interrupt,
-		"usage_schema": c.UsageSchema, "mcp_support": c.MCPSupport, "model_select": c.ModelSelect,
+	return harness.CapsMap(c)
+}
+
+// detectHarnesses 按优先级探测候选：多候选（--harness auto）时跳过探测失败的项、
+// 取第 1 个可用为主；单候选（显式点名或旧配置）探测失败即报错，不静默换。
+func (c *Client) detectHarnesses(ctx context.Context) ([]protocol.HarnessInfo, map[string]harnessEntry, string, error) {
+	detected := map[string]harnessEntry{}
+	var infos []protocol.HarnessInfo
+	primary := ""
+	for _, e := range c.entries {
+		caps, err := e.adapter.Detect(ctx)
+		if err != nil {
+			if len(c.entries) == 1 {
+				return nil, nil, "", fmt.Errorf("harness detect: %w", err)
+			}
+			c.log.Printf("daemon: harness %s 不可用，跳过上报: %v", e.label, err)
+			continue
+		}
+		infos = append(infos, protocol.HarnessInfo{
+			Name: e.label, Version: harness.VersionOf(ctx, e.adapter), Capabilities: capsMap(caps),
+		})
+		detected[e.label] = e
+		if primary == "" {
+			primary = e.label
+		}
 	}
+	if len(infos) == 0 {
+		return nil, nil, "", errors.New("daemon: 无可用 harness（全部探测失败）")
+	}
+	return infos, detected, primary, nil
+}
+
+// resolveAdapter 按 run.prepare 点名的 harness 取适配器；空点名回落主 harness。
+func (c *Client) resolveAdapter(name string) (harness.Adapter, string, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	want := strings.TrimSpace(name)
+	if want == "" {
+		want = c.primary
+	}
+	e, ok := c.detected[want]
+	if !ok {
+		avail := make([]string, 0, len(c.detected))
+		for k := range c.detected {
+			avail = append(avail, k)
+		}
+		sort.Strings(avail)
+		return nil, "", fmt.Errorf("harness %s 在本 runtime 不可用（已探测: %s）", want, strings.Join(avail, ", "))
+	}
+	return e.adapter, want, nil
 }
 
 // ---------------------------------------------------------------- wsConn

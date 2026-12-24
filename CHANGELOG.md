@@ -24,6 +24,18 @@
   httptest 假 v5 端点（开 PR、状态回读、CI 回读、伪造 / 时间窗外重放被拒四条路径钉死），
   e2e 以 GitLab 骨架同构改写为 Gitee 版（建 PR → `pr_ref` 回读 → 证据核验进 Review → 人合并）。
 
+- **第二 harness：Qwen Code 适配 + registry 选型**（MISON-31，M3-B，SPEC-P1-01 §4 P1b Must、
+  SPEC-P1-04 §一、ADR-018 §6）：新增 `internal/harness` 的 Qwen Code（国产，阿里开源）无头适配器
+  （`qwen --output-format stream-json`，提示词走 stdin；resume/usage/证据映射按其公开事件形态钉死），
+  与 Claude Code 并列为一等公民 harness。daemon 侧改为 registry 装配：`--harness auto`（新默认）
+  按优先级探测选型并把全部可用 harness 及版本上报 hello，`run.prepare` 点名后从表内取适配器，
+  点名不可用显式失败不静默换；服务端点名改为按 hello 顺序确定性取首个（原 map 随机序）。
+  能力协商按 ADR-018 §6 降级矩阵：Qwen Code 无头模式无运行中注入通道，`steer_in_flight=false`，
+  steer 降级为后续 run（可观测，与 claude-code 同口径）。`superade doctor` 增第四查，枚举本机
+  全部一等公民 harness 的探测结果（版本/能力/未装原因；纯连远程 server 的机器未装不计入失败）。
+  可执行路径一律 `--claude-bin`/`--qwen-bin` 或 `SUPERADE_CLAUDE_BIN`/`SUPERADE_QWEN_BIN` 注入。
+  契约测试用自写假 CLI fixture 离线跑（事件流/usage/evidence 映射 + 失败分类），live 测试
+  默认 skip。无新表无迁移；agent 级 harness 指向（SPEC `agent.kind`）待后续迁移落地。
 - **示例项目 + DoR 模板 + M2 exit 联合验收与 §6 指标**（MISON-19，M5-F，SPEC-P1-01 §4 Should、
   §6 度量、§7 M2 exit）：
   DoR 模板服务端化——`GET /api/v1/templates/dor` 提供 3 套结构化验收清单模板
