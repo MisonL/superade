@@ -14,6 +14,8 @@ import (
 	"net/url"
 	"strings"
 	"time"
+
+	"github.com/superade/superade/internal/observability"
 )
 
 // 哨兵错误：让 service 层把"没有流水线 / 凭证不对 / MR 不存在"映射成稳定 code。
@@ -117,6 +119,8 @@ func (g *GitLab) do(ctx context.Context, method, endpoint string, token string, 
 	if err != nil {
 		return nil, err
 	}
+	// M5-E：出站透传 request_id，托管侧调用可与本服务日志串联排障。
+	observability.ApplyRequestID(ctx, req.Header)
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}

@@ -20,6 +20,7 @@ import (
 
 	"github.com/superade/superade/internal/audit"
 	"github.com/superade/superade/internal/authz"
+	"github.com/superade/superade/internal/observability"
 	"github.com/superade/superade/internal/store/sqlc"
 	"github.com/superade/superade/internal/vcs"
 )
@@ -48,6 +49,8 @@ type Service struct {
 	// webhookBaseURL 是入站回调的对外基址（SUPERADE_WEBHOOK_BASE_URL）；空 = 不自动配 hook。
 	webhookBaseURL string
 	log            *log.Logger
+	// metrics 是 M5-E 可观测地基的指标集；nil 时全部观察点零成本跳过。
+	metrics *observability.Metrics
 }
 
 // Options 是可选依赖；缺省即安全默认（证据核验默认拒绝、租约 45s）。
@@ -68,6 +71,8 @@ type Options struct {
 	WebhookBaseURL string
 	// Log 承接"必须看得见"的降级日志（如入站审计失败）；nil 用默认 logger。
 	Log *log.Logger
+	// Metrics 接 Prometheus 指标（run 迁移/trigger_outcome/租约回收）；nil 不采集。
+	Metrics *observability.Metrics
 }
 
 // New 组装服务。pool 与 chain 必需：没有链密钥就写不出可验证的事件脊柱，
@@ -92,6 +97,7 @@ func New(pool *pgxpool.Pool, chain *audit.Appender, opts Options) (*Service, err
 		secrets:        opts.Secrets,
 		webhookBaseURL: opts.WebhookBaseURL,
 		log:            opts.Log,
+		metrics:        opts.Metrics,
 	}
 	if s.gate == nil {
 		// 授权判定与 M4-C 同一套矩阵（authz.RBAC）：不在这里另立一套规则。
@@ -214,6 +220,7 @@ func (s *Service) requireScope(sub authz.Subject) (string, error) {
 const httpStatusInternal = 500
 
 // logf 是 service 层的错误出口（审计失败等"没做成但必须看得见"的场合）。
+// 请求路径上的日志点优先用 observability.Logger(ctx)（request_id + source）。
 func (s *Service) logf(format string, v ...any) {
 	if s.log != nil {
 		s.log.Printf(format, v...)

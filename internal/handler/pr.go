@@ -42,7 +42,7 @@ func (h *Handler) registerPR(w http.ResponseWriter, r *http.Request, _ context.C
 		RepoID: req.RepoID, Title: req.Title, Reason: req.Reason, RepoKind: req.RepoKind,
 	})
 	if err != nil {
-		h.mapDomainError(w, err)
+		h.mapDomainError(r.Context(), w, err)
 		return
 	}
 	status := http.StatusCreated
@@ -56,7 +56,7 @@ func (h *Handler) listRunPRs(w http.ResponseWriter, r *http.Request, _ context.C
 	sub := p.Subject()
 	rows, err := h.domain.ListPRsByRun(r.Context(), sub, r.PathValue("id"))
 	if err != nil {
-		h.mapDomainError(w, err)
+		h.mapDomainError(r.Context(), w, err)
 		return
 	}
 	items := make([]prView, 0, len(rows))
@@ -70,7 +70,7 @@ func (h *Handler) getPR(w http.ResponseWriter, r *http.Request, _ context.Contex
 	sub := p.Subject()
 	pr, err := h.domain.GetPR(r.Context(), sub, r.PathValue("id"))
 	if err != nil {
-		h.mapDomainError(w, err)
+		h.mapDomainError(r.Context(), w, err)
 		return
 	}
 	httpx.WriteJSON(w, http.StatusOK, toPR(pr))
@@ -93,7 +93,7 @@ func (h *Handler) mergePR(w http.ResponseWriter, r *http.Request, _ context.Cont
 		ExpectedHeadSHA: req.ExpectedHeadSHA, Reason: req.Reason,
 	})
 	if err != nil {
-		h.mapDomainError(w, err)
+		h.mapDomainError(r.Context(), w, err)
 		return
 	}
 	httpx.WriteJSON(w, http.StatusOK, map[string]any{
@@ -108,7 +108,7 @@ func (h *Handler) listWorkspaceUnits(w http.ResponseWriter, r *http.Request, _ c
 		RunID: queryStr(r, "run_id"), Limit: queryInt(r, "limit", 50), Offset: queryInt(r, "offset", 0),
 	})
 	if err != nil {
-		h.mapDomainError(w, err)
+		h.mapDomainError(r.Context(), w, err)
 		return
 	}
 	items := make([]unitView, 0, len(rows))
@@ -122,7 +122,7 @@ func (h *Handler) getWorkspaceUnit(w http.ResponseWriter, r *http.Request, _ con
 	sub := p.Subject()
 	u, err := h.domain.GetWorkspaceUnit(r.Context(), sub, r.PathValue("id"))
 	if err != nil {
-		h.mapDomainError(w, err)
+		h.mapDomainError(r.Context(), w, err)
 		return
 	}
 	httpx.WriteJSON(w, http.StatusOK, toUnit(u))

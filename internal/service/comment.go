@@ -371,6 +371,7 @@ func (s *Service) recordOutcome(ctx context.Context, tx pgx.Tx, q *sqlc.Queries,
 		return newError(httpStatusInternal, "create_trigger_outcome", err.Error())
 	}
 	out.Outcomes = append(out.Outcomes, to)
+	s.metrics.ObserveTriggerOutcome(outcome)
 	if _, err := s.appendAudit(ctx, tx, wsID, sub,
 		"trigger.outcome", "trigger_outcome", to.ID, "", reasonCode,
 		map[string]any{

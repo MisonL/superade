@@ -18,6 +18,9 @@ import (
 // 生产路径要求 tx 持有 chain_head 的 FOR UPDATE 锁；本类型封装锁、seq、哈希与落库。
 type Appender struct {
 	Key []byte // HMAC 链密钥（keystore chain）
+	// OnAppend 非空时，每次 Append（无论成败）回调一次耗时，供
+	// observability.Metrics 记录链 append 延迟（M5-E：锁竞争/慢写可见）。
+	OnAppend func(elapsed time.Duration)
 }
 
 // AppendInput 是调用方提供的未编号事件（Seq/哈希由 Appender 决定）。
@@ -36,6 +39,10 @@ type AppendInput struct {
 // Append 在同一 tx 内：锁 chain_head -> 计算 seq/prev_hash/hash -> INSERT event ->
 // UPSERT chain_head。返回入库后的行。创世约定 seq=1、prev_hash 全零（SPEC-P1-02 §8）。
 func (a *Appender) Append(ctx context.Context, tx pgx.Tx, in AppendInput) (sqlc.Event, error) {
+	if a.OnAppend != nil {
+		start := time.Now()
+		defer func() { a.OnAppend(time.Since(start)) }()
+	}
 	if a.Key == nil {
 		return sqlc.Event{}, errors.New("audit: chain key not set")
 	}
