@@ -455,18 +455,100 @@ func TestDoctorAllPass(t *testing.T) {
 			Name   string `json:"name"`
 			Status string `json:"status"`
 		} `json:"checks"`
+		Harnesses []struct {
+			Name      string `json:"name"`
+			Installed bool   `json:"installed"`
+		} `json:"harnesses"`
 	}
 	if err := json.Unmarshal([]byte(out), &doc); err != nil {
 		t.Fatal(err)
 	}
-	if !doc.OK || len(doc.Checks) != 3 {
+	if !doc.OK || len(doc.Checks) != 4 {
 		t.Fatalf("doc = %s", out)
 	}
-	want := []string{"server", "credentials", "runtime"}
+	want := []string{"server", "credentials", "runtime", "harness"}
 	for i, c := range doc.Checks {
-		if c.Name != want[i] || c.Status != "pass" {
+		if c.Name != want[i] {
 			t.Fatalf("check[%d] = %+v", i, c)
 		}
+		// harness 第四查是枚举项：本机装了 CLI 为 pass，没装为 info（不计入就绪失败）。
+		if i == 3 {
+			if c.Status != "pass" && c.Status != "info" {
+				t.Fatalf("harness check = %+v", c)
+			}
+			continue
+		}
+		if c.Status != "pass" {
+			t.Fatalf("check[%d] = %+v", i, c)
+		}
+	}
+	// 枚举恒列全部一等公民 harness（MISON-31），与安装态无关。
+	if len(doc.Harnesses) != 2 || doc.Harnesses[0].Name != "claude-code" || doc.Harnesses[1].Name != "qwen-code" {
+		t.Fatalf("harnesses = %+v", doc.Harnesses)
+	}
+}
+
+// MISON-31：doctor 第四查枚举本机 harness 探测结果——两个一等公民适配器
+// （claude-code / qwen-code）都列，注入假 CLI 时 installed/version/capabilities 齐全；
+// 无头 harness 的 steer_in_flight 必须为 false（能力协商降级口径与简报一致）。
+func TestDoctorHarnessEnumeration(t *testing.T) {
+	srv := newStub(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/healthz":
+			_, _ = io.WriteString(w, "ok")
+		case "/api/v1/auth/me":
+			httpx.WriteJSON(w, http.StatusOK, map[string]any{
+				"user": map[string]string{"id": "u1", "email": "e@x.cn"}, "workspace": "ws1", "role": "owner",
+			})
+		case "/api/v1/runtimes":
+			httpx.WriteJSON(w, http.StatusOK, map[string]any{"items": []any{
+				map[string]any{"id": "rt1", "name": "mison-mac", "status": "online"},
+			}})
+		default:
+			http.NotFound(w, r)
+		}
+	})
+	cliEnv(t, srv.URL, "tk", "ws1")
+	fake := filepath.Join(t.TempDir(), "fake-cli")
+	if err := os.WriteFile(fake, []byte("#!/bin/sh\ncase \"$1\" in\n  --version) echo 9.9.9-fake; exit 0 ;;\nesac\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("SUPERADE_CLAUDE_BIN", fake)
+	t.Setenv("SUPERADE_QWEN_BIN", fake)
+	code, out, _ := cliRun(t, "doctor")
+	if code != 0 {
+		t.Fatalf("doctor exit=%d out=%s", code, out)
+	}
+	var doc struct {
+		OK        bool `json:"ok"`
+		Harnesses []struct {
+			Name         string          `json:"name"`
+			Installed    bool            `json:"installed"`
+			Version      string          `json:"version"`
+			Capabilities map[string]bool `json:"capabilities"`
+		} `json:"harnesses"`
+	}
+	if err := json.Unmarshal([]byte(out), &doc); err != nil {
+		t.Fatal(err)
+	}
+	if !doc.OK || len(doc.Harnesses) != 2 {
+		t.Fatalf("doc = %s", out)
+	}
+	for _, h := range doc.Harnesses {
+		if !h.Installed || h.Version != "9.9.9-fake" {
+			t.Fatalf("假 CLI 应被探测为已安装: %+v", h)
+		}
+		if !h.Capabilities["resume"] || !h.Capabilities["usage_schema"] {
+			t.Fatalf("能力枚举缺失: %+v", h)
+		}
+		if h.Capabilities["steer_in_flight"] {
+			t.Fatalf("无头 harness 不得声明 steer_in_flight: %+v", h)
+		}
+	}
+	// text 模式同样列出（人读口径）。
+	code, out, _ = cliRun(t, "doctor", "--output", "text")
+	if code != 0 || !strings.Contains(out, "harness: pass") || !strings.Contains(out, "qwen-code v9.9.9-fake") {
+		t.Fatalf("text doctor = (%d) %s", code, out)
 	}
 }
 

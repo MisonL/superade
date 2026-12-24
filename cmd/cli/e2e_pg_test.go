@@ -338,13 +338,16 @@ func TestCLIIssueRunReviewEndToEnd(t *testing.T) {
 		t.Fatalf("run log payload = %s", out)
 	}
 
-	// 11) doctor 三查在真环境全过（runtime 已 online）。
+	// 11) doctor 四查在真环境全过（runtime 已 online；harness 枚举项 pass/info 均不计失败）。
 	code, out, _ = cliRun(t, "doctor")
 	if code != 0 {
 		t.Fatalf("doctor exit=%d out=%s", code, out)
 	}
 	if !strings.Contains(out, `"status": "pass"`) || strings.Contains(out, `"status": "fail"`) {
 		t.Fatalf("doctor = %s", out)
+	}
+	if !strings.Contains(out, `"name": "harness"`) || !strings.Contains(out, `"qwen-code"`) {
+		t.Fatalf("doctor 缺 harness 枚举（MISON-31）: %s", out)
 	}
 }
 

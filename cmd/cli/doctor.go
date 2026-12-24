@@ -1,17 +1,25 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"flag"
 	"io"
 	"net/http"
 	"sort"
+	"strings"
 	"time"
+
+	"github.com/superade/superade/internal/harness"
 )
 
 // MISON-15：`superade doctor` 三查——server 可达、凭据有效、runtime 在线，
 // 输出结构化结论（每项 pass/fail/skipped + 细节），任一 fail 则非 0 退出。
 // 判定依据全部走公开端点：/healthz、/api/v1/auth/me、/api/v1/runtimes。
+// MISON-31 增补第四查：本机已安装 harness 枚举——列出 StandardRegistry 全部
+// 适配器及探测结果（版本/能力/未装原因）。本机是 daemon 执行机时这项才致命，
+// 纯连远程 server 的机器没装也属正常，因此一个都没探测到时给 info（列出但未安装）
+// 而不计入 fail，不改变退出码。
 
 func cmdDoctor(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("doctor", flag.ContinueOnError)
@@ -38,14 +46,17 @@ func cmdDoctor(args []string, stdout, stderr io.Writer) int {
 	credCheck := checkCredentials(t)
 	checks = append(checks, credCheck)
 	checks = append(checks, checkRuntimeOnline(t, credCheck.Status == statusPass))
+	hCheck, harnesses := checkHarnesses()
+	checks = append(checks, hCheck)
 
 	allPass := true
 	for _, c := range checks {
-		if c.Status != statusPass {
+		// info 是纯枚举项（harness 未安装不计入就绪失败，见文件头注释）。
+		if c.Status != statusPass && c.Status != statusInfo {
 			allPass = false
 		}
 	}
-	doc := map[string]any{"ok": allPass, "server": t.Server, "checks": checks}
+	doc := map[string]any{"ok": allPass, "server": t.Server, "checks": checks, "harnesses": harnesses}
 	if t.Output == "text" {
 		for _, c := range checks {
 			line := c.Name + ": " + c.Status
@@ -72,6 +83,8 @@ const (
 	statusPass    = "pass"
 	statusFail    = "fail"
 	statusSkipped = "skipped"
+	// statusInfo 只呈现事实、不计入就绪失败（doctor 现有三查的 pass/fail/skipped 语义不变）。
+	statusInfo = "info"
 )
 
 type check struct {
@@ -189,6 +202,66 @@ func checkRuntimeOnline(t target, credOK bool) check {
 	return check{Name: "runtime", Status: statusFail,
 		Detail:  "0 online / " + itoa64(int64(len(offline))) + " offline: " + joinComma(offline),
 		Recover: "启动或恢复 daemon 进程：superade daemon start；断线后 runtime 状态由心跳刷新"}
+}
+
+// harnessView 是 doctor 第四查的结构化枚举项（MISON-31）：
+// StandardRegistry 全部一等公民适配器与各自的本机探测结果。
+type harnessView struct {
+	Name         string          `json:"name"`
+	Installed    bool            `json:"installed"`
+	Version      string          `json:"version,omitempty"`
+	Capabilities map[string]bool `json:"capabilities,omitempty"`
+	Error        string          `json:"error,omitempty"`
+}
+
+// checkHarnesses 枚举本机 harness：每个适配器跑 Detect()（LookPath + --version 探针，
+// 适配器内部各带 10s 上限）。≥1 个可用为 pass；全不可用给 info 枚举——daemon 可以在
+// 别的机器跑，纯连远程 server 的本机没装 CLI 不算故障，不计入退出码。
+func checkHarnesses() (check, []harnessView) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	reg := harness.StandardRegistry(envOr("SUPERADE_CLAUDE_BIN", ""), envOr("SUPERADE_QWEN_BIN", ""))
+	views := make([]harnessView, 0, 2)
+	var installed, missing []string
+	for _, a := range reg.OrderedAdapters() {
+		v := harnessView{Name: a.Name()}
+		caps, err := a.Detect(ctx)
+		if err != nil {
+			v.Error = truncateLine(err.Error(), 160)
+			views = append(views, v)
+			missing = append(missing, a.Name())
+			continue
+		}
+		v.Installed = true
+		v.Version = harness.VersionOf(ctx, a)
+		v.Capabilities = harness.CapsMap(caps)
+		views = append(views, v)
+		label := a.Name()
+		if v.Version != "" {
+			label += " v" + v.Version
+		}
+		installed = append(installed, label)
+	}
+	detail := "已安装: " + strings.Join(installed, ", ")
+	if len(missing) > 0 {
+		detail += " · 未安装: " + strings.Join(missing, ", ")
+	}
+	if len(installed) > 0 {
+		return check{Name: "harness", Status: statusPass, Detail: detail}, views
+	}
+	return check{Name: "harness", Status: statusInfo,
+		Detail:  "本机未探测到任何 harness CLI（daemon 连远程 server 不受影响；本机执行 run 需要至少一个）",
+		Recover: "安装 claude 或 qwen 后用 superade daemon start；非常规路径用 SUPERADE_CLAUDE_BIN / SUPERADE_QWEN_BIN 指定",
+	}, views
+}
+
+// truncateLine 压掉换行并限长（探测错误只取摘要，不进细节全文）。
+func truncateLine(s string, max int) string {
+	s = strings.ReplaceAll(strings.TrimSpace(s), "\n", " ")
+	if len(s) > max {
+		s = s[:max]
+	}
+	return s
 }
 
 func joinComma(s []string) string {
