@@ -607,7 +607,10 @@ func (s *Service) applyRunTransition(
 	}
 	// 6b) MISON-22：人答复后续跑（blocked -> queued）时把待确认项收成已答复，
 	// 续跑的 run.start 才继承得到"人已答过"。没有待确认项时不写不审计。
-	if from == domain.RunBlocked && to == domain.RunQueued {
+	// 只认 user actor：blocked -> queued 不在 domain.UserOnly 里，执行中的 agent
+	// 也能自推这条边（VerbWrite 放 agent、blocked 不占租约），不按 actor 收口就等于
+	// 让 agent 把自填的 reason 写成"人已答复"再喂回下一轮 prompt。
+	if from == domain.RunBlocked && to == domain.RunQueued && sub.ActorType == string(domain.ActorUser) {
 		if err := s.answerOpenQuestionTx(ctx, tx, q, wsID, sub, run.IssueID, run.ID, in.Reason); err != nil {
 			return transitionOutcome{}, err
 		}

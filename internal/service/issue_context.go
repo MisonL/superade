@@ -38,9 +38,9 @@ const (
 	// ctxTruncMark 是摘要里固定可见的截断标记（客户端/测试都按它断言）。
 	ctxTruncMark = "context_truncated"
 
-	// ctxMaxStateBytes 是整份 state 的字节上限。各节的条数与长度上限按
-	// "最坏情况仍留有余量"配平（约 32KB），超限对用户是 400、对服务端流程是
-	// 显式 500，不靠截断把账做平。
+	// ctxMaxStateBytes 是整份 state 的字节上限（64KB）。各节的条数与长度上限按
+	// "最坏情况仍留有余量"配平（满配约 41KB，余量由 TestContextCapsFitStateBudget 钉住），
+	// 超限对用户是 400、对服务端流程是显式 500，不靠截断把账做平。
 	ctxMaxStateBytes = 64 << 10
 )
 
@@ -100,7 +100,11 @@ type ContextAcceptance struct {
 
 // ContextRework 是一次返工要求：来源可能是评审打回，也可能是证据核验失败。
 type ContextRework struct {
-	RunID        string   `json:"run_id,omitempty"`
+	RunID string `json:"run_id,omitempty"`
+	// Attempt 是"这次返工针对的下一次尝试"序号，只用于摘要里的 [第N次] 标签：
+	// review 打回在同事务里 attempt+1，所以它就是库里的新 attempt；证据核验失败落
+	// blocked，attempt 要等人答复续跑才涨，这里记的是同一次的目标序号。两者口径一致，
+	// 但都不能当"已发生的尝试数"读——那个数权威值在 run.attempt 列与事件脊柱里。
 	Attempt      int      `json:"attempt,omitempty"`
 	Source       string   `json:"source"` // review | evidence | manual
 	Reason       string   `json:"reason"`
@@ -316,6 +320,7 @@ func parseContextState(raw []byte) (IssueContextState, error) {
 // validateContextState 校验枚举、必填与上限，并把文本收敛（trim）后就地写回。
 func validateContextState(st *IssueContextState) error {
 	st.SchemaVersion = ContextSchemaVersion
+	var seenIDs map[string]bool
 	if len(st.Decisions) > ctxMaxDecisions {
 		return ctxTooMany("decisions", ctxMaxDecisions)
 	}
@@ -449,6 +454,15 @@ func validateContextState(st *IssueContextState) error {
 		if overRunes(q.ID, ctxMaxID) {
 			return ctxTooLong("open_questions.id", ctxMaxID)
 		}
+		// id 是客户端对账"这条已答复"的句柄（服务端自己生成时带 ids.New()，天然唯一）。
+		// 重复 id 让 PATCH 的"答哪一条"无从判断，也让同一条被答复两次，故显式拒绝。
+		if seenIDs == nil {
+			seenIDs = make(map[string]bool, len(st.OpenQuestions))
+		}
+		if seenIDs[q.ID] {
+			return ctxBadField("open_questions", fmt.Sprintf("第 %d 项 id %q 与前面重复", i+1, q.ID))
+		}
+		seenIDs[q.ID] = true
 		if err := ctxCheckIDs(q.RunID); err != nil {
 			return err
 		}
@@ -621,11 +635,20 @@ type ctxBlock struct {
 // 分节按"对下一轮行为的影响"从高到低排：返工要求 > 待确认项 > 已确认决策 >
 // 已产出 > 验收判定 > 被否决方案；同一节内最新在前。超出 limit 时从尾部（最低
 // 优先级）开始省略，并显式追加 context_truncated 标记行——绝不静默丢内容。
+// limit 含标记行本身；最高优先级节即便超预算也至少交出一条内容（分节标题可让位），
+// 因为返工原因没了就等于没继承。
 func (st IssueContextState) Summary(limit int) (string, bool) {
 	if limit <= 0 {
 		limit = ContextSummaryMaxRunes
 	}
 	blocks := st.summaryBlocks()
+	// 标记行自己也在摘要里，先按最坏位数给它留位：否则声明的上限会被标记顶穿，
+	// 注入方拿到的 prompt 比预算更长（预留多算几位十进制，代价是几个字符）。
+	reserve := utf8.RuneCountInString(fmt.Sprintf(ctxTruncMarkerFmt, ctxTruncMark, limit, 1<<31)) + 1
+	budget := limit - reserve
+	if budget < 1 {
+		budget = 1
+	}
 	var kept []string
 	omitted := 0
 	used := 0
@@ -638,13 +661,40 @@ func (st IssueContextState) Summary(limit int) (string, bool) {
 		for _, l := range chunk {
 			cost += utf8.RuneCountInString(l) + 1
 		}
-		if used+cost > limit {
+		if used+cost > budget {
 			if len(kept) == 0 {
-				// 最高优先级节即便超限也必须留下（返工原因被挤掉就等于没继承）。
-				joined := strings.Join(chunk, "\n")
-				head, _ := cutRunes(joined, limit)
-				kept = append(kept, strings.Split(head, "\n")...)
-				omitted++
+				// 预算连最高优先级节都装不下：逐行铺，标题给内容让路。
+				// 早先按整节字符串腰斩，limit 略小时只剩标题加 "[re" 这类残文，
+				// 等于把返工原因挤掉了——内容与装饰并存时先保内容。
+				entries := b.lines
+				avail := budget
+				if utf8.RuneCountInString(b.title)+1+utf8.RuneCountInString(entries[0])+1 <= budget {
+					kept = append(kept, b.title)
+					avail -= utf8.RuneCountInString(b.title) + 1
+				}
+				fitted := 0
+				for _, l := range entries {
+					lc := utf8.RuneCountInString(l) + 1
+					if lc <= avail {
+						kept = append(kept, l)
+						avail -= lc
+						fitted++
+						continue
+					}
+					// 一条完整的都放不下：截第一条的开头交出去（残文比空白有用），
+					// 这条记为"部分留下"，不计入省略。
+					if fitted == 0 && avail > 0 {
+						if head, _ := cutRunes(l, avail); strings.TrimSpace(head) != "" {
+							kept = append(kept, head)
+							fitted++
+						}
+					}
+					break
+				}
+				omitted += len(entries) - fitted
+				for _, rest := range blocks[i+1:] {
+					omitted += len(rest.lines)
+				}
 				break
 			}
 			for _, rest := range blocks[i:] {
@@ -662,10 +712,14 @@ func (st IssueContextState) Summary(limit int) (string, bool) {
 	truncated := false
 	if omitted > 0 {
 		truncated = true
-		out += fmt.Sprintf("\n- %s: 摘要超过 %d 字符上限，省略了 %d 条低优先级条目", ctxTruncMark, limit, omitted)
+		out += fmt.Sprintf(ctxTruncMarkerFmt, ctxTruncMark, limit, omitted)
 	}
 	return out, truncated
 }
+
+// ctxTruncMarkerFmt 里被省掉的条目可能落在最高优先级节内（该节自身超限时按条截断），
+// 所以不写"低优先级"，只报条数——报不准的限定词比没有限定词更误导。
+const ctxTruncMarkerFmt = "\n- %s: 摘要超过 %d 字符上限，省略了 %d 条条目"
 
 func (st IssueContextState) summaryBlocks() []ctxBlock {
 	return []ctxBlock{
@@ -773,9 +827,40 @@ func ctxRejectedLines(items []ContextRejectedOpt) []string {
 	return out
 }
 
+// canonicalContext 把"没有条目"统一成 nil。encoding/json 里 nil 切片出 null、空切片出
+// []，同一份内容会因为来源不同（PATCH 传了 [] / 上一轮存了 [] / 刚 append 完又清空）
+// 序列化成不同字节，等价重放就会被判成有变化——白涨 revision、白留审计、还顺手让别的
+// 客户端 expected_revision 失效。序列化前统一一次，比较与落库用同一口径。
+func canonicalContext(st *IssueContextState) {
+	if len(st.Decisions) == 0 {
+		st.Decisions = nil
+	}
+	if len(st.Acceptance) == 0 {
+		st.Acceptance = nil
+	}
+	if len(st.Rework) == 0 {
+		st.Rework = nil
+	}
+	if len(st.Artifacts) == 0 {
+		st.Artifacts = nil
+	}
+	if len(st.RejectedOptions) == 0 {
+		st.RejectedOptions = nil
+	}
+	if len(st.OpenQuestions) == 0 {
+		st.OpenQuestions = nil
+	}
+	for i := range st.Rework {
+		if len(st.Rework[i].Requirements) == 0 {
+			st.Rework[i].Requirements = nil
+		}
+	}
+}
+
 // stateJSON 序列化状态（键序由 encoding/json 按结构体字段顺序给出，稳定可断言）。
 func stateJSON(st IssueContextState) ([]byte, error) {
 	st.SchemaVersion = ContextSchemaVersion
+	canonicalContext(&st)
 	raw, err := json.Marshal(st)
 	if err != nil {
 		return nil, err

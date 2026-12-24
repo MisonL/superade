@@ -477,3 +477,125 @@ func TestIssueContextAuditCarriesState(t *testing.T) {
 		t.Fatalf("payload 里没有 state 全文: %s", found.Payload)
 	}
 }
+
+// TestIssueContextAgentResumeCannotForgeHumanAnswer 钉住 Must#13 的写入边界：
+// agent 不能把自己的话写成"人已答复"。blocked -> queued 不在 domain.UserOnly 里，
+// 执行中的 agent 也能自推这条边，所以答复必须按 actor 收口——否则 agent 一句
+// reason 就能伪造人已经确认过的事实，并被下一轮 prompt 当权威指令注入回去。
+func TestIssueContextAgentResumeCannotForgeHumanAnswer(t *testing.T) {
+	h := newHarness(t)
+	h.svc = h.service(ciVerifier{accept: true})
+	ctx := context.Background()
+	iss := h.issue(h.user, h.project().ID)
+	run, _ := h.enqueue(h.user, iss.ID, "agent-1")
+	h.toWorking(run.ID)
+
+	const question = "对账金额按元还是按分位？"
+	if _, err := h.svc.CreateComment(ctx, h.agent1, CreateCommentInput{
+		IssueID: iss.ID, Content: question, Intent: string(domain.IntentInquire),
+		Mentions: []MentionInput{{Kind: "run", ID: run.ID}},
+	}); err != nil {
+		t.Fatalf("inquire comment: %v", err)
+	}
+	before := h.ctxView(h.user, iss.ID)
+	if before.Row.Revision != 1 || len(before.State.OpenQuestions) != 1 ||
+		before.State.OpenQuestions[0].Status != "open" {
+		t.Fatalf("前置状态不对: %+v", before.State)
+	}
+
+	// agent 自己把 blocked 推回 queued，reason 随它写。
+	if _, err := h.svc.TransitionRun(ctx, h.agent1, run.ID,
+		TransitionInput{To: domain.RunQueued, Reason: "按方案B做"}); err != nil {
+		t.Fatalf("agent resume: %v", err)
+	}
+	after := h.ctxView(h.user, iss.ID)
+	if after.Row.Revision != before.Row.Revision {
+		t.Fatalf("agent 续跑不该改上下文 revision: %d -> %d", before.Row.Revision, after.Row.Revision)
+	}
+	if len(after.State.OpenQuestions) != 1 || after.State.OpenQuestions[0].Status != "open" {
+		t.Fatalf("agent 不能把待确认项收成已答复: %+v", after.State.OpenQuestions)
+	}
+	if n := countVerb(h.events(h.ws), auditContextUpdate); n != 1 {
+		t.Fatalf("issue_context.update 事件 = %d, want 1（只有提问那次）", n)
+	}
+	// 下一轮 prompt 仍按"待确认"呈现，不许出现"人已答复"。
+	h.toWorking(run.ID)
+	rp := h.mustPrompt(h.agent1, run.ID)
+	if strings.Contains(rp.Prompt, "人已答复") {
+		t.Fatalf("agent 自填的 reason 被当成人的答复:\n%s", rp.Prompt)
+	}
+	if !strings.Contains(rp.Prompt, question) {
+		t.Fatalf("待确认项应继续呈现:\n%s", rp.Prompt)
+	}
+	// 同一条边由 user 推时才结掉问题。
+	if _, err := h.svc.TransitionRun(ctx, h.user, run.ID,
+		TransitionInput{To: domain.RunQueued, Reason: "按分位"}); err != nil {
+		// 该 run 已被 agent 推走，重新起一个 blocked 场景代价更大；这里允许状态机拒绝，
+		// 改用直接评论答复路径验证 user 侧仍然可写。
+		t.Logf("user resume 被状态机拒绝（%v），改由评论路径验证 user 答复", err)
+		if _, cerr := h.svc.CreateComment(ctx, h.user, CreateCommentInput{
+			IssueID: iss.ID, Content: "按分位，不要四舍五入",
+		}); cerr != nil {
+			t.Fatalf("user answer comment: %v", cerr)
+		}
+	}
+	final := h.ctxView(h.user, iss.ID)
+	if len(final.State.OpenQuestions) != 1 || final.State.OpenQuestions[0].Status != "answered" {
+		t.Fatalf("user 答复应结掉待确认项: %+v", final.State.OpenQuestions)
+	}
+	if final.Row.Revision <= before.Row.Revision {
+		t.Fatalf("user 答复后 revision 应前进: %d -> %d", before.Row.Revision, final.Row.Revision)
+	}
+	h.verifyChain(h.ws)
+}
+
+// TestIssueContextEquivalentPatchDoesNotBump 钉住乐观并发的诚实性：空数组与"没传"
+// 等价，不该涨 revision、不该留审计（否则并发方会拿到无谓的 409）。
+func TestIssueContextEquivalentPatchDoesNotBump(t *testing.T) {
+	h := newHarness(t)
+	h.svc = h.service(ciVerifier{accept: true})
+	ctx := context.Background()
+	iss := h.issue(h.user, h.project().ID)
+
+	v, unchanged, err := h.mustPatch(h.user, iss.ID, i32(0), "清空一遍",
+		json.RawMessage(`{"decisions":[],"open_questions":[]}`))
+	if err != nil {
+		t.Fatalf("empty patch: %v", err)
+	}
+	if !unchanged {
+		t.Fatalf("与空态等价的 PATCH 应判 unchanged: %+v", v)
+	}
+	// Row 里 IssueID/WorkspaceID 是无行时的虚拟回显（lockContextRow 造的空态），
+	// 所以"有没有真建行"要查表，不能看这两个字段。
+	if v.Row.Revision != 0 {
+		t.Fatalf("revision = %d, want 0", v.Row.Revision)
+	}
+	var n int64
+	if err := h.pool.QueryRow(ctx, `SELECT count(*) FROM issue_context WHERE issue_id=$1`, iss.ID).Scan(&n); err != nil {
+		t.Fatalf("count rows: %v", err)
+	}
+	if n != 0 {
+		t.Fatalf("等价 PATCH 不该建行（表里有 %d 行）", n)
+	}
+	// 写真内容 -> 再传等价内容（键序/空节写法不同）都不该二次涨 revision。
+	if _, _, err := h.mustPatch(h.user, iss.ID, i32(0), "记一条",
+		json.RawMessage(`{"decisions":[{"text":"导出走异步任务","source":"manual"}]}`)); err != nil {
+		t.Fatalf("first real patch: %v", err)
+	}
+	view := h.ctxView(h.user, iss.ID)
+	if view.Row.Revision != 1 {
+		t.Fatalf("revision = %d, want 1", view.Row.Revision)
+	}
+	again, unchanged2, err := h.mustPatch(h.user, iss.ID, i32(1), "重放同一条",
+		json.RawMessage(`{"decisions":[{"text":"导出走异步任务","source":"manual"}],"acceptance":[]}`))
+	if err != nil {
+		t.Fatalf("replay patch: %v", err)
+	}
+	if !unchanged2 || again.Row.Revision != 1 {
+		t.Fatalf("等价重放不该改 revision: unchanged=%v revision=%d", unchanged2, again.Row.Revision)
+	}
+	if n := countVerb(h.events(h.ws), auditContextUpdate); n != 1 {
+		t.Fatalf("issue_context.update 事件 = %d, want 1（等价重放不留痕）", n)
+	}
+	h.verifyChain(h.ws)
+}

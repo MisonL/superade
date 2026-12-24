@@ -13,6 +13,7 @@ import (
 
 	"github.com/superade/superade/internal/audit"
 	"github.com/superade/superade/internal/authz"
+	"github.com/superade/superade/internal/observability"
 	"github.com/superade/superade/internal/store/sqlc"
 	"github.com/superade/superade/internal/tenancy"
 )
@@ -29,8 +30,8 @@ type OverrideService struct {
 	q     *sqlc.Queries
 	gate  authz.Gate
 	chain *audit.Appender
-	// ctxSink 把 override 结论落到 issue_context（MISON-22）。未接线时保持原行为：
-	// 只改 run 与写审计，不因缺装配而让旁路失败。
+	// ctxSink 把 override 结论落到 issue_context（MISON-22）。未接线时不阻断旁路
+	// （override 是止损通道），但会 WARN 一条：那等于 Must#13 少一个写入方，属装配缺失。
 	ctxSink IssueContextSink
 }
 
@@ -123,12 +124,15 @@ func (o *OverrideService) HumanOverride(ctx context.Context, s authz.Subject, in
 			return err
 		}
 		// MISON-22：override 是"人已确认"的结论，与审计同事务写进 issue_context，
-		// 后续返工/续跑的 run 才继承得到这条旁路。
-		if o.ctxSink != nil {
-			if err := o.ctxSink.recordOverrideTx(ctx, tx, q, wsID, s, run.IssueID, run.ID,
-				reason, derefStr(updated.EvidenceHeadSha)); err != nil {
-				return err
-			}
+		// 后续返工/续跑的 run 才继承得到这条旁路。未接线时不阻断旁路（override 是
+		// 止损通道），但那等于 Must#13 少一个写入方，属于装配缺失——必须喊出来。
+		if o.ctxSink == nil {
+			observability.Logger(ctx).Warn("service: human_override 未接 issue_context 回写，"+
+				"这条人已确认的结论不会进入后续 run 的上下文（检查 cmd/server 的 SetIssueContextSink 装配）",
+				"run_id", run.ID, "issue_id", run.IssueID)
+		} else if err := o.ctxSink.recordOverrideTx(ctx, tx, q, wsID, s, run.IssueID, run.ID,
+			reason, derefStr(updated.EvidenceHeadSha)); err != nil {
+			return err
 		}
 		out = &OverrideResult{RunID: run.ID, VerifiedBy: derefStr(updated.EvidenceVerifiedBy), Seq: ev.Seq}
 		return nil

@@ -13,8 +13,10 @@
   `state` 是版本化 schema（`v=1`）加字段 allowlist——已确认决策 / 验收标准判定 / 被打回原因与要求 /
   已产出（PR 与 head_sha）/ 被否决方案 / 待确认项，未知字段与整段自由文本一律 400。
   PATCH 必带 `expected_revision`（乐观并发，冲突 `409 revision_conflict` 并回当前 revision）
-  与 `reason`；`revision` 单调递增，等价重放不涨版本、不留痕。写入方只有 user 与服务端流程：
-  评审打回、证据核验失败（`missing_evidence`/`evidence_unverified`）、inquire 抛出与答复、
+  与 `reason`；`revision` 单调递增，等价重放不涨版本、不留痕（空节与未传按同一份内容归一）。
+  写入方只有 user 与服务端流程：评审打回、证据核验失败（`missing_evidence`/`evidence_unverified`）、
+  inquire 抛出与答复（答复只认 user actor 的那次续跑，agent 自推 `blocked -> queued` 不算人答过；
+  同时挂着多条待确认项时不猜答复对象）、
   人工 override、PR 登记与合入，全部与事件脊柱同事务（新增审计 verb
   `issue_context.update`，payload 含整份 state，历史可由链重放）。
   注入侧：`run.prepare`/`run.start` 组装 harness prompt 时带上上下文摘要，

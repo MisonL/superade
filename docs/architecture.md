@@ -61,9 +61,17 @@ cmd/*            → internal/handler → internal/service → internal/domain
   服务端流程走 `internal/service/issue_context_state.go` 的各 `record*Tx`——评审打回、
   证据核验失败、inquire 抛出与答复、人工 override、PR 登记与合入，都在各自业务写的
   同一事务里，因此不存在"打回了但上下文没跟上"的中间态。
+- "人已答复"只认人：`blocked -> queued` 不在 `domain.UserOnly` 里（执行中的 agent 也能自推
+  这条边，且不占租约），所以续跑收口待确认项时按 `sub.ActorType == user` 过滤；否则 agent
+  一句自填 `reason` 就能伪造"人已确认"再被下一轮 prompt 当指令注入。另外同时挂着多条待确认
+  项时不猜答复对象（会把答复记到错的那条上），留成未答由人显式 PATCH 结掉。
+- 等价判定在 `stateJSON` 前归一（空节与未传同义、产出条目的 `At` 记首次登记时间），
+  否则同一内容会因 `[]`/`null` 或时间戳差异被判成变化：白涨 revision、白留审计，
+  还会让并发方的 `expected_revision` 无故失效。
 - 注入方是 `service.RunPrompt`（`run.prepare`/`run.start` 唯一的提示词组装点）：摘要按
   "对下一轮行为的影响"排序（返工要求 > 待确认项 > 决策 > 产出 > 验收 > 被否决），
-  上限 3000 字符，超限显式打 `context_truncated` 标记并随 `run.start` 回传 daemon 记日志。
+  上限 3000 字符（标记行本身算在预算内），超限显式打 `context_truncated` 标记并随
+  `run.start` 回传 daemon 记日志。预算极小时分节标题给条目让路，至少交出一条返工内容。
   读不到上下文一律让 `run.start` 失败，不静默少注入一段——那等于把 Must#13 降级成
   "看起来跑了"。
 - 私有项目沿用 MISON-14 的 `guardIssue`：非成员对 `/issues/{id}/context` 读写都按不存在处理。

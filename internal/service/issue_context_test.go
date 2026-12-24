@@ -6,6 +6,7 @@ package service
 
 import (
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 )
@@ -99,9 +100,12 @@ func TestContextSummaryPriorityAndTruncation(t *testing.T) {
 	if !strings.Contains(tight, "金额对平口径错了") || !strings.Contains(tight, "sha-abc") {
 		t.Fatalf("返工要求不应被截掉:\n%s", tight)
 	}
-	// 所有摘要结果都不得超上限太多（标记行本身有固定长度）。
-	if n := len([]rune(tight)); n > 180+len([]rune(ctxTruncMark))+40 {
-		t.Fatalf("摘要长度失控: %d", n)
+	// 标记行也算在预算内：摘要整体不得超上限（预留最坏位数的标记长度后仍应成立）。
+	if n := len([]rune(tight)); n > 180 {
+		t.Fatalf("摘要长度超上限: %d > 180\n%s", n, tight)
+	}
+	if !strings.Contains(tight, "省略了") {
+		t.Fatalf("标记里要给出被省略条数:\n%s", tight)
 	}
 }
 
@@ -185,7 +189,8 @@ func TestContextCapsFitStateBudget(t *testing.T) {
 	}
 	for i := 0; i < ctxMaxQuestions; i++ {
 		st.OpenQuestions = append(st.OpenQuestions, ContextQuestion{
-			ID: "q", Question: long(ctxMaxQuestion), Status: "answered", Answer: long(ctxMaxAnswer), RunID: "r"})
+			ID: fmt.Sprintf("q%d", i), Question: long(ctxMaxQuestion),
+			Status: "answered", Answer: long(ctxMaxAnswer), RunID: "r"})
 	}
 	if err := validateContextState(&st); err != nil {
 		t.Fatalf("填满上限的 state 应合法: %v", err)
@@ -197,5 +202,154 @@ func TestContextCapsFitStateBudget(t *testing.T) {
 	t.Logf("满配 state = %d bytes（预算 %d）", len(raw), ctxMaxStateBytes)
 	if len(raw) > ctxMaxStateBytes*3/4 {
 		t.Fatalf("满配 state %d 字节离预算 %d 太近（需留至少 1/4 余量给后续字段）", len(raw), ctxMaxStateBytes)
+	}
+}
+
+// TestContextCanonicalizesEmptySections 钉住评审修的那条：nil 切片与空切片必须
+// 序列化成同一份字节，否则 {"decisions": []} 这类等价重放会白涨 revision、白留审计，
+// 还会让别人的 expected_revision 无故失效。
+func TestContextCanonicalizesEmptySections(t *testing.T) {
+	var nilS, emptyS IssueContextState
+	if err := json.Unmarshal([]byte(`{"v":1,"decisions":[]}`), &emptyS); err != nil {
+		t.Fatal(err)
+	}
+	if emptyS.Decisions == nil || len(emptyS.Decisions) != 0 {
+		t.Fatal("前置事实不成立：encoding/json 把 [] 解成非 nil 空切片，正因如此才要显式归一")
+	}
+	jNil, err := stateJSON(nilS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	jEmpty, err := stateJSON(emptyS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(jNil) != string(jEmpty) {
+		t.Fatalf("空节未归一: nil=%s empty=%s", jNil, jEmpty)
+	}
+	if !sameContext(nilS, emptyS) {
+		t.Fatal("sameContext 必须把 [] 与 nil 视作等价")
+	}
+	// requirements 同理：返工条目带的空数组不该造成差异。
+	a := IssueContextState{Rework: []ContextRework{{Source: "review", Reason: "r"}}}
+	b := IssueContextState{Rework: []ContextRework{{Source: "review", Reason: "r", Requirements: []string{}}}}
+	if !sameContext(a, b) {
+		t.Fatal("空 requirements 不该算变化")
+	}
+}
+
+// TestContextArtifactReplayKeepsFirstTimestamp 钉住 human_override 重放的幂等：
+// 同一件产出再记一次（只有时间戳不同）不得改动 state，否则等价重放会涨 revision。
+func TestContextArtifactReplayKeepsFirstTimestamp(t *testing.T) {
+	var st IssueContextState
+	base := ContextArtifact{Kind: "commit", HeadSHA: "sha-1", State: "verified", RunID: "run-1", At: "2026-12-24T00:00:00Z"}
+	ctxAddArtifact(&st, base)
+	before, err := stateJSON(st)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctxAddArtifact(&st, ContextArtifact{Kind: "commit", HeadSHA: "sha-1", State: "verified", RunID: "run-1", At: "2026-12-25T09:00:00Z"})
+	after, err := stateJSON(st)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(before) != string(after) {
+		t.Fatalf("重放不该改变状态: before=%s after=%s", before, after)
+	}
+	if len(st.Artifacts) != 1 || st.Artifacts[0].At != "2026-12-24T00:00:00Z" {
+		t.Fatalf("At 应保持首次登记时间: %+v", st.Artifacts)
+	}
+	// 实质变化（head_sha/state）仍要落进去。
+	ctxAddArtifact(&st, ContextArtifact{Kind: "commit", HeadSHA: "sha-1", State: "merged", RunID: "run-1", At: "2026-12-25T10:00:00Z"})
+	if len(st.Artifacts) != 1 || st.Artifacts[0].State != "merged" {
+		t.Fatalf("state 变化必须归并更新同一条: %+v", st.Artifacts)
+	}
+	if st.Artifacts[0].At != "2026-12-24T00:00:00Z" {
+		t.Fatalf("归并更新不该改写首次时间: %+v", st.Artifacts[0])
+	}
+}
+
+// TestContextAnswerRequiresSoleOpenQuestion 钉住"别猜答复对象"：同时挂着两条待确认项时，
+// 一条评论不该被当成其中某条的权威答复（会把答复记到错的那条上，再注入成"人已答复"）。
+func TestContextAnswerRequiresSoleOpenQuestion(t *testing.T) {
+	st := newContextState()
+	ctxAddQuestion(&st, ContextQuestion{ID: "q1", Question: "按元还是分？", RunID: "run-1", Status: "open"})
+	ctxAddQuestion(&st, ContextQuestion{ID: "q2", Question: "要不要跨年？", RunID: "run-1", Status: "open"})
+	ctxAnswerQuestion(&st, "run-1", "按分位", "2026-12-24T00:00:00Z")
+	for _, q := range st.OpenQuestions {
+		if q.Status != "open" {
+			t.Fatalf("两条待确认时不许猜答复对象: %+v", st.OpenQuestions)
+		}
+	}
+	// 收敛到一条后才落答案。
+	st.OpenQuestions[1].Status = "answered"
+	st.OpenQuestions[1].Answer = "不要"
+	ctxAnswerQuestion(&st, "run-1", "按分位", "2026-12-24T00:01:00Z")
+	if st.OpenQuestions[0].Status != "answered" || st.OpenQuestions[0].Answer != "按分位" {
+		t.Fatalf("只剩一条时应落答案: %+v", st.OpenQuestions)
+	}
+	// 全已答时不动（调用方据此跳过写入与审计）。
+	before := st
+	ctxAnswerQuestion(&st, "run-1", "再说一遍", "2026-12-24T00:02:00Z")
+	if !sameContext(before, st) {
+		t.Fatal("没有待确认项时不该改动状态")
+	}
+}
+
+// TestContextQuestionIDUnique 钉住 id 唯一：id 是客户端对账"这条已答复"的句柄，
+// 重复会让"答哪一条"无从判断。
+func TestContextQuestionIDUnique(t *testing.T) {
+	st := newContextState()
+	st.OpenQuestions = []ContextQuestion{
+		{ID: "q1", Question: "A?", Status: "open"},
+		{ID: "q1", Question: "B?", Status: "open"},
+	}
+	if err := validateContextState(&st); err == nil {
+		t.Fatal("重复 id 必须显式拒绝")
+	} else if !strings.Contains(err.Error(), "重复") {
+		t.Fatalf("报错口径不对: %v", err)
+	}
+	st.OpenQuestions[1].ID = "q2"
+	if err := validateContextState(&st); err != nil {
+		t.Fatalf("唯一 id 应合法: %v", err)
+	}
+}
+
+// TestContextSummaryRespectsLimit 钉住摘要（含截断标记行）整体不超上限，
+// 且被截掉的条目数按实际条数报，不是固定 1 条。
+func TestContextSummaryRespectsLimit(t *testing.T) {
+	var st IssueContextState
+	for i := 0; i < ctxMaxDecisions; i++ {
+		ctxAddDecision(&st, ContextDecision{
+			Text:   fmt.Sprintf("决策 %d：%s", i, strings.Repeat("内", ctxMaxDecisionText-12)),
+			Source: "manual", At: "2026-12-24T00:00:00Z"})
+	}
+	ctxAddRework(&st, ContextRework{Source: "review", Reason: "口径不对", RunID: "run-1"})
+	for _, limit := range []int{80, 160, 400, 900} {
+		out, truncated := st.Summary(limit)
+		if n := len([]rune(out)); n > limit {
+			t.Fatalf("limit=%d 摘要超上限: %d\n%s", limit, n, out)
+		}
+		if !truncated {
+			t.Fatalf("limit=%d 必然截断", limit)
+		}
+		if !strings.Contains(out, ctxTruncMark) {
+			t.Fatalf("截断必须留显式标记:\n%s", out)
+		}
+		// 预算再小也要交出内容，不能只剩一行标题（标题是装饰，让位给条目）。
+		lines := strings.Split(out, "\n")
+		if len(lines) < 2 || strings.TrimSpace(lines[1]) == "" {
+			t.Fatalf("limit=%d 时第一条返工要求没有任何内容留下:\n%s", limit, out)
+		}
+		// 装得下首条时（160 起），返工原因必须完整可见。
+		if limit >= 160 && !strings.Contains(out, "口径不对") {
+			t.Fatalf("limit=%d 返工原因不许被挤掉:\n%s", limit, out)
+		}
+	}
+	// 单节自身超限时，报的省略条数要接近真实（早先固定写 1 条）。
+	out, _ := st.Summary(160)
+	if !strings.Contains(out, fmt.Sprintf("省略了 %d 条", ctxMaxDecisions)) &&
+		!strings.Contains(out, fmt.Sprintf("省略了 %d 条", ctxMaxDecisions-1)) {
+		t.Fatalf("省略条数不对（应接近 %d）:\n%s", ctxMaxDecisions, out)
 	}
 }

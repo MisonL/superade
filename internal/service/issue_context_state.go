@@ -263,14 +263,13 @@ func (s *Service) writeContextTx(
 			UpdatedByType: &actorType, UpdatedBy: &actorID,
 		})
 		if errors.Is(cerr, pgx.ErrNoRows) {
-			// 并发下别的写者刚建了行（同 ws 已被链头锁串行，这里只兜底）：重读后走 CAS。
-			again, aerr := q.GetIssueContextForUpdate(ctx, sqlc.GetIssueContextForUpdateParams{
-				WorkspaceID: wsID, IssueID: issueID,
-			})
-			if aerr != nil {
-				return sqlc.IssueContext{}, newError(httpStatusInternal, "get_issue_context", aerr.Error())
-			}
-			cur = contextLoaded{Row: again, Exists: true}
+			// 同 ws 的写者在链头锁下已被串行，真走到这里说明串行前提被破坏（例如以后
+			// 有人用不走 wsTx 的普通事务写上下文）。此时不能"重读后覆盖"：next 是按
+			// 空态算出来的，覆盖会把并发写者的决策整段吞掉，而且 PATCH 的
+			// expected_revision 已在上面比过虚拟行（0），会拿 200 冒充成功。
+			// 显式冲突让调用方重读重试——丢更新比多一次重试贵得多。
+			return sqlc.IssueContext{}, errConflict("revision_conflict", "issue_context 建行竞争，请重读后重试").
+				withDetails("reason_code", "context_create_race", "issue_id", issueID)
 		} else if cerr != nil {
 			return sqlc.IssueContext{}, newError(httpStatusInternal, "create_issue_context", cerr.Error())
 		} else {
@@ -384,8 +383,10 @@ func ctxAddRework(st *IssueContextState, rw ContextRework) {
 	st.Rework = append(st.Rework, rw)
 }
 
-// ctxAddArtifact 记/更新一件产出。PR 按 (kind=pr, number) 归并：head_sha 随推送变化
-// 时更新同一条，而不是把历史堆成一串；commit 按 head_sha 归并。
+// ctxAddArtifact 记/更新一件产出。归并键含 run_id：PR 按 (run_id, kind=pr, number)、
+// commit 按 (run_id, kind=commit, head_sha)，head_sha 随推送变化时更新同一条而不是把
+// 历史堆成一串。run_id 进键是有意的——RegisterPR 已禁止同一 PR number 挂在两个 run 下
+// （pr_taken），真出现跨 run 同号时宁可各留一条，也不让别人的产出被后写的覆盖掉。
 func ctxAddArtifact(st *IssueContextState, ar ContextArtifact) {
 	for i, old := range st.Artifacts {
 		same := old.Kind == ar.Kind && old.RunID == ar.RunID &&
@@ -406,9 +407,8 @@ func ctxAddArtifact(st *IssueContextState, ar ContextArtifact) {
 		if ar.Note != "" {
 			st.Artifacts[i].Note = ar.Note
 		}
-		if ar.At != "" {
-			st.Artifacts[i].At = ar.At
-		}
+		// At 是"这条产出第一次登记的时间"，重放不改：只换时间戳会让 sameContext 判成
+		// 有变化，等价重放白涨一次 revision、白留一条审计（human_override 可重放）。
 		return
 	}
 	st.Artifacts = append(st.Artifacts, ar)
@@ -425,7 +425,26 @@ func ctxAddQuestion(st *IssueContextState, qu ContextQuestion) {
 }
 
 // ctxAnswerQuestion 答复最近一条待确认项（runID 非空时只答该 run 抛出的问题）。
+// ctxAnswerQuestion 把待确认项收成已答复。只在"恰好一条候选还开着"时落答案：
+// 同时挂着多条时按最新一条猜，会把对 Q1 的答复记到 Q2 头上、并把 Q1 留在未答状态，
+// 下一轮 prompt 又把它当"人已答复"的权威事实注入（比漏答更糟）。留成未答是诚实的：
+// 摘要仍显示待确认项，人可以用 PATCH 显式结掉，或把问题数收敛到一条。
+// 没有候选（含 run 全部已答）时不动，调用方据此跳过写入与审计。
 func ctxAnswerQuestion(st *IssueContextState, runID, answer, at string) {
+	candidates := 0
+	for i := range st.OpenQuestions {
+		q := &st.OpenQuestions[i]
+		if q.Status != "open" {
+			continue
+		}
+		if runID != "" && q.RunID != "" && q.RunID != runID {
+			continue
+		}
+		candidates++
+	}
+	if candidates != 1 {
+		return
+	}
 	for i := len(st.OpenQuestions) - 1; i >= 0; i-- {
 		q := &st.OpenQuestions[i]
 		if q.Status != "open" {
