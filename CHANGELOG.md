@@ -8,7 +8,6 @@
 
 ### Added
 
-<<<<<<< HEAD
 - **软性预算告警与按人成本归因**（MISON-18，M5-C，SPEC-P1-03 §1 budget/usage、SPEC-P1-01 §6）：
   预算是治理信号不是门禁——超限只写台账与通知，run 照常排队、上报、走状态机，
   全链路没有任何读路径把预算当拦截条件。
@@ -34,8 +33,6 @@
   Web 端：成本页顶部预算面板——每条预算一个进度条（当期已用/上限 + 百分比）、
   正常/预警/超限三态标记、停用与未知价注记；归因维度加"按人"；收件箱补两类预算
   通知的标签与静音开关。
-
-=======
 - **模型供应商与价目 CRUD（BYO）+ run 成本核验对账**（MISON-23，P1a Must#4）：接线 0001 建好但
   零引用的 `model_provider` / `model_price`。`GET|POST|PUT|DELETE /api/v1/model-providers`
   与 `GET|POST /api/v1/model-prices`（另有 `GET /model-prices/{id}`、
@@ -59,7 +56,6 @@
   `run_usage` 补 `cache_read_tok`/`provider_id` 两列（此前 cache_read 上报了却从未落库）；
   `run.usage` 协议新增可选 `cost_microusd`/`provider_id` 字段供 daemon 上报折算值对账，
   旧 daemon 不上报时服务端重算值即权威成本。聚合展示由 MISON-18 消费本表列组。
->>>>>>> origin/main
 - **通知与收件箱**（MISON-17，SPEC-P1-01 §4-11 Should、ADR-017 简报透明化）：
   事件驱动站内通知接线 0001 建好但零引用的 `notification`/`user_notify_pref` 表——
   run 进待评审（`review`）、评审打回（`rejected`）、运行阻塞（`blocked`，含证据门拒绝与
