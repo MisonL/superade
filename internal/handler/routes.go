@@ -24,7 +24,9 @@ type Deps struct {
 	Override *service.OverrideService
 	// Domain 是 MISON-8 的 issue/run 领域服务；为空则不挂领域路由（只跑 M4-C）。
 	Domain *service.Service
-	Log    *log.Logger
+	// Hub 是 daemon WS 连接表（MISON-10）；为空则 /api/v1/daemon/ws 不挂载。
+	Hub *DaemonHub
+	Log *log.Logger
 }
 
 // Handler 承载 M4-C 的全部端点。
@@ -34,6 +36,7 @@ type Handler struct {
 	gate     authz.Gate
 	override *service.OverrideService
 	domain   *service.Service
+	hub      *DaemonHub
 	log      *log.Logger
 	// 认证端点限流（AGENTS：登录/引导要限流防撞库）。
 	authLimiter *httpx.Limiter
@@ -49,7 +52,7 @@ func New(d Deps) (*Handler, error) {
 	}
 	return &Handler{
 		id: d.Identity, iss: d.Issuer, gate: d.Gate, override: d.Override,
-		domain: d.Domain, log: lg, authLimiter: httpx.NewLimiter(10, 20),
+		domain: d.Domain, hub: d.Hub, log: lg, authLimiter: httpx.NewLimiter(10, 20),
 	}, nil
 }
 
