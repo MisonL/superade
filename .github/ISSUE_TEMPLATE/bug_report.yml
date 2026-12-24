@@ -1,0 +1,27 @@
+name: Bug 报告
+description: 行为与预期不符
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: 现象与预期
+      description: 实际发生了什么，你期望什么
+    validations: { required: true }
+  - type: textarea
+    id: repro
+    attributes:
+      label: 复现步骤
+      description: 最小步骤；涉及 run/issue 时提供脱敏后的状态或 API 响应
+    validations: { required: true }
+  - type: input
+    id: version
+    attributes:
+      label: 版本
+      description: "`superade version` 或 `superade version -json` 的输出"
+    validations: { required: true }
+  - type: textarea
+    id: env
+    attributes:
+      label: 环境
+      description: OS / 数据库版本 / 是否使用 BYO 模型等
