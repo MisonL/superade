@@ -148,7 +148,12 @@ type Querier interface {
 	ListCommentsByIssue(ctx context.Context, arg ListCommentsByIssueParams) ([]Comment, error)
 	// 看板三视图与成本归因（MISON-12 / SPEC-P1-01 §4-11）：只读聚合，一律 workspace 过滤。
 	// 看板最小集 = 在跑（含排队/挂起）、待评审、阻塞，按人·agent 归组；成本来自 run_usage。
-	ListDashboardRuns(ctx context.Context, workspaceID string) ([]ListDashboardRunsRow, error)
+	// MISON-29（SPEC-P1-01 §4-1）：私有项目的 issue/run 计数与项目名不得经看板/成本页
+	// 泄露给非成员——四个查询统一挂与 ListIssues 相同的可见性谓词：admin_bypass
+	// （workspace owner/admin，服务层回填）放行全部；issue 未挂项目、项目未解析
+	// （悬挂引用）或非私有放行；私有项目要求 project_member 命中调用者。软删的
+	// 私有项目保持私有约束（与 guardIssue 链同口径）。
+	ListDashboardRuns(ctx context.Context, arg ListDashboardRunsParams) ([]ListDashboardRunsRow, error)
 	ListIntegrationsByProvider(ctx context.Context, provider string) ([]Integration, error)
 	ListIssueStatuses(ctx context.Context, workspaceID string) ([]IssueStatus, error)
 	// 可见性收紧（MISON-14）：挂在私有项目下、调用者既非 project_member 又非
@@ -236,6 +241,8 @@ type Querier interface {
 	// daemon 注册（WS hello）：按 (workspace_id, name) 幂等 upsert，capabilities 存自报能力。
 	// id 只在首次插入使用，重连换 id 不重建行（租约/runtime_secret 挂在旧 id 上）。
 	UpsertRuntime(ctx context.Context, arg UpsertRuntimeParams) (Runtime, error)
+	// issue 联表不带 deleted_at 过滤：软删 issue 的历史用量仍计入 agent 归因
+	// （MISON-12 现状），但其私有项目归属对非成员不可见（谓词照常收紧）。
 	UsageByAgent(ctx context.Context, arg UsageByAgentParams) ([]UsageByAgentRow, error)
 	UsageByIssue(ctx context.Context, arg UsageByIssueParams) ([]UsageByIssueRow, error)
 	UsageByProject(ctx context.Context, arg UsageByProjectParams) ([]UsageByProjectRow, error)
