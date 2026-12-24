@@ -25,13 +25,24 @@ SELECT * FROM issue
 WHERE workspace_id = $1 AND number = $2 AND deleted_at IS NULL;
 
 -- name: ListIssues :many
-SELECT * FROM issue
-WHERE workspace_id = $1
-  AND deleted_at IS NULL
-  AND (sqlc.narg('project_id')::text IS NULL OR project_id = sqlc.narg('project_id'))
-  AND (sqlc.narg('status')::text IS NULL OR status = sqlc.narg('status'))
-  AND (sqlc.narg('assignee_id')::text IS NULL OR assignee_id = sqlc.narg('assignee_id'))
-ORDER BY number DESC
+-- 可见性收紧（MISON-14）：挂在私有项目下、调用者既非 project_member 又非
+-- workspace owner/admin（admin_bypass）的 issue 不出现在列表里。
+SELECT i.* FROM issue i
+WHERE i.workspace_id = $1
+  AND i.deleted_at IS NULL
+  AND (sqlc.narg('project_id')::text IS NULL OR i.project_id = sqlc.narg('project_id'))
+  AND (sqlc.narg('status')::text IS NULL OR i.status = sqlc.narg('status'))
+  AND (sqlc.narg('assignee_id')::text IS NULL OR i.assignee_id = sqlc.narg('assignee_id'))
+  AND (i.project_id IS NULL
+       OR sqlc.narg('admin_bypass')::bool IS TRUE
+       OR NOT EXISTS (SELECT 1 FROM project p
+                      WHERE p.workspace_id = i.workspace_id AND p.id = i.project_id
+                        AND p.visibility = 'private')
+       OR EXISTS (SELECT 1 FROM project_member pm
+                  WHERE pm.workspace_id = i.workspace_id AND pm.project_id = i.project_id
+                    AND pm.member_type = sqlc.narg('viewer_type')::text
+                    AND pm.member_id = sqlc.narg('viewer_id')::text))
+ORDER BY i.number DESC
 LIMIT $2 OFFSET $3;
 
 -- name: UpdateIssue :one

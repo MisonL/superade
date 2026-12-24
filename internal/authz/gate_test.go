@@ -45,11 +45,23 @@ func mustDeny(t *testing.T, g Gate, s Subject, a Action) {
 // 验收点：agent token 调 done/merge/review 必须 403（SPEC-P1-03 §1 端点级鉴权）。
 func TestAgentDeniedTerminalVerbs(t *testing.T) {
 	g := RBAC{}
-	for _, v := range []string{VerbDone, VerbMerge, VerbReview, VerbOverride, VerbInvite, VerbDelete, VerbAgentToken, VerbRoleManage} {
+	for _, v := range []string{VerbDone, VerbMerge, VerbReview, VerbOverride, VerbInvite, VerbDelete, VerbAgentToken, VerbRoleManage, VerbProjectMember, VerbProjectRepo} {
 		mustDeny(t, g, agentSub(), act(v))
 	}
 	mustAllow(t, g, agentSub(), act(VerbWrite))
 	mustAllow(t, g, agentSub(), act(VerbRead))
+}
+
+// MISON-14：项目成员/仓库管理仅 workspace owner/admin（user-only）。
+func TestProjectManagementGate(t *testing.T) {
+	g := RBAC{}
+	for _, v := range []string{VerbProjectMember, VerbProjectRepo} {
+		mustAllow(t, g, userSub("owner"), act(v))
+		mustAllow(t, g, userSub("admin"), act(v))
+		mustDeny(t, g, userSub("member"), act(v))
+		mustDeny(t, g, userSub("readonly"), act(v))
+		mustDeny(t, g, agentSub(), act(v))
+	}
 }
 
 // 人类成员可 done/merge/review（M1 不变量：仅经人推进到终态）。

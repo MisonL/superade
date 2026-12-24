@@ -24,10 +24,12 @@ type Querier interface {
 	// daemon 注册时把 agent 绑到它所在的 runtime：offer 查询按 agent.runtime_id 派发。
 	// runtime_id 传 NULL 表示解绑（daemon 下线或 agent 迁走）。
 	BindAgentRuntime(ctx context.Context, arg BindAgentRuntimeParams) (Agent, error)
+	BindProjectRepo(ctx context.Context, arg BindProjectRepoParams) (ProjectRepo, error)
 	CanonicalJSON(ctx context.Context, dollar_1 []byte) (string, error)
 	// 不变量：同 agent 同 issue 串行。入队前检查是否已有未终态 run。
 	CountActiveRunsByAgentIssue(ctx context.Context, arg CountActiveRunsByAgentIssueParams) (int64, error)
 	CountOwners(ctx context.Context, workspaceID string) (int64, error)
+	CountProjectRepos(ctx context.Context, arg CountProjectReposParams) (int64, error)
 	// steer 额度：每 run 每来源<=5、全 agent<=20（SPEC-P1-03 §7）。authorType 传 NULL 表示统计全部来源。
 	CountSteerOutcomes(ctx context.Context, arg CountSteerOutcomesParams) (int64, error)
 	CountUnitsByRun(ctx context.Context, arg CountUnitsByRunParams) (int64, error)
@@ -66,9 +68,12 @@ type Querier interface {
 	// ---------------------------------------------------------------- workspace_unit
 	CreateWorkspaceUnit(ctx context.Context, arg CreateWorkspaceUnitParams) (WorkspaceUnit, error)
 	DeleteMembership(ctx context.Context, arg DeleteMembershipParams) (string, error)
+	DeleteProjectMember(ctx context.Context, arg DeleteProjectMemberParams) error
 	// 事件脊柱（SPEC-P1-02 §8 / SPEC-P1-03 §6）：链头串行 + append-only 事件。
 	// 创世：无链头时建 last_seq=0 / last_hash=32 字节全零；已有链头不覆盖（0 行返回）。
 	EnsureChainHead(ctx context.Context, arg EnsureChainHeadParams) (ChainHead, error)
+	ExistsProjectMember(ctx context.Context, arg ExistsProjectMemberParams) (bool, error)
+	ExistsProjectRepo(ctx context.Context, arg ExistsProjectRepoParams) (bool, error)
 	// 租约过期回收：返回需要按状态机回收的 run（Claimed/Preparing → Queued，Working → Orphaned）。
 	ExpireLeases(ctx context.Context, arg ExpireLeasesParams) ([]ExpireLeasesRow, error)
 	GetActiveRunByAgentIssue(ctx context.Context, arg GetActiveRunByAgentIssueParams) (Run, error)
@@ -100,7 +105,17 @@ type Querier interface {
 	GetPasswordCredential(ctx context.Context, userID string) (Credential, error)
 	GetPendingClaim(ctx context.Context, arg GetPendingClaimParams) (PendingClaim, error)
 	GetProject(ctx context.Context, arg GetProjectParams) (Project, error)
+	// 私有项目 RBAC（MISON-14）：project_member / project_repo 的读写与可见性判定。
+	// 约定（SPEC-P1-02 §1/§3、ADR-014 §2）：
+	//   - private 项目仅 project_member（member_type/member_id 匹配调用者）可读；
+	//   - workspace owner/admin 是治理例外，服务层回填 admin_bypass 后不再受限；
+	//   - repo 绑定是 (project_id, repo_id) 主键：绑定/解绑天然幂等。
+	// 可见性判定专用：软删的私有项目仍对其 issue/run 保持 private 约束，
+	// 避免"删项目"把历史数据反向暴露给非成员。
+	GetProjectAnyState(ctx context.Context, arg GetProjectAnyStateParams) (Project, error)
 	GetProjectBySlug(ctx context.Context, arg GetProjectBySlugParams) (Project, error)
+	GetProjectMember(ctx context.Context, arg GetProjectMemberParams) (ProjectMember, error)
+	GetProjectRepo(ctx context.Context, arg GetProjectRepoParams) (ProjectRepo, error)
 	// ---------------------------------------------------------------- repo / pr_ref
 	GetRepo(ctx context.Context, arg GetRepoParams) (Repo, error)
 	GetRepoByExternal(ctx context.Context, arg GetRepoByExternalParams) (Repo, error)
@@ -136,6 +151,8 @@ type Querier interface {
 	ListDashboardRuns(ctx context.Context, workspaceID string) ([]ListDashboardRunsRow, error)
 	ListIntegrationsByProvider(ctx context.Context, provider string) ([]Integration, error)
 	ListIssueStatuses(ctx context.Context, workspaceID string) ([]IssueStatus, error)
+	// 可见性收紧（MISON-14）：挂在私有项目下、调用者既非 project_member 又非
+	// workspace owner/admin（admin_bypass）的 issue 不出现在列表里。
 	ListIssues(ctx context.Context, arg ListIssuesParams) ([]Issue, error)
 	ListMembershipsByUser(ctx context.Context, userID string) ([]Membership, error)
 	ListMembershipsByWorkspace(ctx context.Context, workspaceID string) ([]Membership, error)
@@ -143,6 +160,10 @@ type Querier interface {
 	ListOfferableRuns(ctx context.Context, arg ListOfferableRunsParams) ([]Run, error)
 	ListPRRefsByRun(ctx context.Context, arg ListPRRefsByRunParams) ([]PrRef, error)
 	ListPendingInvitations(ctx context.Context, workspaceID string) ([]Invitation, error)
+	ListProjectMembers(ctx context.Context, arg ListProjectMembersParams) ([]ProjectMember, error)
+	ListProjectRepos(ctx context.Context, arg ListProjectReposParams) ([]Repo, error)
+	// 可见性收紧（MISON-14）：private 项目只对 project_member 与 admin_bypass
+	// （workspace owner/admin，服务层回填）可见；viewer_* 传调用者身份。
 	ListProjects(ctx context.Context, arg ListProjectsParams) ([]Project, error)
 	ListReachPoliciesByAgent(ctx context.Context, arg ListReachPoliciesByAgentParams) ([]AgentReachPolicy, error)
 	ListRepos(ctx context.Context, arg ListReposParams) ([]Repo, error)
@@ -150,6 +171,9 @@ type Querier interface {
 	// 带 workspace 过滤：run_event 本身不带 workspace_id，靠 join run 守住租户边界。
 	// daemon 与 server 各有一条 seq 链（见 0004），转录按落库时间合并。
 	ListRunEvents(ctx context.Context, arg ListRunEventsParams) ([]RunEvent, error)
+	// 可见性收紧（MISON-14）：run 的 issue 挂在私有项目下时，仅
+	// admin_bypass（workspace owner/admin）、project_member、以及 run 自己的执行
+	// agent（agent_self_id）可见；其余调用者按不存在处理。
 	ListRuns(ctx context.Context, arg ListRunsParams) ([]Run, error)
 	ListRunsByIssue(ctx context.Context, arg ListRunsByIssueParams) ([]Run, error)
 	ListRunsByIssueForUpdate(ctx context.Context, arg ListRunsByIssueForUpdateParams) ([]Run, error)
@@ -192,6 +216,7 @@ type Querier interface {
 	TouchRuntimeHeartbeat(ctx context.Context, arg TouchRuntimeHeartbeatParams) (Runtime, error)
 	// 状态机落库：WHERE 带旧状态，0 行返回即迁移未成立（并发/非法）。
 	TransitionRunState(ctx context.Context, arg TransitionRunStateParams) (Run, error)
+	UnbindProjectRepo(ctx context.Context, arg UnbindProjectRepoParams) error
 	UpdateCommentContent(ctx context.Context, arg UpdateCommentContentParams) (Comment, error)
 	UpdateInvitationStatus(ctx context.Context, arg UpdateInvitationStatusParams) (Invitation, error)
 	UpdateIssue(ctx context.Context, arg UpdateIssueParams) (Issue, error)
@@ -206,6 +231,7 @@ type Querier interface {
 	UpdateWorkspace(ctx context.Context, arg UpdateWorkspaceParams) (Workspace, error)
 	UpsertChainHead(ctx context.Context, arg UpsertChainHeadParams) (ChainHead, error)
 	UpsertMembership(ctx context.Context, arg UpsertMembershipParams) (Membership, error)
+	UpsertProjectMember(ctx context.Context, arg UpsertProjectMemberParams) (ProjectMember, error)
 	UpsertRepoWebhook(ctx context.Context, arg UpsertRepoWebhookParams) (RepoWebhook, error)
 	// daemon 注册（WS hello）：按 (workspace_id, name) 幂等 upsert，capabilities 存自报能力。
 	// id 只在首次插入使用，重连换 id 不重建行（租约/runtime_secret 挂在旧 id 上）。

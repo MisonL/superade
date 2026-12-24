@@ -23,6 +23,8 @@ const (
 	VerbOverride        = "override"
 	VerbAgentToken      = "agent.token_issue"
 	VerbInvoke          = "invoke"
+	VerbProjectMember   = "project.member_manage"
+	VerbProjectRepo     = "project.repo_manage"
 )
 
 // rolesFor 是 verb -> 允许的 membership 角色。
@@ -43,6 +45,9 @@ var rolesFor = map[string]map[string]bool{
 	VerbOverride:        {"owner": true, "admin": true},
 	VerbAgentToken:      {"owner": true, "admin": true},
 	VerbInvoke:          {"owner": true, "admin": true, "member": true},
+	// MISON-14：私有项目成员/仓库管理仅 workspace owner/admin（SPEC-P1-01 §4-1）。
+	VerbProjectMember: {"owner": true, "admin": true},
+	VerbProjectRepo:   {"owner": true, "admin": true},
 }
 
 // actorsFor 是 verb -> 允许的 actor 类型。缺省 = user/agent/system 均可（角色表继续收紧）。
@@ -57,6 +62,8 @@ var actorsFor = map[string]map[string]bool{
 	VerbWorkspaceCreate: {"user": true},
 	VerbDelete:          {"user": true},
 	VerbAgentToken:      {"user": true},
+	VerbProjectMember:   {"user": true},
+	VerbProjectRepo:     {"user": true},
 }
 
 // RBAC 是 M1 最小权限矩阵的 Gate 实现（ADR-014 §2：判定收口单一入口）。

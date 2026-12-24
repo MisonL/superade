@@ -247,6 +247,10 @@ func (s *Service) enqueueRunTx(
 	if existing, err := q.GetRunByIdempotencyKey(ctx, sqlc.GetRunByIdempotencyKeyParams{
 		WorkspaceID: wsID, IdempotencyKey: key,
 	}); err == nil {
+		// 重放也要过可见性（MISON-14）：拿别人的 run 的幂等键探不到内容。
+		if err := guardRun(ctx, q, wsID, sub, existing); err != nil {
+			return sqlc.Run{}, false, err
+		}
 		return existing, true, nil // 幂等重放：不产生新的业务写与审计
 	} else if !errors.Is(err, pgx.ErrNoRows) {
 		return sqlc.Run{}, false, newError(httpStatusInternal, "get_run_by_key", err.Error())
@@ -258,6 +262,10 @@ func (s *Service) enqueueRunTx(
 			return sqlc.Run{}, false, errNotFound("issue", in.IssueID)
 		}
 		return sqlc.Run{}, false, newError(httpStatusInternal, "get_issue", err.Error())
+	}
+	// MISON-14：入队要求调用者读得到该 issue（私有项目对非成员不可见）。
+	if err := guardIssue(ctx, q, wsID, sub, iss); err != nil {
+		return sqlc.Run{}, false, err
 	}
 	ag, err := q.GetAgent(ctx, sqlc.GetAgentParams{WorkspaceID: wsID, ID: in.AgentID})
 	if err != nil {
@@ -405,6 +413,10 @@ func (s *Service) transitionRunTx(
 			return transitionOutcome{}, errNotFound("run", runID)
 		}
 		return transitionOutcome{}, newError(httpStatusInternal, "get_run", err.Error())
+	}
+	// MISON-14：迁移入口同样走 run 可见性链（执行 agent 本人豁免，见 guardRun）。
+	if err := guardRun(ctx, q, wsID, sub, run); err != nil {
+		return transitionOutcome{}, err
 	}
 	return s.applyRunTransition(ctx, tx, q, wsID, sub, run, in)
 }
@@ -636,6 +648,9 @@ func (s *Service) CancelRun(ctx context.Context, sub authz.Subject, runID, reaso
 			}
 			return newError(httpStatusInternal, "get_run", err.Error())
 		}
+		if err := guardRun(ctx, q, wsID, sub, run); err != nil {
+			return err
+		}
 		switch run.State {
 		case domain.RunCancelled, domain.RunCancelling:
 			out = run // 幂等：取消是意图，不重复落库
@@ -702,6 +717,9 @@ func (s *Service) ReviewRun(ctx context.Context, sub authz.Subject, runID string
 				return errNotFound("run", runID)
 			}
 			return newError(httpStatusInternal, "get_run", err.Error())
+		}
+		if err := guardRun(ctx, q, wsID, sub, run); err != nil {
+			return err
 		}
 		if run.State != domain.RunReview {
 			return errConflict("not_in_review", "只有待评审的 run 可以做评审决策").

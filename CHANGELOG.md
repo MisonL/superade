@@ -8,6 +8,15 @@
 
 ### Added
 
+- **私有项目 RBAC 完整**（MISON-14）：`GET|POST|DELETE /projects/{id}/members`
+  （成员增删列，仅 workspace owner/admin 可写；建项目者自动入表为 owner 成员）、
+  `GET|POST|DELETE /projects/{id}/repos`（仓库绑定/解绑，幂等）。
+  `visibility=private` 收紧：非 project_member 对项目及其 issue/run/评论一律按
+  不存在处理（同形 404，不泄露存在性）；workspace owner/admin 为治理例外。
+  run 涉及仓库与 `project_repo`/`agent_reach_policy` 交汇：项目声明绑定后，
+  登记 PR 与 run.prepare 要求仓库命中绑定且执行 agent 有 reach 授权，否则 403。
+  成员/仓库每次实际写入同事务进审计链（`project_member.*`、`project_repo.*`），
+  幂等重放不重复留痕。
 - CLI 最小集补齐（`cmd/cli`，SPEC-P1-03 §10）：`superade issue create|list|show`、
   `run list|show|log`（转录回放）、`review list|approve|reject --reason`、`daemon start`
   （封装 daemon 客户端，参数与 `cmd/daemon` 对齐）、`doctor`（server 可达 / 凭据有效 /

@@ -80,8 +80,17 @@ func (s *Service) RegisterPR(ctx context.Context, sub authz.Subject, runID strin
 		if domain.Terminal(run.State) {
 			return errConflict("run_terminal", "已终态的 run 不再登记 PR").withDetails("state", run.State)
 		}
+		// MISON-14：登记 PR 属对 run 的写，先过可见性链（执行 agent 本人豁免）。
+		if err := guardRun(ctx, q, wsID, sub, run); err != nil {
+			return err
+		}
 		repo, repoID, err := s.resolvePRRepo(ctx, q, wsID, run, in)
 		if err != nil {
+			return err
+		}
+		// MISON-14 交汇校验：项目声明了 project_repo 绑定时，run 涉及的仓库
+		// 必须命中绑定且执行 agent 有 reach 授权，否则不放行。
+		if err := s.enforceRunRepoAccess(ctx, q, wsID, run, repo.ID); err != nil {
 			return err
 		}
 		number, err := s.resolvePRNumber(ctx, q, wsID, repo.ID, in, run.ID)
@@ -341,6 +350,10 @@ func (s *Service) MergePR(ctx context.Context, sub authz.Subject, prID string, i
 		if err != nil {
 			return err
 		}
+		// MISON-14：合并是终态写，私有项目下对非成员不可见（404）。
+		if err := guardRun(ctx, q, wsID, sub, run); err != nil {
+			return err
+		}
 		pr2, run2, err := s.mergePRTx(ctx, tx, q, wsID, sub, pr, run, in.ExpectedHeadSHA, in.Reason)
 		if err != nil {
 			return err
@@ -463,6 +476,14 @@ func (s *Service) GetPR(ctx context.Context, sub authz.Subject, prID string) (sq
 		}
 		return sqlc.PrRef{}, newError(httpStatusInternal, "get_pr", err.Error())
 	}
+	// MISON-14：PR 归属 run 时沿 run→issue→project 收紧。
+	if pr.RunID != nil {
+		if run, rerr := s.q().GetRun(ctx, sqlc.GetRunParams{WorkspaceID: wsID, ID: *pr.RunID}); rerr == nil {
+			if gerr := guardRun(ctx, s.q(), wsID, sub, run); gerr != nil {
+				return sqlc.PrRef{}, gerr
+			}
+		}
+	}
 	return pr, nil
 }
 
@@ -504,7 +525,30 @@ func (s *Service) ListWorkspaceUnits(ctx context.Context, sub authz.Subject, in 
 	if err != nil {
 		return nil, newError(httpStatusInternal, "list_units", err.Error())
 	}
-	return rows, nil
+	// MISON-14：任务空间会暴露私有项目的分支/目录名，按所属 run 的可见性过滤。
+	out := make([]sqlc.WorkspaceUnit, 0, len(rows))
+	for _, u := range rows {
+		if err := s.guardUnitAccess(ctx, wsID, sub, u); err != nil {
+			continue
+		}
+		out = append(out, u)
+	}
+	return out, nil
+}
+
+// guardUnitAccess unit→run→issue→project 链；无 run 归属的空间保持可读。
+func (s *Service) guardUnitAccess(ctx context.Context, wsID string, sub authz.Subject, u sqlc.WorkspaceUnit) error {
+	if u.RunID == nil || *u.RunID == "" {
+		return nil
+	}
+	run, err := s.q().GetRun(ctx, sqlc.GetRunParams{WorkspaceID: wsID, ID: *u.RunID})
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return errNotFound("workspace_unit", u.ID)
+		}
+		return newError(httpStatusInternal, "get_run", err.Error())
+	}
+	return guardRun(ctx, s.q(), wsID, sub, run)
 }
 
 // GetWorkspaceUnit 读单个任务空间。
@@ -522,6 +566,9 @@ func (s *Service) GetWorkspaceUnit(ctx context.Context, sub authz.Subject, id st
 			return sqlc.WorkspaceUnit{}, errNotFound("workspace_unit", id)
 		}
 		return sqlc.WorkspaceUnit{}, newError(httpStatusInternal, "get_unit", err.Error())
+	}
+	if err := s.guardUnitAccess(ctx, wsID, sub, u); err != nil {
+		return sqlc.WorkspaceUnit{}, err
 	}
 	return u, nil
 }

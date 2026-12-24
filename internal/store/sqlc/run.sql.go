@@ -629,14 +629,25 @@ func (q *Queries) ListRunEvents(ctx context.Context, arg ListRunEventsParams) ([
 }
 
 const listRuns = `-- name: ListRuns :many
-SELECT id, workspace_id, issue_id, agent_id, unit_id, state, attempt, head_sha, ci_mode, evidence_verified_by, evidence_head_sha, review_requested_at, idempotency_key, created_at, updated_at, runtime_id, trigger_comment_id, max_attempts, last_error_code, defer_reason, next_attempt_at, scheduled_at, evidence, started_at, ended_at FROM run
-WHERE workspace_id = $1
-  AND ($4::text IS NULL OR agent_id = $4)
-  AND ($5::text IS NULL OR issue_id = $5)
+SELECT r.id, r.workspace_id, r.issue_id, r.agent_id, r.unit_id, r.state, r.attempt, r.head_sha, r.ci_mode, r.evidence_verified_by, r.evidence_head_sha, r.review_requested_at, r.idempotency_key, r.created_at, r.updated_at, r.runtime_id, r.trigger_comment_id, r.max_attempts, r.last_error_code, r.defer_reason, r.next_attempt_at, r.scheduled_at, r.evidence, r.started_at, r.ended_at FROM run r
+JOIN issue i ON i.workspace_id = r.workspace_id AND i.id = r.issue_id AND i.deleted_at IS NULL
+WHERE r.workspace_id = $1
+  AND ($4::text IS NULL OR r.agent_id = $4)
+  AND ($5::text IS NULL OR r.issue_id = $5)
   AND ($6::bool IS NOT TRUE
-       OR state NOT IN ('merged','cancelled','coalesced')
-       OR (state = 'failed' AND attempt < max_attempts))
-ORDER BY created_at DESC
+       OR r.state NOT IN ('merged','cancelled','coalesced')
+       OR (r.state = 'failed' AND r.attempt < r.max_attempts))
+  AND (i.project_id IS NULL
+       OR ($7::text IS NOT NULL AND r.agent_id = $7)
+       OR $8::bool IS TRUE
+       OR NOT EXISTS (SELECT 1 FROM project p
+                      WHERE p.workspace_id = r.workspace_id AND p.id = i.project_id
+                        AND p.visibility = 'private')
+       OR EXISTS (SELECT 1 FROM project_member pm
+                  WHERE pm.workspace_id = r.workspace_id AND pm.project_id = i.project_id
+                    AND pm.member_type = $9::text
+                    AND pm.member_id = $10::text))
+ORDER BY r.created_at DESC
 LIMIT $2 OFFSET $3
 `
 
@@ -647,8 +658,15 @@ type ListRunsParams struct {
 	AgentID     *string `json:"agent_id"`
 	IssueID     *string `json:"issue_id"`
 	OnlyActive  *bool   `json:"only_active"`
+	AgentSelfID *string `json:"agent_self_id"`
+	AdminBypass *bool   `json:"admin_bypass"`
+	ViewerType  *string `json:"viewer_type"`
+	ViewerID    *string `json:"viewer_id"`
 }
 
+// 可见性收紧（MISON-14）：run 的 issue 挂在私有项目下时，仅
+// admin_bypass（workspace owner/admin）、project_member、以及 run 自己的执行
+// agent（agent_self_id）可见；其余调用者按不存在处理。
 func (q *Queries) ListRuns(ctx context.Context, arg ListRunsParams) ([]Run, error) {
 	rows, err := q.db.Query(ctx, listRuns,
 		arg.WorkspaceID,
@@ -657,6 +675,10 @@ func (q *Queries) ListRuns(ctx context.Context, arg ListRunsParams) ([]Run, erro
 		arg.AgentID,
 		arg.IssueID,
 		arg.OnlyActive,
+		arg.AgentSelfID,
+		arg.AdminBypass,
+		arg.ViewerType,
+		arg.ViewerID,
 	)
 	if err != nil {
 		return nil, err

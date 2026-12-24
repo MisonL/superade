@@ -279,13 +279,20 @@ func (s *Service) CreateProject(ctx context.Context, sub authz.Subject, name, sl
 			map[string]any{"name": pr.Name, "slug": pr.Slug}); err != nil {
 			return err
 		}
+		// 建项目者自动成为 project owner 成员：否则普通成员建了 private
+		// 项目会把自己锁在外面（成员管理写仍仅 workspace owner/admin）。
+		if sub.ActorType == string(domain.ActorUser) || sub.ActorType == string(domain.ActorAgent) {
+			if _, _, _, err := addProjectMemberRow(ctx, tx, q, s, wsID, sub, pr.ID, sub.ActorType, sub.ActorID, "owner"); err != nil {
+				return err
+			}
+		}
 		out = pr
 		return nil
 	})
 	return out, err
 }
 
-// GetProject 读项目（带租户过滤）。
+// GetProject 读项目（带租户过滤 + MISON-14 私有收紧：不可见即 404，不泄露存在性）。
 func (s *Service) GetProject(ctx context.Context, sub authz.Subject, id string) (sqlc.Project, error) {
 	wsID, err := s.requireScope(sub)
 	if err != nil {
@@ -294,17 +301,10 @@ func (s *Service) GetProject(ctx context.Context, sub authz.Subject, id string) 
 	if err := s.authorize(ctx, sub, "read", "project", id); err != nil {
 		return sqlc.Project{}, err
 	}
-	pr, err := s.q().GetProject(ctx, sqlc.GetProjectParams{WorkspaceID: wsID, ID: id})
-	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return sqlc.Project{}, errNotFound("project", id)
-		}
-		return sqlc.Project{}, newError(httpStatusInternal, "get_project", err.Error())
-	}
-	return pr, nil
+	return guardProject(ctx, s.q(), wsID, sub, id)
 }
 
-// ListProjects 列项目。
+// ListProjects 列项目（私有项目按 MISON-14 收紧：非成员不可见）。
 func (s *Service) ListProjects(ctx context.Context, sub authz.Subject, limit, offset int32) ([]sqlc.Project, error) {
 	wsID, err := s.requireScope(sub)
 	if err != nil {
@@ -313,7 +313,11 @@ func (s *Service) ListProjects(ctx context.Context, sub authz.Subject, limit, of
 	if err := s.authorize(ctx, sub, "read", "project", ""); err != nil {
 		return nil, err
 	}
-	rows, err := s.q().ListProjects(ctx, sqlc.ListProjectsParams{WorkspaceID: wsID, Limit: clampLimit(limit), Offset: offset})
+	viewerType, viewerID, adminBypass := viewerArgs(sub)
+	rows, err := s.q().ListProjects(ctx, sqlc.ListProjectsParams{
+		WorkspaceID: wsID, Limit: clampLimit(limit), Offset: offset,
+		ViewerType: viewerType, ViewerID: viewerID, AdminBypass: adminBypass,
+	})
 	if err != nil {
 		return nil, newError(httpStatusInternal, "list_projects", err.Error())
 	}
@@ -334,6 +338,10 @@ func (s *Service) UpdateProject(ctx context.Context, sub authz.Subject, id strin
 	}
 	var out sqlc.Project
 	err = s.wsTx(ctx, wsID, func(tx pgx.Tx, q *sqlc.Queries) error {
+		// 写路径同样收紧：不可见（不存在或私有不可读）一律 404。
+		if _, err := guardProject(ctx, q, wsID, sub, id); err != nil {
+			return err
+		}
 		p := sqlc.UpdateProjectParams{WorkspaceID: wsID, ID: id}
 		if name != nil {
 			v := strings.TrimSpace(*name)
@@ -378,6 +386,9 @@ func (s *Service) DeleteProject(ctx context.Context, sub authz.Subject, id strin
 	}
 	var out sqlc.Project
 	err = s.wsTx(ctx, wsID, func(tx pgx.Tx, q *sqlc.Queries) error {
+		if _, err := guardProject(ctx, q, wsID, sub, id); err != nil {
+			return err
+		}
 		pr, err := q.SoftDeleteProject(ctx, sqlc.SoftDeleteProjectParams{WorkspaceID: wsID, ID: id})
 		if err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {

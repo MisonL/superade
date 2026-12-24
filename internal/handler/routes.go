@@ -88,6 +88,10 @@ func (h *Handler) Register(mux *http.ServeMux) {
 	// MISON-12：协作路由（trigger-preview/看板/成本/verify/diff）与入站回调白名单。
 	h.registerCollab(mux)
 	h.registerInbound(mux)
+	// MISON-14：私有项目 RBAC（project_member / project_repo）。
+	if h.domain != nil {
+		h.registerProjectRBAC(mux)
+	}
 }
 
 func (h *Handler) rate(next http.HandlerFunc) http.HandlerFunc {

@@ -71,11 +71,16 @@ func (s *Service) CreateComment(ctx context.Context, sub authz.Subject, in Creat
 
 	var res CommentResult
 	err = s.wsTx(ctx, wsID, func(tx pgx.Tx, q *sqlc.Queries) error {
-		if _, err := q.GetIssue(ctx, sqlc.GetIssueParams{WorkspaceID: wsID, ID: in.IssueID}); err != nil {
+		iss, err := q.GetIssue(ctx, sqlc.GetIssueParams{WorkspaceID: wsID, ID: in.IssueID})
+		if err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
 				return errNotFound("issue", in.IssueID)
 			}
 			return newError(httpStatusInternal, "get_issue", err.Error())
+		}
+		// MISON-14：私有项目的 issue 对非成员按不存在处理，评论同样进不去。
+		if err := guardIssue(ctx, q, wsID, sub, iss); err != nil {
+			return err
 		}
 		if in.ParentID != "" {
 			parent, err := q.GetComment(ctx, sqlc.GetCommentParams{WorkspaceID: wsID, ID: in.ParentID})
@@ -393,6 +398,9 @@ func (s *Service) GetComment(ctx context.Context, sub authz.Subject, id string) 
 		}
 		return sqlc.Comment{}, newError(httpStatusInternal, "get_comment", err.Error())
 	}
+	if err := guardComment(ctx, s.q(), wsID, sub, cm); err != nil {
+		return sqlc.Comment{}, err
+	}
 	return cm, nil
 }
 
@@ -403,6 +411,16 @@ func (s *Service) ListComments(ctx context.Context, sub authz.Subject, issueID s
 		return nil, err
 	}
 	if err := s.authorize(ctx, sub, "read", "comment", ""); err != nil {
+		return nil, err
+	}
+	iss, err := s.q().GetIssue(ctx, sqlc.GetIssueParams{WorkspaceID: wsID, ID: issueID})
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, errNotFound("issue", issueID)
+		}
+		return nil, newError(httpStatusInternal, "get_issue", err.Error())
+	}
+	if err := guardIssue(ctx, s.q(), wsID, sub, iss); err != nil {
 		return nil, err
 	}
 	rows, err := s.q().ListCommentsByIssue(ctx, sqlc.ListCommentsByIssueParams{
@@ -434,6 +452,9 @@ func (s *Service) UpdateComment(ctx context.Context, sub authz.Subject, id, cont
 				return errNotFound("comment", id)
 			}
 			return newError(httpStatusInternal, "get_comment", err.Error())
+		}
+		if err := guardComment(ctx, q, wsID, sub, cm); err != nil {
+			return err
 		}
 		if sub.ActorType != string(domain.ActorUser) && !(cm.AuthorType == sub.ActorType && cm.AuthorID == sub.ActorID) {
 			return errForbidden("not_author", "只有作者本人或 user 可以修改评论")
@@ -472,6 +493,9 @@ func (s *Service) DeleteComment(ctx context.Context, sub authz.Subject, id strin
 			}
 			return newError(httpStatusInternal, "get_comment", err.Error())
 		}
+		if err := guardComment(ctx, q, wsID, sub, cm); err != nil {
+			return err
+		}
 		if sub.ActorType != string(domain.ActorUser) && !(cm.AuthorType == sub.ActorType && cm.AuthorID == sub.ActorID) {
 			return errForbidden("not_author", "只有作者本人或 user 可以删除评论")
 		}
@@ -490,9 +514,23 @@ func (s *Service) DeleteComment(ctx context.Context, sub authz.Subject, id strin
 }
 
 // ListTriggerOutcomes 列某评论或某目标的 trigger_outcome（供 UI 解释"谁被叫醒"）。
+// MISON-14：评论的可见性链在 trigger 结果上同样成立（结果会暴露目标与意图）。
 func (s *Service) ListTriggerOutcomesByComment(ctx context.Context, sub authz.Subject, commentID string) ([]sqlc.TriggerOutcome, error) {
 	wsID, err := s.requireScope(sub)
 	if err != nil {
+		return nil, err
+	}
+	if err := s.authorize(ctx, sub, "read", "trigger_outcome", commentID); err != nil {
+		return nil, err
+	}
+	cm, err := s.q().GetComment(ctx, sqlc.GetCommentParams{WorkspaceID: wsID, ID: commentID})
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, errNotFound("comment", commentID)
+		}
+		return nil, newError(httpStatusInternal, "get_comment", err.Error())
+	}
+	if err := guardComment(ctx, s.q(), wsID, sub, cm); err != nil {
 		return nil, err
 	}
 	rows, err := s.q().ListTriggerOutcomesByComment(ctx, sqlc.ListTriggerOutcomesByCommentParams{
