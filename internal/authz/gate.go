@@ -31,6 +31,9 @@ const (
 	// 也不得枚举他人收件箱（actorsFor 收口在 Gate，不在 handler 里另判）。
 	VerbInboxRead  = "inbox.read"
 	VerbInboxWrite = "inbox.write"
+	// MISON-18：预算配置写侧（PUT/DELETE /budget）。仅 workspace owner/admin 的真人
+	// （SPEC-P1-03 §1「仅 admin/owner 可改，写审计」）；读侧走通用 read，由查询收窄私有项目。
+	VerbBudgetManage = "budget.manage"
 )
 
 // rolesFor 是 verb -> 允许的 membership 角色。
@@ -59,6 +62,8 @@ var rolesFor = map[string]map[string]bool{
 	// 收件箱跟着人走：任何 membership 角色都能读自己的行（readonly 也要知道找它评审）。
 	VerbInboxRead:  {"owner": true, "admin": true, "member": true, "readonly": true},
 	VerbInboxWrite: {"owner": true, "admin": true, "member": true, "readonly": true},
+	// MISON-18：预算是治理配置，member/readonly 不可改（只有 owner/admin）。
+	VerbBudgetManage: {"owner": true, "admin": true},
 }
 
 // actorsFor 是 verb -> 允许的 actor 类型。缺省 = user/agent/system 均可（角色表继续收紧）。
@@ -75,6 +80,7 @@ var actorsFor = map[string]map[string]bool{
 	VerbAgentToken:      {"user": true},
 	VerbProjectMember:   {"user": true},
 	VerbProjectRepo:     {"user": true},
+	VerbBudgetManage:    {"user": true},
 	// P1a Must#13 的边界：agent token 不得直接写 issue_context（只有 user 与服务端流程）。
 	VerbContextWrite: {"user": true},
 	VerbInboxRead:    {"user": true},

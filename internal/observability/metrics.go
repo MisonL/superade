@@ -40,6 +40,7 @@ type Metrics struct {
 	triggerOutcomes  *prometheus.CounterVec
 	inboundCallbacks *prometheus.CounterVec
 	leasesReclaimed  *prometheus.CounterVec
+	budgetAlerts     *prometheus.CounterVec
 	auditAppendDur   prometheus.Histogram
 }
 
@@ -72,6 +73,10 @@ func NewMetrics() *Metrics {
 			Name: "superade_leases_reclaimed_total",
 			Help: "过期租约回收计数，按回收目标状态（queued/orphaned/cancelled）。",
 		}, []string{"to"}),
+		budgetAlerts: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "superade_budget_alerts_total",
+			Help: "软性预算告警入账计数，按阈值级别（warn/over）；每次真实写入 budget_alert 台账才加一。",
+		}, []string{"level"}),
 		auditAppendDur: prometheus.NewHistogram(prometheus.HistogramOpts{
 			Name:    "superade_audit_append_duration_seconds",
 			Help:    "审计链单条 append 耗时（含链头行锁等待），覆盖成功与失败路径。",
@@ -80,7 +85,7 @@ func NewMetrics() *Metrics {
 	}
 	for _, c := range []prometheus.Collector{
 		m.httpRequests, m.httpRequestDur, m.runTransitions, m.triggerOutcomes,
-		m.inboundCallbacks, m.leasesReclaimed, m.auditAppendDur,
+		m.inboundCallbacks, m.leasesReclaimed, m.budgetAlerts, m.auditAppendDur,
 		collectors.NewGoCollector(), collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}),
 	} {
 		// 注册失败只可能是收集器重名等装配 bug，直接爆出来而不是悄悄少一路指标。
@@ -139,6 +144,15 @@ func (m *Metrics) ObserveLeaseReclaimed(to string) {
 		return
 	}
 	m.leasesReclaimed.WithLabelValues(to).Inc()
+}
+
+// ObserveBudgetAlert 记一条真实入账的预算告警（level=warn|over）。
+// 只在 budget_alert 台账插入成功时调用——去重后不重复计数。
+func (m *Metrics) ObserveBudgetAlert(level string) {
+	if m == nil {
+		return
+	}
+	m.budgetAlerts.WithLabelValues(level).Inc()
 }
 
 // ObserveAuditAppend 记录一次审计链 append 的耗时；供 audit.Appender.OnAppend 挂接。
