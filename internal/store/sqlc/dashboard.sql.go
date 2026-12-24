@@ -25,9 +25,25 @@ LEFT JOIN agent a ON a.workspace_id = r.workspace_id AND a.id = r.agent_id
 LEFT JOIN run_usage ru ON ru.run_id = r.id
 WHERE r.workspace_id = $1
   AND r.state IN ('queued','deferred','claimed','preparing','working','interrupted','cancelling','orphaned','review','blocked')
+  AND (i.project_id IS NULL
+       OR $2::bool IS TRUE
+       OR NOT EXISTS (SELECT 1 FROM project p
+                      WHERE p.workspace_id = i.workspace_id AND p.id = i.project_id
+                        AND p.visibility = 'private')
+       OR EXISTS (SELECT 1 FROM project_member pm
+                  WHERE pm.workspace_id = i.workspace_id AND pm.project_id = i.project_id
+                    AND pm.member_type = $3::text
+                    AND pm.member_id = $4::text))
 ORDER BY r.created_at DESC
 LIMIT 200
 `
+
+type ListDashboardRunsParams struct {
+	WorkspaceID string  `json:"workspace_id"`
+	AdminBypass *bool   `json:"admin_bypass"`
+	ViewerType  *string `json:"viewer_type"`
+	ViewerID    *string `json:"viewer_id"`
+}
 
 type ListDashboardRunsRow struct {
 	RunID         string     `json:"run_id"`
@@ -51,8 +67,18 @@ type ListDashboardRunsRow struct {
 
 // 看板三视图与成本归因（MISON-12 / SPEC-P1-01 §4-11）：只读聚合，一律 workspace 过滤。
 // 看板最小集 = 在跑（含排队/挂起）、待评审、阻塞，按人·agent 归组；成本来自 run_usage。
-func (q *Queries) ListDashboardRuns(ctx context.Context, workspaceID string) ([]ListDashboardRunsRow, error) {
-	rows, err := q.db.Query(ctx, listDashboardRuns, workspaceID)
+// MISON-29（SPEC-P1-01 §4-1）：私有项目的 issue/run 计数与项目名不得经看板/成本页
+// 泄露给非成员——四个查询统一挂与 ListIssues 相同的可见性谓词：admin_bypass
+// （workspace owner/admin，服务层回填）放行全部；issue 未挂项目、项目未解析
+// （悬挂引用）或非私有放行；私有项目要求 project_member 命中调用者。软删的
+// 私有项目保持私有约束（与 guardIssue 链同口径）。
+func (q *Queries) ListDashboardRuns(ctx context.Context, arg ListDashboardRunsParams) ([]ListDashboardRunsRow, error) {
+	rows, err := q.db.Query(ctx, listDashboardRuns,
+		arg.WorkspaceID,
+		arg.AdminBypass,
+		arg.ViewerType,
+		arg.ViewerID,
+	)
 	if err != nil {
 		return nil, err
 	}
@@ -97,16 +123,29 @@ SELECT a.id, a.name,
        CAST(COALESCE(bool_or(ru.unknown_cost), false) AS BOOLEAN) AS has_unknown_cost
 FROM run r
 JOIN agent a ON a.workspace_id = r.workspace_id AND a.id = r.agent_id
+JOIN issue i ON i.workspace_id = r.workspace_id AND i.id = r.issue_id
 LEFT JOIN run_usage ru ON ru.run_id = r.id
 WHERE r.workspace_id = $1 AND ($2::timestamptz IS NULL OR r.created_at >= $2)
+  AND (i.project_id IS NULL
+       OR $3::bool IS TRUE
+       OR NOT EXISTS (SELECT 1 FROM project p
+                      WHERE p.workspace_id = i.workspace_id AND p.id = i.project_id
+                        AND p.visibility = 'private')
+       OR EXISTS (SELECT 1 FROM project_member pm
+                  WHERE pm.workspace_id = i.workspace_id AND pm.project_id = i.project_id
+                    AND pm.member_type = $4::text
+                    AND pm.member_id = $5::text))
 GROUP BY a.id, a.name
 ORDER BY cost_microusd DESC, a.name
-LIMIT $3
+LIMIT $6
 `
 
 type UsageByAgentParams struct {
 	WorkspaceID string     `json:"workspace_id"`
 	Since       *time.Time `json:"since"`
+	AdminBypass *bool      `json:"admin_bypass"`
+	ViewerType  *string    `json:"viewer_type"`
+	ViewerID    *string    `json:"viewer_id"`
 	Limit       int32      `json:"limit"`
 }
 
@@ -119,8 +158,17 @@ type UsageByAgentRow struct {
 	HasUnknownCost bool   `json:"has_unknown_cost"`
 }
 
+// issue 联表不带 deleted_at 过滤：软删 issue 的历史用量仍计入 agent 归因
+// （MISON-12 现状），但其私有项目归属对非成员不可见（谓词照常收紧）。
 func (q *Queries) UsageByAgent(ctx context.Context, arg UsageByAgentParams) ([]UsageByAgentRow, error) {
-	rows, err := q.db.Query(ctx, usageByAgent, arg.WorkspaceID, arg.Since, arg.Limit)
+	rows, err := q.db.Query(ctx, usageByAgent,
+		arg.WorkspaceID,
+		arg.Since,
+		arg.AdminBypass,
+		arg.ViewerType,
+		arg.ViewerID,
+		arg.Limit,
+	)
 	if err != nil {
 		return nil, err
 	}
@@ -156,14 +204,26 @@ FROM run r
 JOIN issue i ON i.workspace_id = r.workspace_id AND i.id = r.issue_id AND i.deleted_at IS NULL
 LEFT JOIN run_usage ru ON ru.run_id = r.id
 WHERE r.workspace_id = $1 AND ($2::timestamptz IS NULL OR r.created_at >= $2)
+  AND (i.project_id IS NULL
+       OR $3::bool IS TRUE
+       OR NOT EXISTS (SELECT 1 FROM project p
+                      WHERE p.workspace_id = i.workspace_id AND p.id = i.project_id
+                        AND p.visibility = 'private')
+       OR EXISTS (SELECT 1 FROM project_member pm
+                  WHERE pm.workspace_id = i.workspace_id AND pm.project_id = i.project_id
+                    AND pm.member_type = $4::text
+                    AND pm.member_id = $5::text))
 GROUP BY i.id, i.number, i.title
 ORDER BY cost_microusd DESC, i.number DESC
-LIMIT $3
+LIMIT $6
 `
 
 type UsageByIssueParams struct {
 	WorkspaceID string     `json:"workspace_id"`
 	Since       *time.Time `json:"since"`
+	AdminBypass *bool      `json:"admin_bypass"`
+	ViewerType  *string    `json:"viewer_type"`
+	ViewerID    *string    `json:"viewer_id"`
 	Limit       int32      `json:"limit"`
 }
 
@@ -178,7 +238,14 @@ type UsageByIssueRow struct {
 }
 
 func (q *Queries) UsageByIssue(ctx context.Context, arg UsageByIssueParams) ([]UsageByIssueRow, error) {
-	rows, err := q.db.Query(ctx, usageByIssue, arg.WorkspaceID, arg.Since, arg.Limit)
+	rows, err := q.db.Query(ctx, usageByIssue,
+		arg.WorkspaceID,
+		arg.Since,
+		arg.AdminBypass,
+		arg.ViewerType,
+		arg.ViewerID,
+		arg.Limit,
+	)
 	if err != nil {
 		return nil, err
 	}
@@ -216,14 +283,23 @@ JOIN issue i ON i.workspace_id = r.workspace_id AND i.id = r.issue_id AND i.dele
 JOIN project p ON p.workspace_id = i.workspace_id AND p.id = i.project_id AND p.deleted_at IS NULL
 LEFT JOIN run_usage ru ON ru.run_id = r.id
 WHERE r.workspace_id = $1 AND ($2::timestamptz IS NULL OR r.created_at >= $2)
+  AND (p.visibility <> 'private'
+       OR $3::bool IS TRUE
+       OR EXISTS (SELECT 1 FROM project_member pm
+                  WHERE pm.workspace_id = p.workspace_id AND pm.project_id = p.id
+                    AND pm.member_type = $4::text
+                    AND pm.member_id = $5::text))
 GROUP BY p.id, p.name
 ORDER BY cost_microusd DESC, p.name
-LIMIT $3
+LIMIT $6
 `
 
 type UsageByProjectParams struct {
 	WorkspaceID string     `json:"workspace_id"`
 	Since       *time.Time `json:"since"`
+	AdminBypass *bool      `json:"admin_bypass"`
+	ViewerType  *string    `json:"viewer_type"`
+	ViewerID    *string    `json:"viewer_id"`
 	Limit       int32      `json:"limit"`
 }
 
@@ -237,7 +313,14 @@ type UsageByProjectRow struct {
 }
 
 func (q *Queries) UsageByProject(ctx context.Context, arg UsageByProjectParams) ([]UsageByProjectRow, error) {
-	rows, err := q.db.Query(ctx, usageByProject, arg.WorkspaceID, arg.Since, arg.Limit)
+	rows, err := q.db.Query(ctx, usageByProject,
+		arg.WorkspaceID,
+		arg.Since,
+		arg.AdminBypass,
+		arg.ViewerType,
+		arg.ViewerID,
+		arg.Limit,
+	)
 	if err != nil {
 		return nil, err
 	}

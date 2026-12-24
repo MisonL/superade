@@ -11,6 +11,12 @@ export interface Workspace { id: string; slug: string; display_name: string }
 export interface Project {
   id: string; name: string; slug: string; visibility: string; created_at?: string;
 }
+export interface ProjectMember { member_type: string; member_id: string; role: string }
+export interface ProjectRepo {
+  id: string; host_kind: string; external_id: string; clone_url: string;
+  default_branch: string; created_at?: string;
+}
+export interface WorkspaceMember { user_id: string; email: string; name: string; role: string }
 export interface Issue {
   id: string; number: number; title: string; description: string; status: string;
   assignee_type?: string; assignee_id?: string; project_id?: string; priority?: string;

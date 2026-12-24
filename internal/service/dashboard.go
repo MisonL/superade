@@ -4,6 +4,9 @@ package service
 // 在跑 / 待评审 / 阻塞 + 按 issue|agent|project 的成本聚合。
 // 只读，workspace 强制过滤；成本口径 = run_usage.cost_microusd 之和
 // （daemon 上报时已按 provider×price 折算，unknown_cost 单独标记不折算）。
+// MISON-29（SPEC-P1-01 §4-1）：聚合按调用者成员关系收窄——私有项目的
+// run 计数、issue 标题与项目名对非成员不可见；owner/admin 治理例外沿用
+// viewerArgs 单点，agent 按 project_member(member_type=agent) 命中。
 
 import (
 	"context"
@@ -54,7 +57,10 @@ func (s *Service) Dashboard(ctx context.Context, sub authz.Subject) (DashboardVi
 	if err := s.authorize(ctx, sub, "read", "run", ""); err != nil {
 		return DashboardView{}, err
 	}
-	rows, err := s.q().ListDashboardRuns(ctx, wsID)
+	viewerType, viewerID, adminBypass := viewerArgs(sub)
+	rows, err := s.q().ListDashboardRuns(ctx, sqlc.ListDashboardRunsParams{
+		WorkspaceID: wsID, ViewerType: viewerType, ViewerID: viewerID, AdminBypass: adminBypass,
+	})
 	if err != nil {
 		return DashboardView{}, newError(httpStatusInternal, "list_dashboard_runs", err.Error())
 	}
@@ -127,25 +133,35 @@ func (s *Service) Usage(ctx context.Context, sub authz.Subject, group, window st
 		since = &t
 	}
 	const limit = int32(100)
+	viewerType, viewerID, adminBypass := viewerArgs(sub)
 	var rows []UsageRow
 	var aerr error
 	switch group {
 	case "issue":
-		res, e := s.q().UsageByIssue(ctx, sqlc.UsageByIssueParams{WorkspaceID: wsID, Since: since, Limit: limit})
+		res, e := s.q().UsageByIssue(ctx, sqlc.UsageByIssueParams{
+			WorkspaceID: wsID, Since: since, ViewerType: viewerType, ViewerID: viewerID,
+			AdminBypass: adminBypass, Limit: limit,
+		})
 		for _, r := range res {
 			rows = append(rows, UsageRow{ID: r.ID, Name: r.Title, InTok: r.InTok, OutTok: r.OutTok,
 				CostMicrousd: r.CostMicrousd, HasUnknownCost: r.HasUnknownCost})
 		}
 		aerr = e
 	case "agent":
-		res, e := s.q().UsageByAgent(ctx, sqlc.UsageByAgentParams{WorkspaceID: wsID, Since: since, Limit: limit})
+		res, e := s.q().UsageByAgent(ctx, sqlc.UsageByAgentParams{
+			WorkspaceID: wsID, Since: since, ViewerType: viewerType, ViewerID: viewerID,
+			AdminBypass: adminBypass, Limit: limit,
+		})
 		for _, r := range res {
 			rows = append(rows, UsageRow{ID: r.ID, Name: r.Name, InTok: r.InTok, OutTok: r.OutTok,
 				CostMicrousd: r.CostMicrousd, HasUnknownCost: r.HasUnknownCost})
 		}
 		aerr = e
 	case "project":
-		res, e := s.q().UsageByProject(ctx, sqlc.UsageByProjectParams{WorkspaceID: wsID, Since: since, Limit: limit})
+		res, e := s.q().UsageByProject(ctx, sqlc.UsageByProjectParams{
+			WorkspaceID: wsID, Since: since, ViewerType: viewerType, ViewerID: viewerID,
+			AdminBypass: adminBypass, Limit: limit,
+		})
 		for _, r := range res {
 			rows = append(rows, UsageRow{ID: r.ID, Name: r.Name, InTok: r.InTok, OutTok: r.OutTok,
 				CostMicrousd: r.CostMicrousd, HasUnknownCost: r.HasUnknownCost})
