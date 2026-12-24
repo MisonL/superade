@@ -6,7 +6,7 @@ SuperADE 采用 clean-room 方式从零实现，许可证为 AGPL-3.0。参与�
 
 ## 环境
 
-- Go 版本以 `go.mod` 为准（当前 1.26）。
+- Go 版本以 `go.mod` 为准（当前 1.27.3；MyGo 桌面依赖抬上来后全仓统一）。
 - PostgreSQL 17（本地集成测试）。`sqlc v1.30.0`（改了 `db/queries/` 或 `migrations/` 时需要）。
 - 本机可用的 Docker（跑 `postgres:17` 做集成测试）。
 

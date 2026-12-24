@@ -75,3 +75,25 @@ jobs:
         run: npm run typecheck
       - name: Production build
         run: npm run build
+
+  desktop:
+    # MISON-34 桌面开箱编译门：只编译、不起 GUI。WebView 绑定按 build tag 隔离；
+    # MyGo 纯 Go 无 cgo，四个目标平台交叉编译在 ubuntu runner 上全部可验。
+    # 降级决策/子进程监管/单实例锁的单测也在这里跑（不依赖 PostgreSQL）。
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Desktop unit tests (监管/锁/WebView 降级决策/URL 解析)
+        run: go test ./internal/desktop/... ./cmd/desktop/...
+      - name: Vet native window shell (build tag, compile-only)
+        run: go vet -tags superade_mygo ./internal/desktop ./cmd/desktop
+      - name: Cross-platform compile gate (darwin 必做 / linux / windows 编译门)
+        run: |
+          go build -tags superade_mygo -o bin/superade-desktop ./cmd/desktop
+          CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -tags superade_mygo -o /dev/null ./cmd/desktop
+          CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build -tags superade_mygo -o /dev/null ./cmd/desktop
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -tags superade_mygo -o /dev/null ./cmd/desktop
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -tags superade_mygo -o /dev/null ./cmd/desktop
