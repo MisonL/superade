@@ -17,6 +17,15 @@
   登记 PR 与 run.prepare 要求仓库命中绑定且执行 agent 有 reach 授权，否则 403。
   成员/仓库每次实际写入同事务进审计链（`project_member.*`、`project_repo.*`），
   幂等重放不重复留痕。
+- **私有项目 RBAC 收尾**（MISON-29）：Web 新增项目详情页（`/projects/{id}`），
+  workspace owner/admin 可在页面内管理成员（增删、改角色）与绑定仓库，
+  非成员读私有项目按不存在展示；看板与成本聚合（`GET /dashboard/progress`、
+  `GET /usage?group=issue|agent|project`）按调用者成员关系收窄，私有项目的
+  run 计数、issue 标题与项目名不再经聚合泄露给非成员（owner/admin 治理例外、
+  未挂项目数据不受影响）。PR 直读口径钉死：`GET /prs/{id}`、
+  `GET /prs/{id}/diff`、`GET /runs/{id}/prs` 沿 run→issue→project 链对非成员
+  统一同形 404，执行 agent 本人豁免。新增 `PATCH /projects/{id}/members/
+  {memberType}/{memberId}` 角色变更别名（仅改已有成员，复用 upsert+审计单点）。
 - CLI 最小集补齐（`cmd/cli`，SPEC-P1-03 §10）：`superade issue create|list|show`、
   `run list|show|log`（转录回放）、`review list|approve|reject --reason`、`daemon start`
   （封装 daemon 客户端，参数与 `cmd/daemon` 对齐）、`doctor`（server 可达 / 凭据有效 /
