@@ -43,9 +43,17 @@ SELECT * FROM project
 WHERE workspace_id = $1 AND slug = $2 AND deleted_at IS NULL;
 
 -- name: ListProjects :many
-SELECT * FROM project
-WHERE workspace_id = $1 AND deleted_at IS NULL
-ORDER BY created_at
+-- 可见性收紧（MISON-14）：private 项目只对 project_member 与 admin_bypass
+-- （workspace owner/admin，服务层回填）可见；viewer_* 传调用者身份。
+SELECT * FROM project p
+WHERE p.workspace_id = $1 AND p.deleted_at IS NULL
+  AND (p.visibility = 'workspace'
+       OR sqlc.narg('admin_bypass')::bool IS TRUE
+       OR EXISTS (SELECT 1 FROM project_member pm
+                  WHERE pm.workspace_id = p.workspace_id AND pm.project_id = p.id
+                    AND pm.member_type = sqlc.narg('viewer_type')::text
+                    AND pm.member_id = sqlc.narg('viewer_id')::text))
+ORDER BY p.created_at
 LIMIT $2 OFFSET $3;
 
 -- name: UpdateProject :one

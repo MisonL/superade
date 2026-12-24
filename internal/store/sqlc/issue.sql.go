@@ -526,13 +526,22 @@ func (q *Queries) ListIssueStatuses(ctx context.Context, workspaceID string) ([]
 }
 
 const listIssues = `-- name: ListIssues :many
-SELECT id, workspace_id, number, title, description, status, assignee_type, assignee_id, project_id, priority, created_at, updated_at, deleted_at, acceptance, ci_mode, source, originator_user_id, review_requested_at FROM issue
-WHERE workspace_id = $1
-  AND deleted_at IS NULL
-  AND ($4::text IS NULL OR project_id = $4)
-  AND ($5::text IS NULL OR status = $5)
-  AND ($6::text IS NULL OR assignee_id = $6)
-ORDER BY number DESC
+SELECT i.id, i.workspace_id, i.number, i.title, i.description, i.status, i.assignee_type, i.assignee_id, i.project_id, i.priority, i.created_at, i.updated_at, i.deleted_at, i.acceptance, i.ci_mode, i.source, i.originator_user_id, i.review_requested_at FROM issue i
+WHERE i.workspace_id = $1
+  AND i.deleted_at IS NULL
+  AND ($4::text IS NULL OR i.project_id = $4)
+  AND ($5::text IS NULL OR i.status = $5)
+  AND ($6::text IS NULL OR i.assignee_id = $6)
+  AND (i.project_id IS NULL
+       OR $7::bool IS TRUE
+       OR NOT EXISTS (SELECT 1 FROM project p
+                      WHERE p.workspace_id = i.workspace_id AND p.id = i.project_id
+                        AND p.visibility = 'private')
+       OR EXISTS (SELECT 1 FROM project_member pm
+                  WHERE pm.workspace_id = i.workspace_id AND pm.project_id = i.project_id
+                    AND pm.member_type = $8::text
+                    AND pm.member_id = $9::text))
+ORDER BY i.number DESC
 LIMIT $2 OFFSET $3
 `
 
@@ -543,8 +552,13 @@ type ListIssuesParams struct {
 	ProjectID   *string `json:"project_id"`
 	Status      *string `json:"status"`
 	AssigneeID  *string `json:"assignee_id"`
+	AdminBypass *bool   `json:"admin_bypass"`
+	ViewerType  *string `json:"viewer_type"`
+	ViewerID    *string `json:"viewer_id"`
 }
 
+// 可见性收紧（MISON-14）：挂在私有项目下、调用者既非 project_member 又非
+// workspace owner/admin（admin_bypass）的 issue 不出现在列表里。
 func (q *Queries) ListIssues(ctx context.Context, arg ListIssuesParams) ([]Issue, error) {
 	rows, err := q.db.Query(ctx, listIssues,
 		arg.WorkspaceID,
@@ -553,6 +567,9 @@ func (q *Queries) ListIssues(ctx context.Context, arg ListIssuesParams) ([]Issue
 		arg.ProjectID,
 		arg.Status,
 		arg.AssigneeID,
+		arg.AdminBypass,
+		arg.ViewerType,
+		arg.ViewerID,
 	)
 	if err != nil {
 		return nil, err

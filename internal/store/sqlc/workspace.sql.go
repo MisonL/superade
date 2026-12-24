@@ -172,20 +172,38 @@ func (q *Queries) GetWorkspaceBySlug(ctx context.Context, slug string) (Workspac
 }
 
 const listProjects = `-- name: ListProjects :many
-SELECT id, workspace_id, name, visibility, created_at, deleted_at, slug, created_by FROM project
-WHERE workspace_id = $1 AND deleted_at IS NULL
-ORDER BY created_at
+SELECT id, workspace_id, name, visibility, created_at, deleted_at, slug, created_by FROM project p
+WHERE p.workspace_id = $1 AND p.deleted_at IS NULL
+  AND (p.visibility = 'workspace'
+       OR $4::bool IS TRUE
+       OR EXISTS (SELECT 1 FROM project_member pm
+                  WHERE pm.workspace_id = p.workspace_id AND pm.project_id = p.id
+                    AND pm.member_type = $5::text
+                    AND pm.member_id = $6::text))
+ORDER BY p.created_at
 LIMIT $2 OFFSET $3
 `
 
 type ListProjectsParams struct {
-	WorkspaceID string `json:"workspace_id"`
-	Limit       int32  `json:"limit"`
-	Offset      int32  `json:"offset"`
+	WorkspaceID string  `json:"workspace_id"`
+	Limit       int32   `json:"limit"`
+	Offset      int32   `json:"offset"`
+	AdminBypass *bool   `json:"admin_bypass"`
+	ViewerType  *string `json:"viewer_type"`
+	ViewerID    *string `json:"viewer_id"`
 }
 
+// 可见性收紧（MISON-14）：private 项目只对 project_member 与 admin_bypass
+// （workspace owner/admin，服务层回填）可见；viewer_* 传调用者身份。
 func (q *Queries) ListProjects(ctx context.Context, arg ListProjectsParams) ([]Project, error) {
-	rows, err := q.db.Query(ctx, listProjects, arg.WorkspaceID, arg.Limit, arg.Offset)
+	rows, err := q.db.Query(ctx, listProjects,
+		arg.WorkspaceID,
+		arg.Limit,
+		arg.Offset,
+		arg.AdminBypass,
+		arg.ViewerType,
+		arg.ViewerID,
+	)
 	if err != nil {
 		return nil, err
 	}
