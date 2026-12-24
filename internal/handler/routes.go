@@ -109,6 +109,8 @@ func (h *Handler) Register(mux *http.ServeMux) {
 	h.registerModelCost(mux)
 	// MISON-27：run 回放时间线（GET /runs/{id}/replay；内部自守卫 domain nil）。
 	h.registerReplay(mux)
+	// MISON-19：DoR 模板 / 示例项目 / §6 指标汇总（内部自守卫 domain nil）。
+	h.registerM5F(mux)
 }
 
 func (h *Handler) rate(next http.HandlerFunc) http.HandlerFunc {

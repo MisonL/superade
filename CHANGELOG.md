@@ -8,6 +8,24 @@
 
 ### Added
 
+- **示例项目 + DoR 模板 + M2 exit 联合验收与 §6 指标**（MISON-19，M5-F，SPEC-P1-01 §4 Should、
+  §6 度量、§7 M2 exit）：
+  DoR 模板服务端化——`GET /api/v1/templates/dor` 提供 3 套结构化验收清单模板
+  （功能开发 / 缺陷修复 / 数据任务，模板为服务层代码常量，无表无迁移），Web 建需求表单改读
+  服务端模板（替换 MISON-12 前端硬编码；「无（自己写）」保留为本地空选项，模板拉取失败不
+  阻断建单）。示例项目一键创建——`POST /api/v1/projects/sample` 或 CLI `superade sample`：
+  建示例项目 + 3 条带 DoR 验收与协作意图示例（assign/inquire/ready_to_merge/notify）的需求，
+  ci_mode 取 none 演示无流水线降级口径；workspace 内项目名与 slug 均有唯一约束，重复点击
+  退避为编号名 + `sample-<id>` slug 再建新样例，全程复用 CreateProject/CreateIssue 的
+  发号、状态校验与审计链。
+  `GET /api/v1/metrics/summary` 落地 SPEC §6 可采五项指标（window=7d|30d|90d、project_id
+  可选过滤）：lead time（issue.created→approve.decided_at，count/avg/p50）、一次通过率与
+  返工率（已交付 run 是否含 reject 决策，互补占比 + 打回总数；不用裸 attempt>1，避免把
+  failed 重试误计成评审返工）、评审等待（review_requested_at→approve，只取可复原的末段）、
+  每项目成本（MISON-23 终态核验权威值，与看板小计同口径；未知价只计数不按 0 入账）。
+  全部走 workspace 强制过滤 + MISON-29 私有项目可见性谓词——指标不是 RBAC 后门，非成员
+  经指标看不到私有项目的样本、时长与金额；按私有项目直接过滤返回空结果而非 404，不泄露
+  存在性。取数 SQL 新增 `db/queries/metrics.sql`（无 migration，全部只读聚合）。
 - **run 回放时间线 + 中文全文搜索最简**（MISON-27，M5-J，SPEC-P1-01 §4 Must#11 收尾 + §4 Should）：
   回放端点 `GET /api/v1/runs/{id}/replay` 把 daemon/server 两条 seq 流按流内序归并成单一时间线
   （同 seq 重放靠 `(run_id,seq,src)` 分区天然去重、迟到的旧 seq 回到流内位置而非插尾），并入事件

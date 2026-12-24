@@ -19,7 +19,8 @@ import (
 )
 
 // superade CLI（SPEC-P1-03 §10，agent-first 最小集）。
-// MISON-15 起命令面：version | init | login | migrate | issue | run | review | daemon | doctor。
+// MISON-15 起命令面：version | init | login | migrate | issue | run | review | daemon | doctor；
+// MISON-19 增补 sample（示例项目一键创建）。
 // 输出与退出码契约见 client.go 顶部注释。
 
 func usage(w io.Writer) {
@@ -31,6 +32,7 @@ commands:
   login                           登录并保存凭据（~/.superade/credentials.json, 0600）
   migrate up|down|ls              内嵌迁移执行（-url 或 SUPERADE_DATABASE_URL）
   issue create|list|show          需求：建（多行走 --description-file）/列/看
+  sample                          一键建示例项目（项目+3 条带验收与意图示例的需求）
   run list|show|log               run：列（--issue/--active）/看/转录回放
   review list|approve|reject      人审：待评审清单/批准/打回（reject 必须 --reason）
   daemon start                    前台启动本机 runtime（token 走 SUPERADE_AGENT_TOKEN）
@@ -61,6 +63,8 @@ func runCLI(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return cmdMigrate(ctx, args[1:], stdout, stderr)
 	case "issue":
 		return cmdIssue(args[1:], stdout, stderr)
+	case "sample":
+		return cmdSample(args[1:], stdout, stderr)
 	case "run":
 		return cmdRun(args[1:], stdout, stderr)
 	case "review":

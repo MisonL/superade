@@ -295,6 +295,36 @@ type Querier interface {
 	MarkPRRefMerged(ctx context.Context, arg MarkPRRefMergedParams) (PrRef, error)
 	// run.attach 应答用：服务端已持久化的最大 daemon seq，daemon 据此裁剪重放队列。
 	MaxDaemonRunEventSeq(ctx context.Context, runID string) (int64, error)
+	// MISON-19（M5-F）· SPEC-P1-01 §6 度量的取数层：`GET /api/v1/metrics/summary` 专用。
+	// 全部只读聚合，一律 workspace 过滤，并沿用 MISON-14/29 的私有项目可见性谓词
+	// （非成员经指标看不到私有项目的任何计数、时长与金额——指标不是 RBAC 后门）。
+	// 逐条指标口径（lead time / 一次通过率 / 返工率 / 评审等待 / 每项目成本）在
+	// internal/service/metrics.go 与对应查询注释里成文；端点返回值与手工 SQL 核对
+	// 见 internal/handler/mison19_m2exit_pg_test.go。
+	// 「已交付 run」事实行：received ≥1 approve 决策的 run 每行一条。服务层据此算
+	// 前三项指标（口径在 Go 侧注释，这里钉数据源）：
+	//   delivered_at     = 该 run 最新一条 approve 的 decided_at（window 按其过滤）；
+	//   issue_created    = issue.created_at（lead time 起点，SPEC §6 原文口径）；
+	//   review_requested = run.review_requested_at。该列在每次进 review 时重写
+	//                      （service/run.go applyRunTransition 与 RequestIssueReview 同刻），
+	//                      因此与「最新 approve」配对的是最后一段等待——返工前的旧段
+	//                      时间戳已被覆盖，不参与评审等待统计（宁缺毋假）。
+	//   reworked         = 该 run 是否收到过 reject 决策。reject→queued 会把 attempt+1，
+	//                      这就是 §6「返工率（reject→attempt>1）」的落库形态；用决策
+	//                      存在性而非 attempt>1 判定，避免 failed 重试边同样加 attempt
+	//                      造成的误计（失败重试不是评审返工）。
+	// 软删 issue 不入账（与 ListIssues/dashboard 同口径）。
+	MetricsDeliveredRunFacts(ctx context.Context, arg MetricsDeliveredRunFactsParams) ([]MetricsDeliveredRunFactsRow, error)
+	// 每项目成本（SPEC §6「run_usage×model_price 聚合 project」）。金额口径取
+	// MISON-23 的核验权威值（0009 注释钉死 + MISON-26 final 收紧，与看板小计一致）：
+	//   无终态核验行（含运行中的预览核验）→ 用上报值 run_usage.cost_microusd；
+	//   final 核验 status='unknown_cost' → 不计金额、进 unknown_runs（未知价不按 0 入账）；
+	//   final 核验可核 → COALESCE(recost_microusd, cost_microusd)（recost 即价目重算值）。
+	// window 按 run.created_at 过滤（与 /usage 聚合同口径）；未挂项目的 run 归
+	// project_id='' 桶，前端展示为「未归项目」。
+	MetricsProjectCost(ctx context.Context, arg MetricsProjectCostParams) ([]MetricsProjectCostRow, error)
+	// 窗口内评审打回决策数（返工率参考项：分母之外的绝对量，供「返工发生在哪」定位）。
+	MetricsRejectDecisionCount(ctx context.Context, arg MetricsRejectDecisionCountParams) (int64, error)
 	// issue / comment / trigger_outcome / review_decision 的领域查询（MISON-8）。
 	NextIssueNumber(ctx context.Context, workspaceID string) (int32, error)
 	// ------------------------------------------------------------ model_price
