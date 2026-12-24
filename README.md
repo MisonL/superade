@@ -88,6 +88,7 @@ SUPERADE_DATABASE_URL='postgres://postgres@localhost:5432/superade_test?sslmode=
 ```console
 superade version | init | login | migrate up|down|ls
 superade issue create|list|show        # 多行描述走 --description-file，不用 here-doc
+superade sample                        # 一键建示例项目：项目 + 3 条带 DoR 验收与意图示例的需求
 superade run list|show|log             # log = 转录回放（--tail 只看最后一段）
 superade review list|approve|reject    # reject 必须 --reason；评审门由服务端强制仅 user 可决策
 superade daemon start                  # 封装 daemon 客户端；agent token 走 SUPERADE_AGENT_TOKEN
@@ -99,6 +100,25 @@ superade doctor                        # 三查：server 可达、凭据有效�
 `--output text` 供人快速查看。token 只从登录态文件（`~/.superade/credentials.json`，0600）
 或环境变量读取，不上命令行明文历史；`--server` / `--workspace` 缺省沿用登录态。
 CLI 只走公开 `/api/v1` REST，不开特权通道——agent token 调 `review` 会如实收到服务端 403。
+
+## 效率指标（SPEC-P1-01 §6，M2 起可采）
+
+`GET /api/v1/metrics/summary` 汇总团队级效率与成本（可选 `?window=7d|30d|90d` 与
+`?project_id=`，只统计调用者可见的数据——私有项目对非成员不计入任何指标）：
+
+| 指标 | 口径 | 数据源 |
+| --- | --- | --- |
+| lead_time | issue.created_at → 交付 run 最新 approve 的 decided_at（秒，count/avg/p50） | issue ⋈ run ⋈ review_decision |
+| first_pass_rate | 已交付 run 中从未被评审打回的占比 | review_decision（reject 存在性） |
+| rework_rate | 已交付 run 中经历过 reject→重队列（attempt+1）的占比；另报打回总次数 | 同上 |
+| review_wait | run.review_requested_at → approve.decided_at（末段；旧段被返工覆盖不虚构） | run ⋈ review_decision |
+| per_project_cost | 按项目聚合的权威成本：终态核验 recost 优先，未知价只计数不按 0 入账 | run ⋈ run_usage ⟕ run_cost_check |
+
+口径逐条注释在 `internal/service/metrics.go`，取数 SQL 在 `db/queries/metrics.sql`；
+`GET /api/v1/templates/dor` 提供 DoR 验收模板（服务端化，Web 建需求表单读取预填），
+`POST /api/v1/projects/sample`（或 CLI `superade sample`）一键建示例项目帮新装用户
+理解「需求→run→评审→成本」闭环。M2 exit 联合 e2e（多成员一天流程 + 指标与手写 SQL
+对账）见 `internal/handler/mison19_m2exit_pg_test.go`。
 
 ## 常用命令
 
@@ -121,7 +141,7 @@ make clean        # 清掉 bin/ dist/
 | --- | --- |
 | `cmd/server` | HTTP/WebSocket 服务端（REST `/api/v1`、健康检查） |
 | `cmd/daemon` | 跑在用户机器上的执行器：领取 run、执行 agent、上报证据 |
-| `cmd/cli` | `superade` 命令行：version / init / login / migrate / issue / run / review / daemon / doctor |
+| `cmd/cli` | `superade` 命令行：version / init / login / migrate / issue / sample / run / review / daemon / doctor |
 | `web/` | Web 端（Next.js + TypeScript + React）：闭环 UI、看板、路由预览、评审 |
 | `internal/daemon` | daemon 客户端与 OS 级最小隔离（单元目录/env 洗除/出网 allowlist） |
 | `internal/domain` | 纯领域规则：run 状态机（14 态 + 守卫）、触发意图映射，不依赖 DB/HTTP |
