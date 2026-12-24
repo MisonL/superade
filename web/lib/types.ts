@@ -177,3 +177,11 @@ export interface NotifyPref { channel: string; kind: string; enabled: boolean }
 export interface DORTemplate {
   id: string; name: string; description: string; acceptance: string;
 }
+
+// MISON-33 Skills 最简集（与 internal/handler/register_skills.go 视图对齐）。
+export interface Skill {
+  id: string; name: string; description: string; visibility: string; revision: number;
+  created_by_type?: string; created_by?: string; created_at?: string; updated_at?: string;
+  content?: string; can_edit: boolean; deleted?: boolean;
+}
+export interface AgentSkillItem { id: string; name: string; revision: number }
