@@ -53,6 +53,8 @@ type Service struct {
 	metrics *observability.Metrics
 	// modelHosts 是 MISON-23 的供应商 base_url allowlist；空 = 用默认清单。
 	modelHosts []string
+	// feishuBaseURL 是飞书开放平台域名（MISON-35）；空 = feishu.DefaultBaseURL。
+	feishuBaseURL string
 }
 
 // Options 是可选依赖；缺省即安全默认（证据核验默认拒绝、租约 45s）。
@@ -78,6 +80,9 @@ type Options struct {
 	// ModelProviderHosts 覆盖 BYO 供应商 base_url 的域名 allowlist（MISON-23）；
 	// 空 = 内置默认清单。自托管端点由部署方显式加白，不默认放开任意 https 主机。
 	ModelProviderHosts []string
+	// FeishuBaseURL 指定飞书开放平台域名（MISON-35，Lark 国际版部署用）；
+	// 空 = https://open.feishu.cn。仅部署级配置，绝不由请求输入决定。
+	FeishuBaseURL string
 }
 
 // New 组装服务。pool 与 chain 必需：没有链密钥就写不出可验证的事件脊柱，
@@ -104,6 +109,7 @@ func New(pool *pgxpool.Pool, chain *audit.Appender, opts Options) (*Service, err
 		log:            opts.Log,
 		metrics:        opts.Metrics,
 		modelHosts:     opts.ModelProviderHosts,
+		feishuBaseURL:  opts.FeishuBaseURL,
 	}
 	if s.gate == nil {
 		// 授权判定与 M4-C 同一套矩阵（authz.RBAC）：不在这里另立一套规则。

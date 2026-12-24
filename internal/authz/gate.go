@@ -47,6 +47,10 @@ const (
 	VerbClaimRead    = "claim.read"
 	VerbClaimBind    = "claim.bind"
 	VerbClaimDismiss = "claim.dismiss"
+	// MISON-35（M3-E）：第三方集成配置面（飞书应用凭据 / 群绑定 / 连通性自检）。
+	// 配置外部凭据等于把入站身份判定交给外部应用，属治理面：读写均仅 workspace
+	// owner/admin 的真人（issue 口径「authz：workspace admin」）；agent token 一律 403。
+	VerbIntegrationManage = "integration.manage"
 )
 
 // rolesFor 是 verb -> 允许的 membership 角色。
@@ -83,6 +87,8 @@ var rolesFor = map[string]map[string]bool{
 	VerbClaimRead:    {"owner": true, "admin": true, "member": true, "readonly": true},
 	VerbClaimBind:    {"owner": true, "admin": true, "member": true},
 	VerbClaimDismiss: {"owner": true, "admin": true},
+	// MISON-35：集成配置是管理员面（见动词注册处说明）。
+	VerbIntegrationManage: {"owner": true, "admin": true},
 }
 
 // actorsFor 是 verb -> 允许的 actor 类型。缺省 = user/agent/system 均可（角色表继续收紧）。
@@ -110,6 +116,8 @@ var actorsFor = map[string]map[string]bool{
 	VerbClaimRead:    {"user": true},
 	VerbClaimBind:    {"user": true},
 	VerbClaimDismiss: {"user": true},
+	// MISON-35 的边界：集成凭据由人配置，agent token 不得改写外部应用的入站信任根。
+	VerbIntegrationManage: {"user": true},
 }
 
 // RBAC 是 M1 最小权限矩阵的 Gate 实现（ADR-014 §2：判定收口单一入口）。

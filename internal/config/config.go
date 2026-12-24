@@ -3,6 +3,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"strings"
 
@@ -21,6 +22,9 @@ type Config struct {
 	// ModelProviderHosts 是 BYO 供应商 base_url 的域名 allowlist（MISON-23，逗号分隔；
 	// 空 = 内置默认清单）。内网字面 IP/元数据地址在任何配置下都直接拒绝。
 	ModelProviderHosts []string
+	// FeishuBaseURL 覆盖飞书开放平台域名（MISON-35；Lark 国际版部署指向
+	// https://open.larksuite.com）。空 = https://open.feishu.cn。仅部署级配置。
+	FeishuBaseURL string
 }
 
 // Load 从环境变量读取并校验；缺失关键项直接报错（不静默回退）。
@@ -34,6 +38,7 @@ func Load() (Config, error) {
 		KeyFile:     os.Getenv("SUPERADE_KEY_FILE"),
 
 		WebhookBaseURL: os.Getenv("SUPERADE_WEBHOOK_BASE_URL"),
+		FeishuBaseURL:  os.Getenv("SUPERADE_FEISHU_BASE_URL"),
 	}
 	// MISON-23：供应商 base_url allowlist 覆盖（空则服务层用内置默认清单）。
 	if hosts := os.Getenv("SUPERADE_MODEL_PROVIDER_HOSTS"); hosts != "" {
@@ -45,6 +50,14 @@ func Load() (Config, error) {
 	}
 	if c.DatabaseURL == "" {
 		return c, errors.New("config: SUPERADE_DATABASE_URL is required")
+	}
+	// MISON-35：飞书域名只接受无凭据、无查询的 http(s) origin（部署级输入同样校验）。
+	if c.FeishuBaseURL != "" {
+		u, uerr := url.Parse(c.FeishuBaseURL)
+		if uerr != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" ||
+			u.User != nil || u.RawQuery != "" {
+			return c, errors.New("config: SUPERADE_FEISHU_BASE_URL must be an http(s) origin")
+		}
 	}
 	if c.KeyProvider == "file" && c.KeyFile == "" && os.Getenv("SUPERADE_KEY_JWT") == "" {
 		return c, errors.New("config: SUPERADE_KEY_FILE (or SUPERADE_KEY_* env) is required when provider=file")

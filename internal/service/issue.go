@@ -63,49 +63,63 @@ func (s *Service) CreateIssue(ctx context.Context, sub authz.Subject, in CreateI
 
 	var out sqlc.Issue
 	err = s.wsTx(ctx, wsID, func(tx pgx.Tx, q *sqlc.Queries) error {
-		if err := checkIssueStatus(ctx, q, wsID, status, sub); err != nil {
-			return err
-		}
-		if in.ProjectID != "" {
-			// 私有项目对不可见调用者不存在：挂单只能挂到自己读得到的项目。
-			if _, err := guardProject(ctx, q, wsID, sub, in.ProjectID); err != nil {
-				return err
-			}
-		}
-		assigneeType, assigneeID, err := resolveAssignee(ctx, q, wsID, in.Assignee, sub)
+		iss, err := s.createIssueInTx(ctx, tx, q, wsID, sub, in, status, ciMode, source)
 		if err != nil {
-			return err
-		}
-		number, err := q.NextIssueNumber(ctx, wsID)
-		if err != nil {
-			return newError(httpStatusInternal, "issue_number", "分配 issue number 失败: "+err.Error())
-		}
-		iss, err := q.CreateIssue(ctx, sqlc.CreateIssueParams{
-			ID: ids.New(), WorkspaceID: wsID, Number: int64(number), Title: title,
-			Description: in.Description, Status: status,
-			AssigneeType: assigneeType, AssigneeID: assigneeID,
-			ProjectID: optStr(in.ProjectID), Priority: optStr(in.Priority),
-			Acceptance: in.Acceptance, CiMode: ciMode, Source: source,
-			OriginatorUserID: optStr(sub.ActorID),
-		})
-		if err != nil {
-			if isUniqueViolation(err) {
-				return errConflict("number_taken", "issue number 冲突，请重试")
-			}
-			if isCheckViolation(err) {
-				return errInvalid("invalid_field", "字段取值不在枚举内")
-			}
-			return newError(httpStatusInternal, "create_issue", err.Error())
-		}
-		if _, err := s.appendAudit(ctx, tx, wsID, sub,
-			"issue.create", "issue", iss.ID, "", "",
-			map[string]any{"number": iss.Number, "status": iss.Status, "title": iss.Title}); err != nil {
 			return err
 		}
 		out = iss
 		return nil
 	})
 	return out, err
+}
+
+// createIssueInTx 在调用方已锁链的事务里建需求（number 分配、枚举校验、审计同事务）。
+// CreateIssue 与 MISON-35 的 IM 建单共用这份主体，避免两条路径对「什么算合法 issue」
+// 出现口径漂移；status/ciMode/source 由调用方完成默认值收敛后传入。
+func (s *Service) createIssueInTx(
+	ctx context.Context, tx pgx.Tx, q *sqlc.Queries, wsID string, sub authz.Subject,
+	in CreateIssueInput, status, ciMode, source string,
+) (sqlc.Issue, error) {
+	if err := checkIssueStatus(ctx, q, wsID, status, sub); err != nil {
+		return sqlc.Issue{}, err
+	}
+	if in.ProjectID != "" {
+		// 私有项目对不可见调用者不存在：挂单只能挂到自己读得到的项目。
+		if _, err := guardProject(ctx, q, wsID, sub, in.ProjectID); err != nil {
+			return sqlc.Issue{}, err
+		}
+	}
+	assigneeType, assigneeID, err := resolveAssignee(ctx, q, wsID, in.Assignee, sub)
+	if err != nil {
+		return sqlc.Issue{}, err
+	}
+	number, err := q.NextIssueNumber(ctx, wsID)
+	if err != nil {
+		return sqlc.Issue{}, newError(httpStatusInternal, "issue_number", "分配 issue number 失败: "+err.Error())
+	}
+	iss, err := q.CreateIssue(ctx, sqlc.CreateIssueParams{
+		ID: ids.New(), WorkspaceID: wsID, Number: int64(number), Title: strings.TrimSpace(in.Title),
+		Description: in.Description, Status: status,
+		AssigneeType: assigneeType, AssigneeID: assigneeID,
+		ProjectID: optStr(in.ProjectID), Priority: optStr(in.Priority),
+		Acceptance: in.Acceptance, CiMode: ciMode, Source: source,
+		OriginatorUserID: optStr(sub.ActorID),
+	})
+	if err != nil {
+		if isUniqueViolation(err) {
+			return sqlc.Issue{}, errConflict("number_taken", "issue number 冲突，请重试")
+		}
+		if isCheckViolation(err) {
+			return sqlc.Issue{}, errInvalid("invalid_field", "字段取值不在枚举内")
+		}
+		return sqlc.Issue{}, newError(httpStatusInternal, "create_issue", err.Error())
+	}
+	if _, err := s.appendAudit(ctx, tx, wsID, sub,
+		"issue.create", "issue", iss.ID, "", "",
+		map[string]any{"number": iss.Number, "status": iss.Status, "title": iss.Title}); err != nil {
+		return sqlc.Issue{}, err
+	}
+	return iss, nil
 }
 
 // GetIssue 读需求（带租户过滤）。
