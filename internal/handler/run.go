@@ -45,7 +45,7 @@ func (h *Handler) createRun(w http.ResponseWriter, r *http.Request, _ context.Co
 		CIMode: req.CIMode, Reason: req.Reason,
 	})
 	if err != nil {
-		h.mapDomainError(w, err)
+		h.mapDomainError(r.Context(), w, err)
 		return
 	}
 	// 201 = 新入队；200 = 命中 idempotency_key 的重放，不产生新的业务写。
@@ -98,7 +98,7 @@ func (h *Handler) transitionRun(w http.ResponseWriter, r *http.Request, _ contex
 		RuntimeID: req.RuntimeID, Retryable: req.Retryable, Evidence: req.Evidence.toInput(),
 	})
 	if err != nil {
-		h.mapDomainError(w, err)
+		h.mapDomainError(r.Context(), w, err)
 		return
 	}
 	httpx.WriteJSON(w, http.StatusOK, h.runView(r.Context(), run))
@@ -117,7 +117,7 @@ func (h *Handler) claimRun(w http.ResponseWriter, r *http.Request, _ context.Con
 	}
 	res, err := h.domain.ClaimRun(r.Context(), sub, r.PathValue("id"), req.RuntimeID, req.TTLSeconds)
 	if err != nil {
-		h.mapDomainError(w, err)
+		h.mapDomainError(r.Context(), w, err)
 		return
 	}
 	v := h.runView(r.Context(), res.Run)
@@ -142,7 +142,7 @@ func (h *Handler) renewLease(w http.ResponseWriter, r *http.Request, _ context.C
 		Epoch: req.Epoch, RuntimeID: req.RuntimeID, TTLSeconds: req.TTLSeconds,
 	})
 	if err != nil {
-		h.mapDomainError(w, err)
+		h.mapDomainError(r.Context(), w, err)
 		return
 	}
 	httpx.WriteJSON(w, http.StatusOK, map[string]any{
@@ -167,7 +167,7 @@ func (h *Handler) reviewRun(w http.ResponseWriter, r *http.Request, _ context.Co
 		Decision: req.Decision, Reason: req.Reason, ExpectedHeadSHA: req.ExpectedHeadSHA,
 	})
 	if err != nil {
-		h.mapDomainError(w, err)
+		h.mapDomainError(r.Context(), w, err)
 		return
 	}
 	httpx.WriteJSON(w, http.StatusOK, h.runView(r.Context(), run))
@@ -189,7 +189,7 @@ func (h *Handler) cancelRun(w http.ResponseWriter, r *http.Request, _ context.Co
 	}
 	run, err := h.domain.CancelRun(r.Context(), sub, r.PathValue("id"), reason)
 	if err != nil {
-		h.mapDomainError(w, err)
+		h.mapDomainError(r.Context(), w, err)
 		return
 	}
 	httpx.WriteJSON(w, http.StatusOK, h.runView(r.Context(), run))
@@ -199,7 +199,7 @@ func (h *Handler) getRun(w http.ResponseWriter, r *http.Request, _ context.Conte
 	sub := p.Subject()
 	run, err := h.domain.GetRun(r.Context(), sub, r.PathValue("id"))
 	if err != nil {
-		h.mapDomainError(w, err)
+		h.mapDomainError(r.Context(), w, err)
 		return
 	}
 	httpx.WriteJSON(w, http.StatusOK, h.runView(r.Context(), run))
@@ -214,7 +214,7 @@ func (h *Handler) listRuns(w http.ResponseWriter, r *http.Request, _ context.Con
 	}
 	rows, err := h.domain.ListRuns(r.Context(), sub, in)
 	if err != nil {
-		h.mapDomainError(w, err)
+		h.mapDomainError(r.Context(), w, err)
 		return
 	}
 	httpx.WriteJSON(w, http.StatusOK, map[string]any{"items": runsToViews(r.Context(), h, rows)})
@@ -227,7 +227,7 @@ func (h *Handler) listIssueRuns(w http.ResponseWriter, r *http.Request, _ contex
 		Limit:   queryInt(r, "limit", 50), Offset: queryInt(r, "offset", 0),
 	})
 	if err != nil {
-		h.mapDomainError(w, err)
+		h.mapDomainError(r.Context(), w, err)
 		return
 	}
 	httpx.WriteJSON(w, http.StatusOK, map[string]any{"items": runsToViews(r.Context(), h, rows)})
@@ -237,7 +237,7 @@ func (h *Handler) recoverExpired(w http.ResponseWriter, r *http.Request, _ conte
 	sub := p.Subject()
 	res, err := h.domain.RecoverExpiredLeases(r.Context(), sub)
 	if err != nil {
-		h.mapDomainError(w, err)
+		h.mapDomainError(r.Context(), w, err)
 		return
 	}
 	httpx.WriteJSON(w, http.StatusOK, map[string]any{
@@ -248,13 +248,13 @@ func (h *Handler) recoverExpired(w http.ResponseWriter, r *http.Request, _ conte
 func (h *Handler) runTranscript(w http.ResponseWriter, r *http.Request, _ context.Context, p *identity.Principal) {
 	sub := p.Subject()
 	if _, err := h.domain.GetRun(r.Context(), sub, r.PathValue("id")); err != nil {
-		h.mapDomainError(w, err)
+		h.mapDomainError(r.Context(), w, err)
 		return
 	}
 	rows, err := h.domain.ListRunEvents(r.Context(), sub, r.PathValue("id"),
 		queryInt(r, "limit", 200), queryInt(r, "offset", 0))
 	if err != nil {
-		h.mapDomainError(w, err)
+		h.mapDomainError(r.Context(), w, err)
 		return
 	}
 	items := make([]eventView, 0, len(rows))
@@ -269,7 +269,7 @@ func (h *Handler) listReviewDecisions(w http.ResponseWriter, r *http.Request, _ 
 	sub := p.Subject()
 	rows, err := h.domain.ListReviewDecisions(r.Context(), sub, r.PathValue("id"))
 	if err != nil {
-		h.mapDomainError(w, err)
+		h.mapDomainError(r.Context(), w, err)
 		return
 	}
 	items := make([]decisionView, 0, len(rows))

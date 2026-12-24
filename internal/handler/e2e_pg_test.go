@@ -22,6 +22,7 @@ import (
 	"github.com/superade/superade/internal/handler"
 	"github.com/superade/superade/internal/httpx"
 	"github.com/superade/superade/internal/identity"
+	"github.com/superade/superade/internal/observability"
 	"github.com/superade/superade/internal/service"
 	"github.com/superade/superade/internal/store"
 	"github.com/superade/superade/internal/store/sqlc"
@@ -30,13 +31,14 @@ import (
 
 // fixture 是带真实 PostgreSQL 的整站测试台（CI postgres:17 service；本地 docker）。
 type fixture struct {
-	t     *testing.T
-	srv   *httptest.Server
-	pool  *pgxpool.Pool
-	iss   *identity.TokenIssuer
-	chain *audit.Appender
-	q     *sqlc.Queries
-	h     *handler.Handler
+	t       *testing.T
+	srv     *httptest.Server
+	pool    *pgxpool.Pool
+	iss     *identity.TokenIssuer
+	chain   *audit.Appender
+	q       *sqlc.Queries
+	h       *handler.Handler
+	metrics *observability.Metrics
 }
 
 type envError struct {
@@ -97,7 +99,8 @@ func newFixture(t *testing.T) *fixture {
 	if err != nil {
 		t.Fatal(err)
 	}
-	f.chain = &audit.Appender{Key: []byte(strings.Repeat("C", 32))}
+	f.metrics = observability.NewMetrics()
+	f.chain = &audit.Appender{Key: []byte(strings.Repeat("C", 32)), OnAppend: f.metrics.ObserveAuditAppend}
 	idsvc, err := identity.NewService(identity.Deps{Pool: pool, Issuer: f.iss, Envelope: env, Chain: f.chain})
 	if err != nil {
 		t.Fatal(err)
@@ -110,12 +113,12 @@ func newFixture(t *testing.T) *fixture {
 	// MISON-8 的领域服务与 M4-C 共用同一 pool / 链密钥 / Gate：整站只有一个授权入口
 	// 和一条审计链，测试台也按这个装配，而不是另建一套。
 	hub := handler.NewDaemonHub(nil)
-	domain, err := service.New(pool, f.chain, service.Options{Steer: hub})
+	domain, err := service.New(pool, f.chain, service.Options{Steer: hub, Metrics: f.metrics})
 	if err != nil {
 		t.Fatalf("domain service: %v", err)
 	}
 	hub.SetService(domain)
-	f.h, err = handler.New(handler.Deps{Identity: idsvc, Issuer: f.iss, Gate: gate, Override: ov, Domain: domain, Hub: hub})
+	f.h, err = handler.New(handler.Deps{Identity: idsvc, Issuer: f.iss, Gate: gate, Override: ov, Domain: domain, Hub: hub, Metrics: f.metrics})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -129,7 +132,8 @@ func newFixture(t *testing.T) *fixture {
 	mux.HandleFunc("POST /api/v1/runs/{id}/merge", f.h.Require(authz.VerbMerge, "run", "", func(w http.ResponseWriter, _ *http.Request, _ context.Context, _ *identity.Principal) {
 		httpx.WriteJSON(w, http.StatusOK, map[string]bool{"ok": true})
 	}))
-	f.srv = httptest.NewServer(mux)
+	// M5-E：测试台与生产 main 同一条中间件链（指标 + request_id）。
+	f.srv = httptest.NewServer(observability.Wrap(mux, f.metrics))
 	t.Cleanup(f.srv.Close)
 	return f
 }

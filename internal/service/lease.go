@@ -213,6 +213,9 @@ func (s *Service) RecoverExpiredLeases(ctx context.Context, sub authz.Subject) (
 			if err != nil {
 				return newError(httpStatusInternal, "recover_run", err.Error())
 			}
+			// M5-E：回收成功一条 = 一次状态迁移 + 一次租约回收，两个视角都入账。
+			s.metrics.ObserveRunTransition(row.State, to)
+			s.metrics.ObserveLeaseReclaimed(to)
 			if err := s.releaseLease(ctx, tx, row.ID, updated); err != nil {
 				return err
 			}

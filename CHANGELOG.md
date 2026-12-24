@@ -26,6 +26,18 @@
   `GET /prs/{id}/diff`、`GET /runs/{id}/prs` 沿 run→issue→project 链对非成员
   统一同形 404，执行 agent 本人豁免。新增 `PATCH /projects/{id}/members/
   {memberType}/{memberId}` 角色变更别名（仅改已有成员，复用 upsert+审计单点）。
+- 可观测地基（`internal/observability`，SPEC-P1-01 §4 / ADR-015，M5-E）：
+  Prometheus `/metrics`（匿名可拉、不走 JWT，自托管暴露边界见文档）——HTTP 请求
+  计数/时延直方图（按 ServeMux 路由模板+方法+状态，未命中折叠 `not_found`）、
+  run 状态迁移计数（仅在真实落库处入账）、trigger_outcome 计数、入站回调
+  accept/reject/duplicate/dropped/limited 计数、租约回收计数、审计链单条 append
+  耗时直方图（`audit.Appender.OnAppend` 挂点）。结构化日志：
+  `SUPERADE_LOG_FORMAT=json` 可选（非法值显式告警退回 text），`X-Request-ID`
+  入站无则生成/合法则复用、响应回带、出站（VCS 调用）透传，错误日志经 slog 带
+  source（file:line）；标准库 `log.Printf` 桥接进同一出口。日志脱敏在 handler
+  层收口（敏感键整值替换 + 消息清扫 Bearer/key=value/DSN 密码段/裸 JWT），
+  password/token/refresh 泄漏由负向测试钉死。`docs/observability.md`：指标目录、
+  建议告警阈值（review 积压、blocked 率、回调拒绝率等）与值班 runbook。
 - CLI 最小集补齐（`cmd/cli`，SPEC-P1-03 §10）：`superade issue create|list|show`、
   `run list|show|log`（转录回放）、`review list|approve|reject --reason`、`daemon start`
   （封装 daemon 客户端，参数与 `cmd/daemon` 对齐）、`doctor`（server 可达 / 凭据有效 /

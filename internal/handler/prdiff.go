@@ -14,7 +14,7 @@ import (
 func (h *Handler) prDiff(w http.ResponseWriter, r *http.Request, _ context.Context, p *identity.Principal) {
 	files, err := h.domain.PRDiff(r.Context(), p.Subject(), r.PathValue("id"))
 	if err != nil {
-		h.mapDomainError(w, err)
+		h.mapDomainError(r.Context(), w, err)
 		return
 	}
 	httpx.WriteJSON(w, http.StatusOK, map[string]any{"files": files})

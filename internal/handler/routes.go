@@ -13,6 +13,7 @@ import (
 	"github.com/superade/superade/internal/authz"
 	"github.com/superade/superade/internal/httpx"
 	"github.com/superade/superade/internal/identity"
+	"github.com/superade/superade/internal/observability"
 	"github.com/superade/superade/internal/service"
 )
 
@@ -27,6 +28,8 @@ type Deps struct {
 	// Hub 是 daemon WS 连接表（MISON-10）；为空则 /api/v1/daemon/ws 不挂载。
 	Hub *DaemonHub
 	Log *log.Logger
+	// Metrics 是 M5-E 指标集（入站回调判定计数等）；nil 不采集。
+	Metrics *observability.Metrics
 }
 
 // Handler 承载 M4-C 的全部端点。
@@ -38,6 +41,7 @@ type Handler struct {
 	domain   *service.Service
 	hub      *DaemonHub
 	log      *log.Logger
+	metrics  *observability.Metrics
 	// 认证端点限流（AGENTS：登录/引导要限流防撞库）。
 	authLimiter *httpx.Limiter
 	// 入站回调限流（MISON-12）：机器流量宽一些，但必须有界（防刷审计链）。
@@ -54,7 +58,8 @@ func New(d Deps) (*Handler, error) {
 	}
 	return &Handler{
 		id: d.Identity, iss: d.Issuer, gate: d.Gate, override: d.Override,
-		domain: d.Domain, hub: d.Hub, log: lg, authLimiter: httpx.NewLimiter(10, 20),
+		domain: d.Domain, hub: d.Hub, log: lg, metrics: d.Metrics,
+		authLimiter:    httpx.NewLimiter(10, 20),
 		inboundLimiter: httpx.NewLimiter(60, 120),
 	}, nil
 }
@@ -124,7 +129,7 @@ func (h *Handler) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 	}
 	res, err := h.id.Bootstrap(r.Context(), identity.BootstrapInput(in))
 	if err != nil {
-		h.mapDomainError(w, err)
+		h.mapDomainError(r.Context(), w, err)
 		return
 	}
 	httpx.WriteJSON(w, http.StatusCreated, res)
@@ -143,7 +148,7 @@ func (h *Handler) handleLogin(w http.ResponseWriter, r *http.Request) {
 	}
 	u, b, err := h.id.Login(r.Context(), in.Email, in.Password)
 	if err != nil {
-		h.mapDomainError(w, err)
+		h.mapDomainError(r.Context(), w, err)
 		return
 	}
 	httpx.WriteJSON(w, http.StatusOK, map[string]any{"user": u, "bundle": b})
@@ -161,7 +166,7 @@ func (h *Handler) handleRefresh(w http.ResponseWriter, r *http.Request) {
 	}
 	b, userID, err := h.id.Refresh(r.Context(), in.RefreshToken)
 	if err != nil {
-		h.mapDomainError(w, err)
+		h.mapDomainError(r.Context(), w, err)
 		return
 	}
 	httpx.WriteJSON(w, http.StatusOK, map[string]any{"user_id": userID, "bundle": b})
@@ -170,7 +175,7 @@ func (h *Handler) handleRefresh(w http.ResponseWriter, r *http.Request) {
 func (h *Handler) handleLogout(w http.ResponseWriter, r *http.Request) {
 	p, err := h.authenticate(r)
 	if err != nil {
-		h.mapDomainError(w, err)
+		h.mapDomainError(r.Context(), w, err)
 		return
 	}
 	var in refreshReq
@@ -179,7 +184,7 @@ func (h *Handler) handleLogout(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := h.id.Logout(r.Context(), p.ActorID, in.RefreshToken); err != nil {
-		h.mapDomainError(w, err)
+		h.mapDomainError(r.Context(), w, err)
 		return
 	}
 	httpx.WriteJSON(w, http.StatusOK, map[string]bool{"ok": true})
@@ -188,7 +193,7 @@ func (h *Handler) handleLogout(w http.ResponseWriter, r *http.Request) {
 func (h *Handler) handleMe(w http.ResponseWriter, r *http.Request) {
 	p, err := h.authenticate(r)
 	if err != nil {
-		h.mapDomainError(w, err)
+		h.mapDomainError(r.Context(), w, err)
 		return
 	}
 	// 尽力解析当前空间（多空间未指明时 workspace/role 为空，memberships 仍完整）。
@@ -217,7 +222,7 @@ func (h *Handler) handleCreateWorkspace(w http.ResponseWriter, r *http.Request, 
 	}
 	res, err := h.id.CreateWorkspace(r.Context(), p.ActorID, in.Slug, in.Name)
 	if err != nil {
-		h.mapDomainError(w, err)
+		h.mapDomainError(r.Context(), w, err)
 		return
 	}
 	httpx.WriteJSON(w, http.StatusCreated, res)
@@ -226,7 +231,7 @@ func (h *Handler) handleCreateWorkspace(w http.ResponseWriter, r *http.Request, 
 func (h *Handler) handleListWorkspaces(w http.ResponseWriter, r *http.Request) {
 	p, err := h.authenticate(r)
 	if err != nil {
-		h.mapDomainError(w, err)
+		h.mapDomainError(r.Context(), w, err)
 		return
 	}
 	if p.ActorType != "user" {
@@ -235,7 +240,7 @@ func (h *Handler) handleListWorkspaces(w http.ResponseWriter, r *http.Request) {
 	}
 	ws, err := h.id.WorkspacesOf(r.Context(), p.ActorID)
 	if err != nil {
-		h.mapDomainError(w, err)
+		h.mapDomainError(r.Context(), w, err)
 		return
 	}
 	httpx.WriteJSON(w, http.StatusOK, map[string]any{"workspaces": ws})
@@ -254,7 +259,7 @@ func (h *Handler) handleCreateInvitation(w http.ResponseWriter, r *http.Request,
 	}
 	inv, err := h.id.CreateInvitation(r.Context(), p.ActorID, p.WorkspaceID, in.Email, in.Role)
 	if err != nil {
-		h.mapDomainError(w, err)
+		h.mapDomainError(r.Context(), w, err)
 		return
 	}
 	httpx.WriteJSON(w, http.StatusCreated, inv)
@@ -263,7 +268,7 @@ func (h *Handler) handleCreateInvitation(w http.ResponseWriter, r *http.Request,
 func (h *Handler) handleListInvitations(w http.ResponseWriter, r *http.Request, ctx context.Context, p *identity.Principal) {
 	list, err := h.id.ListPendingInvitations(r.Context(), p.WorkspaceID)
 	if err != nil {
-		h.mapDomainError(w, err)
+		h.mapDomainError(r.Context(), w, err)
 		return
 	}
 	httpx.WriteJSON(w, http.StatusOK, map[string]any{"invitations": list})
@@ -286,7 +291,7 @@ func (h *Handler) handleAcceptInvitation(w http.ResponseWriter, r *http.Request)
 		Token: r.PathValue("token"), Email: in.Email, Name: in.Name, Password: in.Password,
 	})
 	if err != nil {
-		h.mapDomainError(w, err)
+		h.mapDomainError(r.Context(), w, err)
 		return
 	}
 	httpx.WriteJSON(w, http.StatusOK, map[string]any{"user": u, "bundle": b})
@@ -295,7 +300,7 @@ func (h *Handler) handleAcceptInvitation(w http.ResponseWriter, r *http.Request)
 func (h *Handler) handleListMembers(w http.ResponseWriter, r *http.Request, ctx context.Context, p *identity.Principal) {
 	members, err := h.id.ListMembers(r.Context(), p.WorkspaceID)
 	if err != nil {
-		h.mapDomainError(w, err)
+		h.mapDomainError(r.Context(), w, err)
 		return
 	}
 	httpx.WriteJSON(w, http.StatusOK, map[string]any{"members": members})
@@ -312,7 +317,7 @@ func (h *Handler) handleUpdateMember(w http.ResponseWriter, r *http.Request, ctx
 		return
 	}
 	if err := h.id.UpdateMemberRole(r.Context(), p.ActorInfo(), p.WorkspaceID, r.PathValue("userId"), in.Role); err != nil {
-		h.mapDomainError(w, err)
+		h.mapDomainError(r.Context(), w, err)
 		return
 	}
 	httpx.WriteJSON(w, http.StatusOK, map[string]bool{"ok": true})
@@ -320,7 +325,7 @@ func (h *Handler) handleUpdateMember(w http.ResponseWriter, r *http.Request, ctx
 
 func (h *Handler) handleRemoveMember(w http.ResponseWriter, r *http.Request, ctx context.Context, p *identity.Principal) {
 	if err := h.id.RemoveMember(r.Context(), p.ActorInfo(), p.WorkspaceID, r.PathValue("userId")); err != nil {
-		h.mapDomainError(w, err)
+		h.mapDomainError(r.Context(), w, err)
 		return
 	}
 	httpx.WriteJSON(w, http.StatusOK, map[string]bool{"ok": true})
@@ -337,7 +342,7 @@ func (h *Handler) handleIssueAgentToken(w http.ResponseWriter, r *http.Request, 
 	// 空 body 合法（默认 TTL）。
 	raw, err := io.ReadAll(io.LimitReader(r.Body, httpx.MaxBody))
 	if err != nil {
-		h.mapDomainError(w, err)
+		h.mapDomainError(r.Context(), w, err)
 		return
 	}
 	if len(bytes.TrimSpace(raw)) > 0 {
@@ -349,7 +354,7 @@ func (h *Handler) handleIssueAgentToken(w http.ResponseWriter, r *http.Request, 
 	ttl := time.Duration(in.TTLSeconds) * time.Second
 	token, exp, err := h.id.IssueAgentToken(r.Context(), p.ActorInfo(), p.WorkspaceID, r.PathValue("id"), ttl)
 	if err != nil {
-		h.mapDomainError(w, err)
+		h.mapDomainError(r.Context(), w, err)
 		return
 	}
 	httpx.WriteJSON(w, http.StatusOK, map[string]any{
@@ -372,7 +377,7 @@ func (h *Handler) handleHumanOverride(w http.ResponseWriter, r *http.Request, ct
 		RunID: r.PathValue("id"), Reason: in.Reason, HeadSHA: in.HeadSHA,
 	})
 	if err != nil {
-		h.mapDomainError(w, err)
+		h.mapDomainError(r.Context(), w, err)
 		return
 	}
 	httpx.WriteJSON(w, http.StatusOK, res)

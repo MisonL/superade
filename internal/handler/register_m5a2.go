@@ -37,7 +37,7 @@ func (h *Handler) updateProjectMemberRole(w http.ResponseWriter, r *http.Request
 	pm, err := h.domain.UpdateProjectMemberRole(r.Context(), sub, r.PathValue("id"),
 		r.PathValue("memberType"), r.PathValue("memberId"), req.Role)
 	if err != nil {
-		h.mapDomainError(w, err)
+		h.mapDomainError(r.Context(), w, err)
 		return
 	}
 	httpx.WriteJSON(w, http.StatusOK, toProjectMember(pm))
