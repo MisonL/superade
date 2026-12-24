@@ -1,8 +1,8 @@
 package service
 
 // 最小配置 CRUD（MISON-12 Web 闭环所需）：agent 建/列 + runtime 列。
-// 完整 agent 配置（skills/reach policy/model_provider 绑定）属后续 issue，
-// 这里只补"能派 run"的必要面。
+// agent 配置面：技能绑定已交付（MISON-33，见 skills.go 与 /agents/{id}/skills）；
+// reach policy / model_provider 绑定属后续 issue，这里仍只补"能派 run"的必要面。
 
 import (
 	"context"

@@ -8,6 +8,21 @@
 
 ### Added
 
+- **Skills 最简可用（数字员工带技能上岗）**（MISON-33，M3-D，SPEC-P1-02 §10「P1 Should 最简可先只
+  `skill`+`agent_skill_binding`」）：`skill` 表 expand 增 `description`/`content`/`visibility`/
+  `created_by*`/时间戳/软删（迁移 `0014_skill_content`，附可执行 down）。新增 REST：
+  `GET/POST /api/v1/skills`、`GET/PATCH/DELETE /api/v1/skills/{id}`（名字空间内唯一，重名 409；
+  可见性沿用 agent 同规则——private 仅创建者/空间管理员可见可编辑，越权按不存在；PATCH 部分更新且
+  revision 单调 +1；DELETE 软删、收紧到 owner/admin）；`GET/PUT /api/v1/agents/{id}/skills` 整组替换
+  绑定（同事务原子：混入不存在/已软删 id 显式 400、旧绑定原样保留；非管理员不得绑定他人 private），
+  绑定动作写事件脊柱（`skill.create/update/delete`、`agent.skills_update`）。run 注入按 ADR-018 §1
+  最小上下文：`RunPrompt` 现读绑定拼装技能段（名字序稳定），单条 2000 / 总量 6000 rune 双预算，超限
+  截断或整条省略并留 `skills_truncated` 显式标记 + WARN 日志 + run.start 载荷回传引用
+  （`LaunchSpec` 增 `SkillsRef` 最小结构）；绑定变更只影响下一次 run 组装，在跑 run 的提示词不受影响。
+  CLI 增 `superade skill list|get|create|bind`（`--content-file` 收多行正文，`--skills ""` 全解绑）；
+  Web 增 /skills 技能库页与数字员工页技能绑定视图（中文文案）。完整 Skills 生态（Marketplace/版本
+  分发/跨空间共享/依赖图）属 P2，不在本次。
+
 - **Gitee 代码托管适配**（MISON-30，M3 / SPEC-P1-01 §4 P1b Must、§7 M3 exit，SPEC-P1-04 §一
   「首批托管 P1b=Gitee」）：新增 `internal/vcs/gitee.go` Gitee 公开 v5 适配器（开 PR、读 PR
   状态与 `head_sha`、以提交检查 check-runs 回读该 SHA 的 CI 结论、合并门），经 `internal/vcs`
