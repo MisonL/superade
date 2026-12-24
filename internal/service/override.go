@@ -13,6 +13,7 @@ import (
 
 	"github.com/superade/superade/internal/audit"
 	"github.com/superade/superade/internal/authz"
+	"github.com/superade/superade/internal/observability"
 	"github.com/superade/superade/internal/store/sqlc"
 	"github.com/superade/superade/internal/tenancy"
 )
@@ -29,7 +30,20 @@ type OverrideService struct {
 	q     *sqlc.Queries
 	gate  authz.Gate
 	chain *audit.Appender
+	// ctxSink 把 override 结论落到 issue_context（MISON-22）。未接线时不阻断旁路
+	// （override 是止损通道），但会 WARN 一条：那等于 Must#13 少一个写入方，属装配缺失。
+	ctxSink IssueContextSink
 }
+
+// IssueContextSink 是 human_override 的上下文回写口，由 *Service 实现
+// （两者同包，方法不导出，避免变成对外可实现的旁路）。
+type IssueContextSink interface {
+	recordOverrideTx(ctx context.Context, tx pgx.Tx, q *sqlc.Queries, wsID string, sub authz.Subject,
+		issueID, runID, reason, headSHA string) error
+}
+
+// SetIssueContextSink 接线上下文回写（cmd/server 在领域服务建好后调用一次）。
+func (o *OverrideService) SetIssueContextSink(sink IssueContextSink) { o.ctxSink = sink }
 
 func NewOverride(pool *pgxpool.Pool, gate authz.Gate, chain *audit.Appender) (*OverrideService, error) {
 	if pool == nil || gate == nil || chain == nil {
@@ -107,6 +121,17 @@ func (o *OverrideService) HumanOverride(ctx context.Context, s authz.Subject, in
 			},
 		})
 		if err != nil {
+			return err
+		}
+		// MISON-22：override 是"人已确认"的结论，与审计同事务写进 issue_context，
+		// 后续返工/续跑的 run 才继承得到这条旁路。未接线时不阻断旁路（override 是
+		// 止损通道），但那等于 Must#13 少一个写入方，属于装配缺失——必须喊出来。
+		if o.ctxSink == nil {
+			observability.Logger(ctx).Warn("service: human_override 未接 issue_context 回写，"+
+				"这条人已确认的结论不会进入后续 run 的上下文（检查 cmd/server 的 SetIssueContextSink 装配）",
+				"run_id", run.ID, "issue_id", run.IssueID)
+		} else if err := o.ctxSink.recordOverrideTx(ctx, tx, q, wsID, s, run.IssueID, run.ID,
+			reason, derefStr(updated.EvidenceHeadSha)); err != nil {
 			return err
 		}
 		out = &OverrideResult{RunID: run.ID, VerifiedBy: derefStr(updated.EvidenceVerifiedBy), Seq: ev.Seq}

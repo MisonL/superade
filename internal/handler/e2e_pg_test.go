@@ -118,6 +118,8 @@ func newFixture(t *testing.T) *fixture {
 		t.Fatalf("domain service: %v", err)
 	}
 	hub.SetService(domain)
+	// MISON-22：与 main 一样接线 issue_context 回写，测试台与生产的装配形状保持一致。
+	ov.SetIssueContextSink(domain)
 	f.h, err = handler.New(handler.Deps{Identity: idsvc, Issuer: f.iss, Gate: gate, Override: ov, Domain: domain, Hub: hub, Metrics: f.metrics})
 	if err != nil {
 		t.Fatal(err)

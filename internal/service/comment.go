@@ -112,6 +112,13 @@ func (s *Service) CreateComment(ctx context.Context, sub authz.Subject, in Creat
 			return err
 		}
 		res.Comment = cm
+		// MISON-22：人回一条不是 inquire 的评论，就当作对上一条待确认项的答复
+		// （inquire 之后人的回复通常就是普通评论）。没有待确认项时不写不审计。
+		if sub.ActorType == string(domain.ActorUser) && intent != string(domain.IntentInquire) {
+			if err := s.answerOpenQuestionTx(ctx, tx, q, wsID, sub, cm.IssueID, "", cm.Content, "comment"); err != nil {
+				return err
+			}
+		}
 		if intent == "" {
 			return nil
 		}
@@ -228,6 +235,12 @@ func (s *Service) resolveTriggers(
 				return err
 			}
 			if err := s.recordOutcome(ctx, tx, q, wsID, sub, cm, "run", res.run.ID, "blocked", "inquire_awaiting_human", out); err != nil {
+				return err
+			}
+			// MISON-22：inquire 抛出的问题进 issue_context（run 阻塞等人答，
+			// 续跑与二次 run 都要看得见"问过什么、答了没有"）。
+			if err := s.recordQuestionTx(ctx, tx, q, wsID, sub, cm.IssueID,
+				"inquire_awaiting_human", cm.Content, res.run.ID); err != nil {
 				return err
 			}
 		case domain.ActionWake:

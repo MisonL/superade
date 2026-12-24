@@ -99,6 +99,8 @@ func (h *Handler) Register(mux *http.ServeMux) {
 	}
 	// MISON-29：RBAC 收尾件路由（PATCH 角色变更别名；内部自守卫 domain nil）。
 	h.registerM5A2(mux)
+	// MISON-22：issue_context 结构化状态（GET/PATCH /issues/{id}/context；内部自守卫 domain nil）。
+	h.registerIssueContext(mux)
 }
 
 func (h *Handler) rate(next http.HandlerFunc) http.HandlerFunc {

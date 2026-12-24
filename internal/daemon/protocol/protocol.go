@@ -170,6 +170,10 @@ type RunStartPayload struct {
 	Prompt     string `json:"prompt"`
 	// ResumeSessionRef：返工/续跑时携带上一段会话引用（能力协商 sessionReuse）。
 	ResumeSessionRef string `json:"resume_session_ref,omitempty"`
+	// ContextRevision / ContextTruncated：MISON-22 注入的 issue_context 版本与
+	// 截断标记（daemon 侧据此记录日志，超限不静默）。
+	ContextRevision  int32 `json:"context_revision,omitempty"`
+	ContextTruncated bool  `json:"context_truncated,omitempty"`
 }
 
 type RunPreparedPayload struct {

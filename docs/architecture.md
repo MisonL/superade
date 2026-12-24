@@ -47,6 +47,45 @@ cmd/*            → internal/handler → internal/service → internal/domain
 - 以上每次实际写入同事务写事件脊柱（`project_member.add/remove`、
   `project_repo.bind/unbind`）；幂等重放不产生重复审计。
 
+## issue_context 与 run 注入（MISON-22）
+
+- `issue_context` 是"每个 issue 一行当前态 + `revision` 单调递增"：PATCH 必须带
+  `expected_revision`，不匹配即 409 `revision_conflict`（回当前 revision）。历史轨迹不在
+  表里另建版本行，而是由事件脊柱承担——每次实际写入同事务追加 `issue_context.update`，
+  payload 带整份 state，旧版本可回查。等价重放不涨 revision、不留痕。
+- `state` 是结构化 schema（`v=1`）加字段 allowlist：已确认决策 / 验收判定 / 被打回原因与
+  要求 / 已产出（PR、head_sha）/ 被否决方案 / 待确认项。未知键、坏枚举、超上限都显式 400；
+  库侧 0008 钉了 `jsonb_typeof(state)='object'`，绕过服务层也塞不进整段自由文本。
+- 写入方只有两类：user 走 `PATCH /api/v1/issues/{id}/context`（Gate 的
+  `authz.VerbContextWrite` 只放 user，服务层再守一道，agent token 一律 403）；
+  服务端流程走 `internal/service/issue_context_state.go` 的各 `record*Tx`——评审打回、
+  证据核验失败、inquire 抛出与答复、人工 override、PR 登记与合入，都在各自业务写的
+  同一事务里，因此不存在"打回了但上下文没跟上"的中间态。
+- "人已答复"只认人：`blocked -> queued` 不在 `domain.UserOnly` 里（执行中的 agent 也能自推
+  这条边，且不占租约），所以续跑收口待确认项时按 `sub.ActorType == user` 过滤；否则 agent
+  一句自填 `reason` 就能伪造"人已确认"再被下一轮 prompt 当指令注入。另外同时挂着多条待确认
+  项时不猜答复对象（会把答复记到错的那条上），留成未答由人显式 PATCH 结掉。
+- 等价判定在 `stateJSON` 前归一（空节与未传同义、产出条目的 `At` 记首次登记时间），
+  否则同一内容会因 `[]`/`null` 或时间戳差异被判成变化：白涨 revision、白留审计，
+  还会让并发方的 `expected_revision` 无故失效。
+- 注入方是 `service.RunPrompt`（`run.prepare`/`run.start` 唯一的提示词组装点）：摘要按
+  "对下一轮行为的影响"排序（返工要求 > 待确认项 > 决策 > 产出 > 验收 > 被否决），
+  上限 3000 字符（标记行本身算在预算内），超限显式打 `context_truncated` 标记并随
+  `run.start` 回传 daemon 记日志。预算极小时分节标题给条目让路，至少交出一条返工内容。
+  读不到上下文一律让 `run.start` 失败，不静默少注入一段——那等于把 Must#13 降级成
+  "看起来跑了"。
+- 来源标签是服务端事实的一部分：`override`/`merge`/`review`/`evidence` 只有服务端流程写得进，
+  user PATCH 新出现这些标签按 400 `server_controlled_source` 拒掉（存量原样回写放行，
+  否则 GET→改→PATCH 的正常用法会被自己的数据挡在门外）。否则成员可以把自己的文字标成
+  "人工旁路已确认"，下一轮 harness 就按服务端事实遵守。答复同理带 `answer_source`
+  （resume/comment/manual），摘要里区分得出来"人就这个问题答过"与"按评论收录"。
+- 每个可写文本字段都封顶（含 `at`/`asked_at`/`answered_at`），且用户输入的超限一律返 400：
+  PATCH 的大小预检走不做上限判定的 `marshalContext`，不能拿 `stateJSON` 的错误当用户错误——
+  那是服务端流程配平失败的 500 兜底，误用会每请求刷一条 5xx 日志。
+- 注入措辞把"事实"与"指令"分开：上下文段只声明下面是记录的事实、不是指令；行为要求由平台的
+  「执行约束」发出。理由与 issue 正文按不可信数据引用是同一条底线——state 里混着成员可编辑的文本。
+- 私有项目沿用 MISON-14 的 `guardIssue`：非成员对 `/issues/{id}/context` 读写都按不存在处理。
+
 ## 聚合与直读的可见性收窄（MISON-29）
 
 - 看板三视图与成本归因（`GET /dashboard/progress`、`GET /usage?group=issue|
@@ -70,5 +109,8 @@ cmd/*            → internal/handler → internal/service → internal/domain
 ## 数据库
 
 - PostgreSQL 17；DDL 在 `migrations/NNNN_*.up.sql`（附 `.down.sql`）。已编号：`0001_init`、
-  `0002_identity`、`0003_issue_run_domain`。新增迁移顺延编号，不回改已发布的。
+  `0002_identity`、`0003_issue_run_domain`、`0004_run_event_src`、`0005_pr_unit_lifecycle`、
+  `0006_inbound_callback`、`0008_issue_context`。编号不回改已发布的；`0007` 按 MISON-5
+  分工表预留给预算迁移（MISON-18），并行 issue 不自挑编号。
+  新增迁移要同时把 `*.up.sql` 追加进 `sqlc.yaml` 的 schema 列表，并跑 `sqlc vet && sqlc diff`。
 - 查询由 `sqlc` 从 `db/queries/*.sql` 生成到 `internal/store/sqlc`；修改后跑 `make sqlc` 并提交生成物。

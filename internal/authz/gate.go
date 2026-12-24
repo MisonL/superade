@@ -25,6 +25,8 @@ const (
 	VerbInvoke          = "invoke"
 	VerbProjectMember   = "project.member_manage"
 	VerbProjectRepo     = "project.repo_manage"
+	// MISON-22：issue_context 结构化状态。读随 issue 可读性；写仅人类（服务端流程另走内部口）。
+	VerbContextWrite = "issue_context.write"
 )
 
 // rolesFor 是 verb -> 允许的 membership 角色。
@@ -48,6 +50,8 @@ var rolesFor = map[string]map[string]bool{
 	// MISON-14：私有项目成员/仓库管理仅 workspace owner/admin（SPEC-P1-01 §4-1）。
 	VerbProjectMember: {"owner": true, "admin": true},
 	VerbProjectRepo:   {"owner": true, "admin": true},
+	// 上下文是"决策与返工要求"的权威记录：readonly 角色不能改（SPEC-P1-02 §5）。
+	VerbContextWrite: {"owner": true, "admin": true, "member": true},
 }
 
 // actorsFor 是 verb -> 允许的 actor 类型。缺省 = user/agent/system 均可（角色表继续收紧）。
@@ -64,6 +68,8 @@ var actorsFor = map[string]map[string]bool{
 	VerbAgentToken:      {"user": true},
 	VerbProjectMember:   {"user": true},
 	VerbProjectRepo:     {"user": true},
+	// P1a Must#13 的边界：agent token 不得直接写 issue_context（只有 user 与服务端流程）。
+	VerbContextWrite: {"user": true},
 }
 
 // RBAC 是 M1 最小权限矩阵的 Gate 实现（ADR-014 §2：判定收口单一入口）。
