@@ -8,6 +8,26 @@
 
 ### Added
 
+- **MyGo 桌面开箱（内置 daemon / WebView 检测降级）**（MISON-34，M3 / SPEC-P1-01 §4 P1b Must、
+  ADR-001 / ADR-015 端形态）：新增 `cmd/desktop`（`superade-desktop run|doctor|version`）与
+  `internal/desktop` 核心包。桌面以子进程拉起并监管本机 server 与 embedded daemon：内核级
+  单实例锁（强杀后随进程消亡自动释放）、`/healthz` 有界健康探测、崩溃有界重启（10 分钟窗口
+  5 次、指数退避封顶 30s、超限停下指向日志）、Ctrl-C/SIGTERM 优雅停机、日志与运行状态归集
+  `~/.superade/desktop`（数据目录 0700、密钥/状态/token 文件 0600；首启自动生成 server 三把
+  密钥）。数据默认全本地：`SUPERADE_HTTP_ADDR` 通配监听收敛为 127.0.0.1 并显式提示，呼应
+  「代码不出本机」。前端承载 = 系统 WebView 原生窗口（MyGo，`github.com/egoist/mygo` v0.11.1，
+  MIT 许可、纯 Go 无 cgo——ADR-001 指定框架，依赖经 build tag `superade_mygo` 隔离，默认构建
+  不含）；WebView 检测不可用自动降级系统默认浏览器打开 `--ui-url` 并打印明确指引，两条 UI 路
+  都不通时报错给手动访问指引、不留白屏挂死；`--frontend auto|webview|browser` 显式指定不可用
+  即报错不静默换路，决策函数注入 stub 全矩阵单测。`superade-desktop doctor --output json` 逐项
+  自检二进制/端口健康/进程态/数据库/WebView 可用性/前端决策。Makefile 新增 `desktop` 目标
+  （darwin 必做；MyGo 无 cgo，linux/windows 交叉编译门同过），CI 新增 `desktop` job（单测 +
+  带 tag 编译/vet + 四平台交叉编译门，不跑 GUI）。测试覆盖崩溃重启上限、单实例互斥、优雅退出、
+  残留进程组回收、token/URL/数据目录解析与降级决策矩阵；GUI 手工验收清单写入 README 桌面小节。
+  **构建口径变化**：MyGo 依赖要求 Go >= 1.27.3，主模块 `go` 行相应从 1.26.0 上调（CI 经
+  `go-version-file` 自动跟随）。边界：自动更新、签名公证与安装包分发后置；无新迁移。
+
+
 - **外部身份待认领队列（claim API / Web / CLI）**（MISON-32，M3 / SPEC-P1-03 §0(c)）：
   把「未绑定外部身份来件挂起」做成可操作闭环。迁移 `0013_claim_record` 为 `pending_claim`
   expand 补 `claimed_by`/`claimed_at`（附可执行 down 与队列索引），sqlc 生成物随交。新增

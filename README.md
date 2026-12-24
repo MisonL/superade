@@ -5,7 +5,7 @@
 TypeScript + React + Next；桌面端 MyGo。
 
 [![ci](https://github.com/MisonL/superade/actions/workflows/ci.yml/badge.svg)](https://github.com/MisonL/superade/actions/workflows/ci.yml)
-[![go](https://img.shields.io/badge/go-1.26-00ADD8?logo=go&logoColor=white)](go.mod)
+[![go](https://img.shields.io/badge/go-1.27-00ADD8?logo=go&logoColor=white)](go.mod)
 [![license](https://img.shields.io/badge/license-AGPL--3.0-blue)](LICENSE)
 [![release](https://img.shields.io/github/v/release/MisonL/superade?display_name=tag&include_prereleases)](https://github.com/MisonL/superade/releases)
 
@@ -23,14 +23,14 @@ agent 在租约（lease）保护下执行 run，状态机、证据核验、审�
 
 ```console
 $ make build && ./bin/superade version
-superade v0.1.0 commit=abc1234 built=2026-12-23T08:00:00Z go1.26.0 linux/amd64
+superade v0.1.0 commit=abc1234 built=2026-12-23T08:00:00Z go1.27.3 linux/amd64
 
 $ ./bin/superade version -json
 {
   "version": "0.1.0",
   "commit": "abc1234",
   "date": "2026-12-23T08:00:00Z",
-  "go_version": "go1.26.0",
+  "go_version": "go1.27.3",
   "platform": "linux/amd64",
   "dirty": false
 }
@@ -38,7 +38,7 @@ $ ./bin/superade version -json
 
 ## 快速开始
 
-前置：Go（版本见 `go.mod`，当前 1.26）、PostgreSQL 17（或 Docker）。
+前置：Go（版本见 `go.mod`，当前 1.27.3——桌面开箱的 MyGo 依赖要求）、PostgreSQL 17（或 Docker）。
 
 ```console
 # 1. 起一个本地 PostgreSQL 17（演示用 trust 认证，仅限本机）
@@ -101,6 +101,46 @@ superade doctor                        # 三查：server 可达、凭据有效�
 或环境变量读取，不上命令行明文历史；`--server` / `--workspace` 缺省沿用登录态。
 CLI 只走公开 `/api/v1` REST，不开特权通道——agent token 调 `review` 会如实收到服务端 403。
 
+## 桌面（MyGo 开箱，P1b）
+
+个人档桌面端（ADR-001 / ADR-015）：单个 Go 二进制把 server 与 embedded daemon
+以子进程拉起并监管，Web UI 用系统 WebView 开原生窗口，检测不可用自动降级系统
+默认浏览器——绝不白屏卡死。数据默认全本地（127.0.0.1 + `~/.superade/desktop`），
+呼应「开箱即用 + 代码不出本机」。
+
+```console
+make build && make desktop       # 桌面需 Go >= 1.27（MyGo 依赖）；bin/superade-desktop
+export SUPERADE_DATABASE_URL='postgres://postgres@localhost:5432/superade?sslmode=disable'
+./bin/superade-desktop run       # 起本机 server（首启自动生成密钥，0600）+ 打开 UI
+```
+
+行为与配置：
+
+| 项 | 说明 |
+| --- | --- |
+| 单实例 | 内核级文件锁；桌面被强杀后锁随进程消亡，重开自动回收残留子进程组 |
+| 监管 | server/daemon 崩溃有界重启（10 分钟窗口 5 次，指数退避封顶 30s），超限停下并指向日志 |
+| 日志/状态 | 归集 `~/.superade/desktop/logs/{server,daemon}.log` 与 `runtime.json`（0600） |
+| WebView 检测/降级 | 系统 WebView 可用（macOS WKWebView / Linux WebKitGTK / Windows WebView2）则开原生窗口；否则降级 `xdg-open`/`open`/`rundll32` 打开 `--ui-url` 并在 CLI 给出指引。默认二进制未带窗口绑定时同样走降级 |
+| embedded daemon | 配置 `SUPERADE_AGENT_TOKEN`（或写入数据目录 `agent-token` 文件，0600）后随桌面一起起；未配置则明示跳过与获取方式，不静默 |
+| 前端选择 | `--frontend auto\|webview\|browser`（默认 auto；显式指定不可用时直接报错给指引，不静默换路） |
+| 自检 | `superade-desktop doctor --output json`：二进制/端口健康/进程态/数据库/WebView 可用性/前端决策逐项 pass-fail |
+| 停机 | Ctrl-C / SIGTERM 优雅停掉 server 与 daemon 后退出（Windows 无跨进程 SIGTERM，按终止处理） |
+
+### 手工验收清单（GUI 不进 CI）
+
+1. **启动**：`make build && make desktop`，起好 PostgreSQL 后跑 `./bin/superade-desktop run`——
+   server 就绪提示出现，Web UI 打开（原生窗口或浏览器，取决于 WebView 检测）。
+2. **窗口显示**：带 `-tags superade_mygo` 的桌面二进制 + 有 WebView 运行时：原生窗口加载
+   Web UI；关闭窗口即优雅停止本机服务并释放单实例锁。
+3. **降级路径**：用默认二进制（无 tag）或 `--frontend browser` 跑 run：CLI 打印降级原因，
+   系统默认浏览器打开 UI；无图形会话时打印两路皆不可用的手动指引，前台不挂死。
+4. **强杀后重开**：`kill -9` 桌面进程，直接重跑 `run`——锁已随进程释放，残留 server/daemon
+   进程组被自动回收，服务重开恢复正常（首启生成物不重复创建）。
+
+边界（后置，见 issue MISON-34）：不做自动更新、签名公证与安装包分发；桌面复用
+`superade init/login/daemon/doctor` 的既有契约，不重写首启引导。
+
 ## 效率指标（SPEC-P1-01 §6，M2 起可采）
 
 `GET /api/v1/metrics/summary` 汇总团队级效率与成本（可选 `?window=7d|30d|90d` 与
@@ -124,6 +164,7 @@ CLI 只走公开 `/api/v1` REST，不开特权通道——agent token 调 `revie
 
 ```console
 make build        # 编译 server / daemon / superade 到 bin/（注入版本信息）
+make desktop      # 编译 bin/superade-desktop（MyGo 系统 WebView，Go >= 1.27；见 README 桌面小节）
 make test         # 单元测试；未设置 SUPERADE_TEST_DATABASE_URL 时跳过 PG 测试
 make test-db      # 含 PostgreSQL 17 迁移往返与落库契约测试
 make vet          # go vet ./...
@@ -142,6 +183,8 @@ make clean        # 清掉 bin/ dist/
 | `cmd/server` | HTTP/WebSocket 服务端（REST `/api/v1`、健康检查） |
 | `cmd/daemon` | 跑在用户机器上的执行器：领取 run、执行 agent、上报证据 |
 | `cmd/cli` | `superade` 命令行：version / init / login / migrate / issue / sample / run / review / daemon / doctor |
+| `cmd/desktop` | `superade-desktop`：run / doctor / version（MISON-34 桌面开箱） |
+| `internal/desktop` | 本机进程监管、单实例锁、WebView 检测/降级决策（依赖按 build tag 隔离） |
 | `web/` | Web 端（Next.js + TypeScript + React）：闭环 UI、看板、路由预览、评审 |
 | `internal/daemon` | daemon 客户端与 OS 级最小隔离（单元目录/env 洗除/出网 allowlist） |
 | `internal/domain` | 纯领域规则：run 状态机（14 态 + 守卫）、触发意图映射，不依赖 DB/HTTP |
