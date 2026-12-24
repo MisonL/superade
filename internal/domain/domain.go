@@ -43,11 +43,18 @@ const (
 	NotifyRejected = "rejected" // 评审打回（返工开始，相关人要知情）
 	NotifyBlocked  = "blocked"  // run 阻塞（证据缺失/等人答复）
 	NotifyMerged   = "merged"   // 合并完成（本轮交付闭环）
-	NotifyKindAll  = "*"        // 偏好通配：整渠道静音
+	// MISON-18（M5-C）软性预算告警：warn=用量到达预警阈值，over=超出预算上限。
+	// 两者都只发信号不拦 run（预算是治理可见性，不是门禁），受众是 workspace owner/admin。
+	NotifyBudgetWarn = "budget_warn"
+	NotifyBudgetOver = "budget_over"
+	NotifyKindAll    = "*" // 偏好通配：整渠道静音
 )
 
 // NotifyKinds 是允许落库与出现在偏好里的显式 kind 集合。
-var NotifyKinds = []string{NotifyReview, NotifyRejected, NotifyBlocked, NotifyMerged}
+var NotifyKinds = []string{
+	NotifyReview, NotifyRejected, NotifyBlocked, NotifyMerged,
+	NotifyBudgetWarn, NotifyBudgetOver,
+}
 
 const (
 	ActorUser  ActorType = "user"

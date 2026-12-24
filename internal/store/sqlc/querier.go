@@ -30,6 +30,10 @@ type Querier interface {
 	// runtime_id 传 NULL 表示解绑（daemon 下线或 agent 迁走）。
 	BindAgentRuntime(ctx context.Context, arg BindAgentRuntimeParams) (Agent, error)
 	BindProjectRepo(ctx context.Context, arg BindProjectRepoParams) (ProjectRepo, error)
+	// spent/has_unknown：since 为 NULL = 全量期（total）；传 UTC 月初 = 当期（monthly）。
+	// project_id 为 NULL 只统计全空间；非空只统计该项目 issue 的 run。
+	// 软删 issue 的用量照旧计入（花掉的钱是事实，口径与 UsageByAgent 一致）。
+	BudgetSpend(ctx context.Context, arg BudgetSpendParams) (BudgetSpendRow, error)
 	CanonicalJSON(ctx context.Context, dollar_1 []byte) (string, error)
 	// 不变量：同 agent 同 issue 串行。入队前检查是否已有未终态 run。
 	CountActiveRunsByAgentIssue(ctx context.Context, arg CountActiveRunsByAgentIssueParams) (int64, error)
@@ -81,6 +85,7 @@ type Querier interface {
 	// MISON-11（M4-E）：workspace_unit / pr_ref / repo 的领域查询（均带 workspace_id）。
 	// ---------------------------------------------------------------- workspace_unit
 	CreateWorkspaceUnit(ctx context.Context, arg CreateWorkspaceUnitParams) (WorkspaceUnit, error)
+	DeleteBudget(ctx context.Context, arg DeleteBudgetParams) (pgconn.CommandTag, error)
 	DeleteMembership(ctx context.Context, arg DeleteMembershipParams) (string, error)
 	DeleteModelProvider(ctx context.Context, arg DeleteModelProviderParams) error
 	DeleteProjectMember(ctx context.Context, arg DeleteProjectMemberParams) error
@@ -104,6 +109,7 @@ type Querier interface {
 	GetAgent(ctx context.Context, arg GetAgentParams) (Agent, error)
 	GetAgentInWorkspace(ctx context.Context, arg GetAgentInWorkspaceParams) (Agent, error)
 	GetAuthSessionByTokenHash(ctx context.Context, tokenHash []byte) (AuthSession, error)
+	GetBudget(ctx context.Context, arg GetBudgetParams) (Budget, error)
 	GetChainHead(ctx context.Context, workspaceID string) (ChainHead, error)
 	GetComment(ctx context.Context, arg GetCommentParams) (Comment, error)
 	GetEncryptionKey(ctx context.Context, arg GetEncryptionKeyParams) (EncryptionKey, error)
@@ -166,6 +172,9 @@ type Querier interface {
 	GetRunCostCheck(ctx context.Context, arg GetRunCostCheckParams) (RunCostCheck, error)
 	// 状态迁移必须先锁行：并发双写时第二条迁移读到的是已提交的旧状态，CAS 才能判失败。
 	GetRunForUpdate(ctx context.Context, arg GetRunForUpdateParams) (Run, error)
+	// 告警评估取 run 归属的项目（无项目归空串）：workspace 级预算不依赖它，
+	// 项目级预算用它判定这次消耗该记到哪个项目预算头上。软删 issue 也解析（钱已花）。
+	GetRunIssueProject(ctx context.Context, arg GetRunIssueProjectParams) (string, error)
 	// 读单 run 的累计用量（验收/测试与后续计费展示用）。
 	GetRunUsage(ctx context.Context, runID string) (RunUsage, error)
 	GetRuntime(ctx context.Context, arg GetRuntimeParams) (Runtime, error)
@@ -175,6 +184,9 @@ type Querier interface {
 	GetWorkspace(ctx context.Context, id string) (Workspace, error)
 	GetWorkspaceBySlug(ctx context.Context, slug string) (Workspace, error)
 	GetWorkspaceUnit(ctx context.Context, arg GetWorkspaceUnitParams) (WorkspaceUnit, error)
+	// 台账占位即去重：同 (budget, period, level) 只有第一次插入会影响 1 行，
+	// 影响 0 行 = 本期该阈值已告警过，调用方据此不再发通知（恰好一次的落点）。
+	InsertBudgetAlert(ctx context.Context, arg InsertBudgetAlertParams) (pgconn.CommandTag, error)
 	// daemon 转录上报：(run_id, seq, src) 主键即重放去重键。0 行（ErrNoRows）表示
 	// 该 seq 已入库 —— 断线重放的正常路径，不算错误，用量等副作用不得二次应用。
 	InsertDaemonRunEvent(ctx context.Context, arg InsertDaemonRunEventParams) (RunEvent, error)
@@ -185,6 +197,18 @@ type Querier interface {
 	// mention-candidates（SPEC-P1-03 §5）：当前空间可见 agent 的候选集，模糊过滤在 service 层做。
 	ListAgentCandidates(ctx context.Context, workspaceID string) ([]ListAgentCandidatesRow, error)
 	ListAuditEvents(ctx context.Context, arg ListAuditEventsParams) ([]Event, error)
+	// 告警受众 = workspace owner/admin（预算是治理配置，钱超了先拍板的人必须知道）。
+	// 与收件箱受众口径一致，只发人（user），不发 agent。
+	ListBudgetAdminUserIDs(ctx context.Context, workspaceID string) ([]string, error)
+	// GET /budget 用：回读本期已触发的告警级别，state 与"已经告过警"的事实一致
+	// （spent 会随退款/重算变小，但已发过的告警不回收——展示以台账为准）。
+	ListBudgetAlertsForPeriods(ctx context.Context, workspaceID string) ([]BudgetAlert, error)
+	// 告警评估用（daemon 上报路径）：取该空间全部启用预算，含项目级。预算是治理面，
+	// 不因私有项目对上报路径收窄——收窄只发生在人的读取面（ListBudgetsVisible）。
+	ListBudgetsForWorkspace(ctx context.Context, workspaceID string) ([]Budget, error)
+	// 读取面（GET /budget）：workspace 级全员可读；project 级沿用 MISON-29 的可见性谓词
+	// ——私有项目的预算名/消耗对非成员不可见（admin_bypass 放行），并带出项目名供展示。
+	ListBudgetsVisible(ctx context.Context, arg ListBudgetsVisibleParams) ([]ListBudgetsVisibleRow, error)
 	ListCommentsByIssue(ctx context.Context, arg ListCommentsByIssueParams) ([]Comment, error)
 	// 看板三视图与成本归因（MISON-12 / SPEC-P1-01 §4-11）：只读聚合，一律 workspace 过滤。
 	// 看板最小集 = 在跑（含排队/挂起）、待评审、阻塞，按人·agent 归组；成本来自 run_usage。
@@ -305,6 +329,7 @@ type Querier interface {
 	UpdateWorkspace(ctx context.Context, arg UpdateWorkspaceParams) (Workspace, error)
 	UpsertChainHead(ctx context.Context, arg UpsertChainHeadParams) (ChainHead, error)
 	UpsertMembership(ctx context.Context, arg UpsertMembershipParams) (Membership, error)
+	UpsertProjectBudget(ctx context.Context, arg UpsertProjectBudgetParams) (Budget, error)
 	UpsertProjectMember(ctx context.Context, arg UpsertProjectMemberParams) (ProjectMember, error)
 	UpsertRepoWebhook(ctx context.Context, arg UpsertRepoWebhookParams) (RepoWebhook, error)
 	// ------------------------------------------------------------ run_cost_check
@@ -315,10 +340,23 @@ type Querier interface {
 	// id 只在首次插入使用，重连换 id 不重建行（租约/runtime_secret 挂在旧 id 上）。
 	UpsertRuntime(ctx context.Context, arg UpsertRuntimeParams) (Runtime, error)
 	UpsertUserNotifyPref(ctx context.Context, arg UpsertUserNotifyPrefParams) (UserNotifyPref, error)
+	// MISON-18（M5-C）：预算配置与软性告警台账。
+	// 约定：
+	//   - 一律 workspace 限定（多租户纵深防御，同其余查询）；
+	//   - 预算写侧只走 Upsert（GET/PUT /budget 语义），PUT 即 upsert，不做并发版本判定；
+	//   - 消耗口径与成本归因一致：SUM(run_usage.cost_microusd)，cost 为 NULL 的
+	//     未知价用量不折算、不计入 spent（has_unknown 透出，页面标注）；
+	//   - soft:全表无任何读路径参与 run 门禁——超 limit 只进台账与通知，不拦 run。
+	UpsertWorkspaceBudget(ctx context.Context, arg UpsertWorkspaceBudgetParams) (Budget, error)
 	// issue 联表不带 deleted_at 过滤：软删 issue 的历史用量仍计入 agent 归因
 	// （MISON-12 现状），但其私有项目归属对非成员不可见（谓词照常收紧）。
 	UsageByAgent(ctx context.Context, arg UsageByAgentParams) ([]UsageByAgentRow, error)
 	UsageByIssue(ctx context.Context, arg UsageByIssueParams) ([]UsageByIssueRow, error)
+	// MISON-18（M5-C）按人归因：人 = issue 创建人 originator_user_id（须真实存在——
+	// agent 建单时该列存的是 agent id，join 不上 users 就退到真人指派人），
+	// 再无则归"未归因"桶（owner_id 空串）。未知价用量只标记不折算，cost NULL 不进 SUM。
+	// 可见性收紧沿用 MISON-29 谓词：私有项目的成本对非成员不可见（admin 例外）。
+	UsageByOwner(ctx context.Context, arg UsageByOwnerParams) ([]UsageByOwnerRow, error)
 	UsageByProject(ctx context.Context, arg UsageByProjectParams) ([]UsageByProjectRow, error)
 }
 

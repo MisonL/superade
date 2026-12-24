@@ -8,6 +8,34 @@
 
 ### Added
 
+<<<<<<< HEAD
+- **软性预算告警与按人成本归因**（MISON-18，M5-C，SPEC-P1-03 §1 budget/usage、SPEC-P1-01 §6）：
+  预算是治理信号不是门禁——超限只写台账与通知，run 照常排队、上报、走状态机，
+  全链路没有任何读路径把预算当拦截条件。
+  迁移 `0007_budget`（up/down 成对）：`budget`（workspace/project 级 × monthly/total 期，
+  `limit_microusd` + `warn_pct` 默认 80，作用域与唯一性用部分唯一索引收口）与
+  `budget_alert` 台账（`(budget_id, period_start, level)` 唯一 = 同一期同一阈值恰好告警一次，
+  用量重放与继续增长都不二次打扰；删预算随 FK 级联清台账）；`run(workspace_id, created_at)`
+  索引支撑按期消耗聚合。
+  API：`GET /api/v1/budget` 回显每条预算当期消耗、未知价标记与状态（normal|warn|over，
+  已发告警不回收）；`PUT` 为 upsert（同作用域不重复建行）；写侧仅 workspace owner/admin
+  的真人（Gate 新增 `budget.manage`，agent token 403），全部入事件脊柱
+  （`budget.update`/`budget.delete`）。读取面沿用 MISON-29 谓词：私有项目的预算行
+  对非成员不可见。
+  告警触发点在 daemon 用量上报事务内：每次 `run_usage` 累加后评估启用预算
+  （空间级吃全量、项目级只吃本项目 issue 的消耗），越过 warn(默认 80%)/over(100%)
+  阈值给 workspace owner/admin 发站内通知（复用 MISON-17 投递规矩：kind 静音只挡通知
+  不挡台账；新 kind `budget_warn`/`budget_over` 可单独静音），ref 快照带金额与定性文案。
+  成本口径钉死：未知价用量保持 `unknown_cost` 标记，不折算、不进 spent。
+  归因补第三维：`GET /api/v1/usage?group=owner` 按人聚合——issue 创建人优先（agent 建单
+  时该列存 agent id，join 不上真人表则退化到真人指派人），再无归"未归因"桶；
+  与其余维度同样按项目可见性收窄。
+  可观测：新增 `superade_budget_alerts_total{level}` 计数（台账首次占位成功才入账）。
+  Web 端：成本页顶部预算面板——每条预算一个进度条（当期已用/上限 + 百分比）、
+  正常/预警/超限三态标记、停用与未知价注记；归因维度加"按人"；收件箱补两类预算
+  通知的标签与静音开关。
+
+=======
 - **模型供应商与价目 CRUD（BYO）+ run 成本核验对账**（MISON-23，P1a Must#4）：接线 0001 建好但
   零引用的 `model_provider` / `model_price`。`GET|POST|PUT|DELETE /api/v1/model-providers`
   与 `GET|POST /api/v1/model-prices`（另有 `GET /model-prices/{id}`、
@@ -31,6 +59,7 @@
   `run_usage` 补 `cache_read_tok`/`provider_id` 两列（此前 cache_read 上报了却从未落库）；
   `run.usage` 协议新增可选 `cost_microusd`/`provider_id` 字段供 daemon 上报折算值对账，
   旧 daemon 不上报时服务端重算值即权威成本。聚合展示由 MISON-18 消费本表列组。
+>>>>>>> origin/main
 - **通知与收件箱**（MISON-17，SPEC-P1-01 §4-11 Should、ADR-017 简报透明化）：
   事件驱动站内通知接线 0001 建好但零引用的 `notification`/`user_notify_pref` 表——
   run 进待评审（`review`）、评审打回（`rejected`）、运行阻塞（`blocked`，含证据门拒绝与

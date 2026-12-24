@@ -378,6 +378,11 @@ func (s *Service) ReportRunUsage(ctx context.Context, sub authz.Subject, in RunU
 		if _, cerr := s.verifyRunCostTx(ctx, q, wsID, run); cerr != nil {
 			return cerr
 		}
+		// MISON-18：用量入账后评估软性预算告警（同事务）。告警只写台账与通知，
+		// 不影响本次上报的成立；评估出错随整体回滚，daemon 重连重放同 seq 可重试。
+		if berr := s.evaluateBudgetAlertsTx(ctx, q, wsID, run.ID); berr != nil {
+			return berr
+		}
 		applied = true
 		return nil
 	})

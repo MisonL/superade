@@ -101,3 +101,37 @@ WHERE r.workspace_id = $1 AND (sqlc.narg('since')::timestamptz IS NULL OR r.crea
 GROUP BY p.id, p.name
 ORDER BY cost_microusd DESC, p.name
 LIMIT sqlc.arg('limit');
+
+-- name: UsageByOwner :many
+-- MISON-18（M5-C）按人归因：人 = issue 创建人 originator_user_id（须真实存在——
+-- agent 建单时该列存的是 agent id，join 不上 users 就退到真人指派人），
+-- 再无则归"未归因"桶（owner_id 空串）。未知价用量只标记不折算，cost NULL 不进 SUM。
+-- 可见性收紧沿用 MISON-29 谓词：私有项目的成本对非成员不可见（admin 例外）。
+SELECT CAST(CASE
+         WHEN ou.id IS NOT NULL THEN i.originator_user_id
+         WHEN i.assignee_type = 'user' AND au.id IS NOT NULL THEN i.assignee_id
+         ELSE ''
+       END AS text) AS owner_id,
+       COALESCE(ou.name, au.name, '') AS owner_name,
+       COALESCE(SUM(ru.in_tok), 0)::bigint AS in_tok,
+       COALESCE(SUM(ru.out_tok), 0)::bigint AS out_tok,
+       COALESCE(SUM(ru.cost_microusd), 0)::bigint AS cost_microusd,
+       CAST(COALESCE(bool_or(ru.unknown_cost), false) AS BOOLEAN) AS has_unknown_cost
+FROM run r
+JOIN issue i ON i.workspace_id = r.workspace_id AND i.id = r.issue_id
+LEFT JOIN run_usage ru ON ru.run_id = r.id
+LEFT JOIN users ou ON ou.id = NULLIF(i.originator_user_id, '')
+LEFT JOIN users au ON au.id = CASE WHEN i.assignee_type = 'user' THEN NULLIF(i.assignee_id, '') END
+WHERE r.workspace_id = $1 AND (sqlc.narg('since')::timestamptz IS NULL OR r.created_at >= sqlc.narg('since'))
+  AND (i.project_id IS NULL
+       OR sqlc.narg('admin_bypass')::bool IS TRUE
+       OR NOT EXISTS (SELECT 1 FROM project p
+                      WHERE p.workspace_id = i.workspace_id AND p.id = i.project_id
+                        AND p.visibility = 'private')
+       OR EXISTS (SELECT 1 FROM project_member pm
+                  WHERE pm.workspace_id = i.workspace_id AND pm.project_id = i.project_id
+                    AND pm.member_type = sqlc.narg('viewer_type')::text
+                    AND pm.member_id = sqlc.narg('viewer_id')::text))
+GROUP BY 1, 2
+ORDER BY cost_microusd DESC, owner_id
+LIMIT sqlc.arg('limit');

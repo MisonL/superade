@@ -108,8 +108,9 @@ type UsageRow struct {
 	HasUnknownCost bool   `json:"has_unknown_cost"`
 }
 
-// Usage 按 issue|agent|project 聚合 token 与成本（SPEC-P1-03 §1）。
-// window 支持 7d/30d/90d（空 = 全量）；未知 group/window 直接报参数错，不静默换默认。
+// Usage 按 issue|agent|project|owner 聚合 token 与成本（SPEC-P1-03 §1）。
+// owner = 按人归因（MISON-18 / SPEC-P1-01 §6）：issue 创建人优先，退到真人指派人，
+// 再无归未归因桶。window 支持 7d/30d/90d（空 = 全量）；未知 group/window 直接报参数错，不静默换默认。
 func (s *Service) Usage(ctx context.Context, sub authz.Subject, group, window string) ([]UsageRow, error) {
 	wsID, err := s.requireScope(sub)
 	if err != nil {
@@ -119,9 +120,9 @@ func (s *Service) Usage(ctx context.Context, sub authz.Subject, group, window st
 		return nil, err
 	}
 	switch group {
-	case "issue", "agent", "project":
+	case "issue", "agent", "project", "owner":
 	default:
-		return nil, errInvalid("invalid_group", "group 只能是 issue|agent|project")
+		return nil, errInvalid("invalid_group", "group 只能是 issue|agent|project|owner")
 	}
 	var since *time.Time
 	if window != "" {
@@ -164,6 +165,21 @@ func (s *Service) Usage(ctx context.Context, sub authz.Subject, group, window st
 		})
 		for _, r := range res {
 			rows = append(rows, UsageRow{ID: r.ID, Name: r.Name, InTok: r.InTok, OutTok: r.OutTok,
+				CostMicrousd: r.CostMicrousd, HasUnknownCost: r.HasUnknownCost})
+		}
+		aerr = e
+	case "owner":
+		res, e := s.q().UsageByOwner(ctx, sqlc.UsageByOwnerParams{
+			WorkspaceID: wsID, Since: since, ViewerType: viewerType, ViewerID: viewerID,
+			AdminBypass: adminBypass, Limit: limit,
+		})
+		for _, r := range res {
+			// owner_id 空串 = 未归因桶：ID 保留空串（口径诚实），Name 给展示兜底。
+			name := r.OwnerName
+			if r.OwnerID == "" {
+				name = "未归因"
+			}
+			rows = append(rows, UsageRow{ID: r.OwnerID, Name: name, InTok: r.InTok, OutTok: r.OutTok,
 				CostMicrousd: r.CostMicrousd, HasUnknownCost: r.HasUnknownCost})
 		}
 		aerr = e

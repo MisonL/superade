@@ -272,6 +272,93 @@ func (q *Queries) UsageByIssue(ctx context.Context, arg UsageByIssueParams) ([]U
 	return items, nil
 }
 
+const usageByOwner = `-- name: UsageByOwner :many
+SELECT CAST(CASE
+         WHEN ou.id IS NOT NULL THEN i.originator_user_id
+         WHEN i.assignee_type = 'user' AND au.id IS NOT NULL THEN i.assignee_id
+         ELSE ''
+       END AS text) AS owner_id,
+       COALESCE(ou.name, au.name, '') AS owner_name,
+       COALESCE(SUM(ru.in_tok), 0)::bigint AS in_tok,
+       COALESCE(SUM(ru.out_tok), 0)::bigint AS out_tok,
+       COALESCE(SUM(ru.cost_microusd), 0)::bigint AS cost_microusd,
+       CAST(COALESCE(bool_or(ru.unknown_cost), false) AS BOOLEAN) AS has_unknown_cost
+FROM run r
+JOIN issue i ON i.workspace_id = r.workspace_id AND i.id = r.issue_id
+LEFT JOIN run_usage ru ON ru.run_id = r.id
+LEFT JOIN users ou ON ou.id = NULLIF(i.originator_user_id, '')
+LEFT JOIN users au ON au.id = CASE WHEN i.assignee_type = 'user' THEN NULLIF(i.assignee_id, '') END
+WHERE r.workspace_id = $1 AND ($2::timestamptz IS NULL OR r.created_at >= $2)
+  AND (i.project_id IS NULL
+       OR $3::bool IS TRUE
+       OR NOT EXISTS (SELECT 1 FROM project p
+                      WHERE p.workspace_id = i.workspace_id AND p.id = i.project_id
+                        AND p.visibility = 'private')
+       OR EXISTS (SELECT 1 FROM project_member pm
+                  WHERE pm.workspace_id = i.workspace_id AND pm.project_id = i.project_id
+                    AND pm.member_type = $4::text
+                    AND pm.member_id = $5::text))
+GROUP BY 1, 2
+ORDER BY cost_microusd DESC, owner_id
+LIMIT $6
+`
+
+type UsageByOwnerParams struct {
+	WorkspaceID string     `json:"workspace_id"`
+	Since       *time.Time `json:"since"`
+	AdminBypass *bool      `json:"admin_bypass"`
+	ViewerType  *string    `json:"viewer_type"`
+	ViewerID    *string    `json:"viewer_id"`
+	Limit       int32      `json:"limit"`
+}
+
+type UsageByOwnerRow struct {
+	OwnerID        string `json:"owner_id"`
+	OwnerName      string `json:"owner_name"`
+	InTok          int64  `json:"in_tok"`
+	OutTok         int64  `json:"out_tok"`
+	CostMicrousd   int64  `json:"cost_microusd"`
+	HasUnknownCost bool   `json:"has_unknown_cost"`
+}
+
+// MISON-18（M5-C）按人归因：人 = issue 创建人 originator_user_id（须真实存在——
+// agent 建单时该列存的是 agent id，join 不上 users 就退到真人指派人），
+// 再无则归"未归因"桶（owner_id 空串）。未知价用量只标记不折算，cost NULL 不进 SUM。
+// 可见性收紧沿用 MISON-29 谓词：私有项目的成本对非成员不可见（admin 例外）。
+func (q *Queries) UsageByOwner(ctx context.Context, arg UsageByOwnerParams) ([]UsageByOwnerRow, error) {
+	rows, err := q.db.Query(ctx, usageByOwner,
+		arg.WorkspaceID,
+		arg.Since,
+		arg.AdminBypass,
+		arg.ViewerType,
+		arg.ViewerID,
+		arg.Limit,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []UsageByOwnerRow{}
+	for rows.Next() {
+		var i UsageByOwnerRow
+		if err := rows.Scan(
+			&i.OwnerID,
+			&i.OwnerName,
+			&i.InTok,
+			&i.OutTok,
+			&i.CostMicrousd,
+			&i.HasUnknownCost,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const usageByProject = `-- name: UsageByProject :many
 SELECT p.id, p.name,
        COALESCE(SUM(ru.in_tok), 0)::bigint AS in_tok,

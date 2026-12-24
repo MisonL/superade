@@ -57,6 +57,12 @@ export interface UsageRow {
   id: string; name: string; in_tok: number; out_tok: number;
   cost_microusd: number; has_unknown_cost: boolean;
 }
+// MISON-18（M5-C）预算视图：spent/state 由服务端按当期口径给出。
+export interface BudgetView {
+  id: string; scope: "workspace" | "project"; project_id?: string; project_name?: string;
+  period: "monthly" | "total"; limit_microusd: number; warn_pct: number; enabled: boolean;
+  spent_microusd: number; has_unknown_cost: boolean; state: "normal" | "warn" | "over";
+}
 export interface PRRef {
   id: string; repo_id: string; number: number; head_sha?: string; url?: string;
   review_state?: string; merged?: boolean; run_id?: string;
@@ -81,10 +87,16 @@ export interface Runtime {
 }
 
 // MISON-17 通知与收件箱（与 internal/handler/register_notifications.go 视图对齐）。
-export type NotifyKind = "review" | "rejected" | "blocked" | "merged";
+export type NotifyKind =
+  | "review" | "rejected" | "blocked" | "merged"
+  | "budget_warn" | "budget_over";
 export interface NotificationRef {
-  issue_id: string; issue_number: number; issue_title: string;
+  // MISON-18：预算告警的 ref 没有 issue/run，快照带预算事实（收件箱直读）。
+  issue_id?: string; issue_number?: number; issue_title?: string;
   run_id?: string; reason?: string;
+  budget_id?: string; scope?: string; project_id?: string; project_name?: string;
+  period?: string; period_start?: string; level?: string;
+  spent_microusd?: number; limit_microusd?: number; warn_pct?: number;
 }
 export interface NotificationItem {
   id: string; kind: NotifyKind; read: boolean; ref: NotificationRef; created_at?: string;
