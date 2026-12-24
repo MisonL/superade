@@ -48,10 +48,32 @@ export interface RunBrief {
   agent_id: string; agent_name?: string; attempt: number; head_sha?: string;
   defer_reason?: string; last_error_code?: string; created_at: string; started_at?: string;
   in_tok: number; out_tok: number; cost_microusd?: number; unknown_cost: boolean;
+  // MISON-26：等待行（blocked/deferred/orphaned）的归因与待动作责任人；
+  // verified_cost_microusd/cost_check_status 仅在有 final 成本核验时出现。
+  block_reason?: string; block_reason_code?: string; action_owner?: ActionOwner;
+  verified_cost_microusd?: number; cost_check_status?: string;
+}
+// MISON-26（M5-I）看板分组扩展。全部为新增可选字段，旧客户端不受影响。
+export interface ActionOwner { type: string; id?: string; name?: string }
+export interface GroupStat {
+  id: string; name: string; runs: number; cost_microusd: number; unknown_cost_runs: number;
+}
+export interface CodeStat { code: string; runs: number }
+export interface ReasonStat {
+  reason: string; runs: number; cost_microusd: number; unknown_cost_runs: number;
+  codes?: CodeStat[]; owners?: ActionOwner[];
+}
+export interface BucketGroup {
+  total: number; cost_microusd: number; unknown_cost_runs: number;
+  by_agent: GroupStat[]; by_member: GroupStat[]; by_reason?: ReasonStat[];
+}
+export interface DashboardBuckets {
+  active: BucketGroup; awaiting_review: BucketGroup; blocked: BucketGroup;
 }
 export interface DashboardView {
   generated_at: string; active: RunBrief[]; awaiting_review: RunBrief[]; blocked: RunBrief[];
   total_runs: number;
+  buckets?: DashboardBuckets;
 }
 export interface UsageRow {
   id: string; name: string; in_tok: number; out_tok: number;

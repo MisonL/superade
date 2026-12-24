@@ -564,6 +564,11 @@ func (s *Service) applyRunTransition(
 		now := s.now().UTC().Truncate(time.Microsecond)
 		params.EndedAt = &now
 		params.LastErrorCode = optStr(in.Reason)
+	case to == domain.RunBlocked:
+		// MISON-26：inquire 这类协作阻塞边把原因写进行内（trigger_outcome 与
+		// issue_context 早就带同一 reason），看板归因于是能只靠 run 行自证；
+		// 证据门落 blocked 走 markBlocked 自带 last_error_code，不经这条边。
+		params.LastErrorCode = optStr(in.Reason)
 	case to == domain.RunMerged || to == domain.RunCancelled:
 		now := s.now().UTC().Truncate(time.Microsecond)
 		params.EndedAt = &now

@@ -106,11 +106,30 @@ cmd/*            → internal/handler → internal/service → internal/domain
   立即失去空间级治理例外（对其他人的私有项目及其 issue/聚合按不存在处理），
   但对本人入表的私有项目仍按 `project_member` 可读。
 
+## 看板分组与阻塞归因（MISON-26）
+
+- `GET /dashboard/progress` 的 `buckets` 扩展段是三视图的分组层：`by_agent` /
+  `by_member` 与桶数组来自同一次遍历的累加，`sum(by_*) == total` 由构造保证；
+  分组行集与 `active`/`awaiting_review`/`blocked` 完全同源，不引入第二个查询。
+- 两套"人"的口径有意分开：`by_member` 与 `action_owner` 回答"谁该动"（真人指派人
+  优先，待评审列即评审人；退真创建人；都没有则未归因/管理员），
+  `GET /usage?group=owner` 回答"谁花的钱"（MISON-18：发起人优先）。不要合并成一个。
+- 归因只吃行内已落的事实：`blocked` 读 `last_error_code` 与 `evidence_verified_by`，
+  `deferred` 读 `defer_reason`，`orphaned` 即租约回收；`inquire` 边自此把
+  `inquire_awaiting_human` 写进行内（存量无码行用 `issue_context` 的 open question
+  兜底）。推不出原因的行单独进 `unknown`，不并进已知类目——归因错了比缺归因更伤。
+- 成本小计沿用 MISON-23 终态口径：只有 `run_cost_check.final=true` 能覆盖上报值
+  （预览核验只观察不翻转）；`unknown_cost` 行计数量、不折金额，与预算 spent 同一条线。
+- `migrations/0010_dashboard_indexes` 只建一个与三视图查询谓词逐字一致的部分索引
+  （`state IN (看板状态集)`），服务 `ORDER BY created_at DESC LIMIT` 的有序扫描早停；
+  纯索引迁移没有表结构变化，不必进 `sqlc.yaml` 的 schema 列表。
+
 ## 数据库
 
 - PostgreSQL 17；DDL 在 `migrations/NNNN_*.up.sql`（附 `.down.sql`）。已编号：`0001_init`、
   `0002_identity`、`0003_issue_run_domain`、`0004_run_event_src`、`0005_pr_unit_lifecycle`、
-  `0006_inbound_callback`、`0008_issue_context`。编号不回改已发布的；`0007` 按 MISON-5
-  分工表预留给预算迁移（MISON-18），并行 issue 不自挑编号。
-  新增迁移要同时把 `*.up.sql` 追加进 `sqlc.yaml` 的 schema 列表，并跑 `sqlc vet && sqlc diff`。
+  `0006_inbound_callback`、`0007_budget`、`0008_issue_context`、`0009_model_cost`、
+  `0010_dashboard_indexes`（纯索引）、`0012_notification_inbox`。编号不回改已发布的；
+  新迁移按 MISON-5 分工表预留号（0011 归 MISON-27），并行 issue 不自挑编号。
+  新增迁移要同时把 `*.up.sql` 追加进 `sqlc.yaml` 的 schema 列表（纯索引的可省），并跑 `sqlc vet && sqlc diff`。
 - 查询由 `sqlc` 从 `db/queries/*.sql` 生成到 `internal/store/sqlc`；修改后跑 `make sqlc` 并提交生成物。
