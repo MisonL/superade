@@ -36,6 +36,19 @@ const (
 // Issue / Actor / Evidence 等最小类型，供上层与测试使用。
 type ActorType string
 
+// 站内通知 kind（MISON-17，SPEC-P1-02 §11 的 type 维度）：事件类型即偏好静音的粒度。
+// '*' 是 user_notify_pref.kind 的通配值（关闭全部 inapp 通知），不作为通知本身的 kind 写入。
+const (
+	NotifyReview   = "review"   // run 进待评审（等人拍板）
+	NotifyRejected = "rejected" // 评审打回（返工开始，相关人要知情）
+	NotifyBlocked  = "blocked"  // run 阻塞（证据缺失/等人答复）
+	NotifyMerged   = "merged"   // 合并完成（本轮交付闭环）
+	NotifyKindAll  = "*"        // 偏好通配：整渠道静音
+)
+
+// NotifyKinds 是允许落库与出现在偏好里的显式 kind 集合。
+var NotifyKinds = []string{NotifyReview, NotifyRejected, NotifyBlocked, NotifyMerged}
+
 const (
 	ActorUser  ActorType = "user"
 	ActorAgent ActorType = "agent"

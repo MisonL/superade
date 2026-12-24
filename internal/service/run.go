@@ -628,6 +628,23 @@ func (s *Service) applyRunTransition(
 		}); err != nil {
 		return transitionOutcome{}, err
 	}
+	// 7) MISON-17：进评审 / 阻塞 / 合并完成三类人要知情的落点，同事务投站内通知
+	// （受众与静音见 notifyRunTx；失败即随迁移回滚，不静默漏通知）。
+	// 打回（rejected）不在这里——它的判定依据是 review_decision，挂在 ReviewRun。
+	var notifyKind string
+	switch to {
+	case domain.RunReview:
+		notifyKind = domain.NotifyReview
+	case domain.RunBlocked:
+		notifyKind = domain.NotifyBlocked
+	case domain.RunMerged:
+		notifyKind = domain.NotifyMerged
+	}
+	if notifyKind != "" {
+		if err := s.notifyRunTx(ctx, q, wsID, sub, updated, notifyKind, in.Reason); err != nil {
+			return transitionOutcome{}, err
+		}
+	}
 	return transitionOutcome{run: updated}, nil
 }
 
@@ -657,6 +674,13 @@ func (s *Service) markBlocked(ctx context.Context, tx pgx.Tx, q *sqlc.Queries, w
 		"run.block", "run", run.ID, run.ID, reasonCode,
 		map[string]any{"from": run.State, "to": domain.RunBlocked}); err != nil {
 		return sqlc.Run{}, err
+	}
+	// MISON-17：证据缺失/未核验落到 blocked 也要人知情。只在行确实迁移成功时投——
+	// 并发下 0 行更新（ErrNoRows 分支）说明状态早已不是当初的 from，事件并未发生。
+	if err == nil && updated.State == domain.RunBlocked {
+		if err := s.notifyRunTx(ctx, q, wsID, sub, updated, domain.NotifyBlocked, reasonCode); err != nil {
+			return sqlc.Run{}, err
+		}
 	}
 	return updated, nil
 }
@@ -811,6 +835,11 @@ func (s *Service) ReviewRun(ctx context.Context, sub authz.Subject, runID string
 				RunID: runID, Attempt: int(run.Attempt) + 1, Source: "review",
 				Reason: in.Reason, Requirements: in.Requirements, HeadSHA: headSHA,
 			}); err != nil {
+				return err
+			}
+			// MISON-17：打回对创建人/项目成员是关键事件（返工开始了），同事务投
+			// kind=rejected 站内通知；打回人自己不再收一份。
+			if err := s.notifyRunTx(ctx, q, wsID, sub, run, domain.NotifyRejected, in.Reason); err != nil {
 				return err
 			}
 		} else if headSHA != "" {

@@ -79,3 +79,14 @@ export interface Runtime {
   id: string; name: string; os?: string; arch?: string; status: string;
   last_heartbeat?: string;
 }
+
+// MISON-17 通知与收件箱（与 internal/handler/register_notifications.go 视图对齐）。
+export type NotifyKind = "review" | "rejected" | "blocked" | "merged";
+export interface NotificationRef {
+  issue_id: string; issue_number: number; issue_title: string;
+  run_id?: string; reason?: string;
+}
+export interface NotificationItem {
+  id: string; kind: NotifyKind; read: boolean; ref: NotificationRef; created_at?: string;
+}
+export interface NotifyPref { channel: string; kind: string; enabled: boolean }

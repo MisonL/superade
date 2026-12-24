@@ -64,6 +64,20 @@ a:hover { text-decoration: underline; }
 }
 .side a.nav:hover { background: var(--bg-sunken); text-decoration: none; }
 .side a.nav.on { background: var(--accent-soft); color: var(--accent); }
+/* MISON-17 未读角标：只标数量，不抢导航本身的层级。 */
+.side a.nav { position: relative; }
+.nav-badge {
+  display: inline-block; min-width: 18px; padding: 0 5px; margin-left: 6px;
+  border-radius: 999px; background: var(--accent); color: var(--accent-ink);
+  font-size: 11.5px; line-height: 18px; text-align: center; font-family: var(--font-mono);
+}
+.inbox-unread-dot {
+  display: inline-block; width: 8px; height: 8px; border-radius: 999px;
+  background: var(--accent); margin-right: 8px; vertical-align: 1px;
+}
+.inbox-reason { color: var(--ink-muted); font-size: 12.5px; }
+.pref-row { display: flex; align-items: center; gap: 10px; padding: 4px 0; }
+.pref-row .spacer { flex: 1; }
 .side .foot { margin-top: auto; padding: 10px; color: var(--ink-muted); font-size: 12.5px; }
 .main { padding: 28px 36px 60px; max-width: 1180px; }
 
