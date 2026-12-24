@@ -54,7 +54,8 @@ func TestRunHappyPathWithCI(t *testing.T) {
 	// 事件脊柱：每次写都留痕，且链可校验。
 	evs := h.events(h.ws)
 	want := []string{
-		"workspace.create", "project.create", "issue.create",
+		// MISON-14：建项目时创建者自动进 project_member（owner），同事务留痕。
+		"workspace.create", "project.create", "project_member.add", "issue.create",
 		"run.enqueue", "run.claim", "unit.create", "run.transition", "run.transition", "run.transition",
 	}
 	if len(evs) < len(want) {
