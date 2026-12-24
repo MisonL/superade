@@ -29,3 +29,9 @@ type DiffFile struct {
 type DiffProvider interface {
 	MergeRequestDiff(ctx context.Context, repo RepoRef, iid int64) ([]DiffFile, error)
 }
+
+// PullRequestOpener 在托管侧以既有分支开一个 PR/MR（MISON-30 起 Gitee 实现；
+// GitLab 路径仍走 agent 推送 + POST /runs/{id}/pr 登记，不要求该能力，接口向后兼容）。
+type PullRequestOpener interface {
+	OpenPullRequest(ctx context.Context, repo RepoRef, in OpenRequest) (MergeRequest, error)
+}
