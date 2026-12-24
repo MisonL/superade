@@ -45,11 +45,24 @@ func mustDeny(t *testing.T, g Gate, s Subject, a Action) {
 // 验收点：agent token 调 done/merge/review 必须 403（SPEC-P1-03 §1 端点级鉴权）。
 func TestAgentDeniedTerminalVerbs(t *testing.T) {
 	g := RBAC{}
-	for _, v := range []string{VerbDone, VerbMerge, VerbReview, VerbOverride, VerbInvite, VerbDelete, VerbAgentToken, VerbRoleManage, VerbProjectMember, VerbProjectRepo, VerbModelConfig} {
+	for _, v := range []string{VerbDone, VerbMerge, VerbReview, VerbOverride, VerbInvite, VerbDelete, VerbAgentToken, VerbRoleManage, VerbProjectMember, VerbProjectRepo, VerbModelConfig, VerbClaimRead, VerbClaimBind, VerbClaimDismiss} {
 		mustDeny(t, g, agentSub(), act(v))
 	}
 	mustAllow(t, g, agentSub(), act(VerbWrite))
 	mustAllow(t, g, agentSub(), act(VerbRead))
+}
+
+// MISON-32：认领队列三动作 user-only；bind 放 member（本人认领），readonly 无写权，
+// dismiss 收紧 owner/admin。
+func TestClaimGate(t *testing.T) {
+	g := RBAC{}
+	mustAllow(t, g, userSub("readonly"), act(VerbClaimRead))
+	mustAllow(t, g, userSub("member"), act(VerbClaimRead))
+	mustAllow(t, g, userSub("member"), act(VerbClaimBind))
+	mustDeny(t, g, userSub("readonly"), act(VerbClaimBind))
+	mustDeny(t, g, userSub("member"), act(VerbClaimDismiss))
+	mustAllow(t, g, userSub("admin"), act(VerbClaimDismiss))
+	mustAllow(t, g, userSub("owner"), act(VerbClaimDismiss))
 }
 
 // MISON-14：项目成员/仓库管理仅 workspace owner/admin（user-only）。

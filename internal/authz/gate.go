@@ -38,6 +38,15 @@ const (
 	// 仅 workspace owner/admin 的用户身份可写；agent token 一律 403（SPEC-P1-01 §4 Must#4）。
 	// 读面沿用 VerbRead（成员可读，便于 Web 展示）。
 	VerbModelConfig = "model_config.manage"
+	// MISON-32（M3-C）：外部身份待认领队列。队列是"人来认领"的治理面，三个动作
+	// 都只放 user actor（agent 不是认领人，也不得枚举待认领身份）：
+	//   claim.read    任何成员角色可读（服务层再按"与自己相关"收窄非管理员视角）；
+	//   claim.bind    owner/admin/member——readonly 无写身份数据之权；"本人认领"
+	//                 与"仅管理员可代他人认领"的分支在服务层收紧；
+	//   claim.dismiss 仅 owner/admin：忽略会让该外部身份持续挂起，属管理动作。
+	VerbClaimRead    = "claim.read"
+	VerbClaimBind    = "claim.bind"
+	VerbClaimDismiss = "claim.dismiss"
 )
 
 // rolesFor 是 verb -> 允许的 membership 角色。
@@ -70,6 +79,10 @@ var rolesFor = map[string]map[string]bool{
 	VerbBudgetManage: {"owner": true, "admin": true},
 	// 价目与供应商是成本核验的口径源：写收紧到 owner/admin（MISON-23）。
 	VerbModelConfig: {"owner": true, "admin": true},
+	// MISON-32：认领队列的角色矩阵（说明见动词注册处注释）。
+	VerbClaimRead:    {"owner": true, "admin": true, "member": true, "readonly": true},
+	VerbClaimBind:    {"owner": true, "admin": true, "member": true},
+	VerbClaimDismiss: {"owner": true, "admin": true},
 }
 
 // actorsFor 是 verb -> 允许的 actor 类型。缺省 = user/agent/system 均可（角色表继续收紧）。
@@ -93,6 +106,10 @@ var actorsFor = map[string]map[string]bool{
 	VerbInboxWrite:   {"user": true},
 	// MISON-23 的边界：agent token 不得改价目/供应商（BYO 配置归人管），成本核验同口。
 	VerbModelConfig: {"user": true},
+	// MISON-32 的边界：认领队列三个动作都是人类治理面，agent token 一律 403。
+	VerbClaimRead:    {"user": true},
+	VerbClaimBind:    {"user": true},
+	VerbClaimDismiss: {"user": true},
 }
 
 // RBAC 是 M1 最小权限矩阵的 Gate 实现（ADR-014 §2：判定收口单一入口）。
