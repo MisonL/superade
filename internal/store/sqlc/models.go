@@ -259,6 +259,7 @@ type Notification struct {
 	ArchivedAt  *time.Time `json:"archived_at"`
 	SnoozeUntil *time.Time `json:"snooze_until"`
 	CreatedAt   time.Time  `json:"created_at"`
+	Ref         []byte     `json:"ref"`
 }
 
 type PendingClaim struct {
@@ -467,6 +468,7 @@ type UserNotifyPref struct {
 	UserID      string `json:"user_id"`
 	Channel     string `json:"channel"`
 	Enabled     bool   `json:"enabled"`
+	Kind        string `json:"kind"`
 }
 
 type Workspace struct {

@@ -6,6 +6,8 @@ package sqlc
 
 import (
 	"context"
+
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 type Querier interface {
@@ -33,6 +35,7 @@ type Querier interface {
 	// steer 额度：每 run 每来源<=5、全 agent<=20（SPEC-P1-03 §7）。authorType 传 NULL 表示统计全部来源。
 	CountSteerOutcomes(ctx context.Context, arg CountSteerOutcomesParams) (int64, error)
 	CountUnitsByRun(ctx context.Context, arg CountUnitsByRunParams) (int64, error)
+	CountUnreadNotifications(ctx context.Context, arg CountUnreadNotificationsParams) (int64, error)
 	CountUsers(ctx context.Context) (int64, error)
 	CreateAgent(ctx context.Context, arg CreateAgentParams) (Agent, error)
 	// refresh 会话（0002）。token_hash = sha256(明文 token)；明文不落库。
@@ -50,6 +53,7 @@ type Querier interface {
 	// 也可能由领域侧建，所以 seeding 必须能重复执行且并发安全。
 	CreateIssueStatus(ctx context.Context, arg CreateIssueStatusParams) error
 	CreateMembership(ctx context.Context, arg CreateMembershipParams) (Membership, error)
+	CreateNotification(ctx context.Context, arg CreateNotificationParams) (Notification, error)
 	CreatePRRef(ctx context.Context, arg CreatePRRefParams) (PrRef, error)
 	CreateProject(ctx context.Context, arg CreateProjectParams) (Project, error)
 	CreateRepo(ctx context.Context, arg CreateRepoParams) (Repo, error)
@@ -101,12 +105,23 @@ type Querier interface {
 	//   - 写入统一走服务层：与事件脊柱同事务，因此这里只提供 CAS，不提供裸 UPDATE。
 	GetIssueContext(ctx context.Context, arg GetIssueContextParams) (IssueContext, error)
 	GetIssueContextForUpdate(ctx context.Context, arg GetIssueContextForUpdateParams) (IssueContext, error)
+	// MISON-17（M5-B）：事件驱动站内通知 + 收件箱（SPEC-P1-02 §11）。
+	// 约定：
+	//   - 写侧与业务写同事务（service/notification.go 的 notifyRunTx），通知失败即整体回滚，
+	//     不存在"状态变了但没人被通知"的静默中间态；
+	//   - 读侧一律 (workspace_id, user_id) 双限定（ADR-014）：收件箱是个人视图，
+	//     跨人/跨空间按不存在处理，不泄露他人是否收到过。
+	//   - 受众（事件时快照）：issue 发起人 + 项目成员（仅 member_type='user'）；
+	//     agent 成员不收站内通知；触发动作的人自己不给自己发。
+	// 通知受众解析用的最小投影：软删的 issue 不再投递（收件箱里历史行仍可见，ref 已带快照）。
+	GetIssueNotifySource(ctx context.Context, arg GetIssueNotifySourceParams) (GetIssueNotifySourceRow, error)
 	GetIssueStatus(ctx context.Context, arg GetIssueStatusParams) (IssueStatus, error)
 	// 证据核验与合并都看该 run 的开放 PR（最新一条）。
 	GetLatestOpenPRRefByRun(ctx context.Context, arg GetLatestOpenPRRefByRunParams) (PrRef, error)
 	GetLease(ctx context.Context, runID string) (Lease, error)
 	GetMembership(ctx context.Context, arg GetMembershipParams) (Membership, error)
 	GetMembershipForUpdate(ctx context.Context, arg GetMembershipForUpdateParams) (Membership, error)
+	GetNotification(ctx context.Context, arg GetNotificationParams) (Notification, error)
 	GetPRRef(ctx context.Context, arg GetPRRefParams) (PrRef, error)
 	GetPRRefByRepoNumber(ctx context.Context, arg GetPRRefByRepoNumberParams) (PrRef, error)
 	GetPRRefForUpdate(ctx context.Context, arg GetPRRefForUpdateParams) (PrRef, error)
@@ -169,12 +184,18 @@ type Querier interface {
 	ListIssues(ctx context.Context, arg ListIssuesParams) ([]Issue, error)
 	ListMembershipsByUser(ctx context.Context, userID string) ([]Membership, error)
 	ListMembershipsByWorkspace(ctx context.Context, workspaceID string) ([]Membership, error)
+	// 静音判定（channel=inapp）：返回 enabled=false 的 kind 集合，'*' 通配全部。
+	ListMutedInboxKinds(ctx context.Context, arg ListMutedInboxKindsParams) ([]string, error)
+	// only_unread=true 只看未读；NULL/false 一律列全部（收件箱没有"只看已读"的用法，
+	// 把 false 解释成已读过滤只会得到让人困惑的空列表）。
+	ListNotifications(ctx context.Context, arg ListNotificationsParams) ([]Notification, error)
 	// WS 认领 offer 用：绑定在该 runtime 上的 agent 的 queued run（先进先出）。
 	ListOfferableRuns(ctx context.Context, arg ListOfferableRunsParams) ([]Run, error)
 	ListPRRefsByRun(ctx context.Context, arg ListPRRefsByRunParams) ([]PrRef, error)
 	ListPendingInvitations(ctx context.Context, workspaceID string) ([]Invitation, error)
 	ListProjectMembers(ctx context.Context, arg ListProjectMembersParams) ([]ProjectMember, error)
 	ListProjectRepos(ctx context.Context, arg ListProjectReposParams) ([]Repo, error)
+	ListProjectUserMemberIDs(ctx context.Context, arg ListProjectUserMemberIDsParams) ([]string, error)
 	// 可见性收紧（MISON-14）：private 项目只对 project_member 与 admin_bypass
 	// （workspace owner/admin，服务层回填）可见；viewer_* 传调用者身份。
 	ListProjects(ctx context.Context, arg ListProjectsParams) ([]Project, error)
@@ -194,10 +215,14 @@ type Querier interface {
 	ListTriggerOutcomesByComment(ctx context.Context, arg ListTriggerOutcomesByCommentParams) ([]TriggerOutcome, error)
 	ListTriggerOutcomesByTarget(ctx context.Context, arg ListTriggerOutcomesByTargetParams) ([]TriggerOutcome, error)
 	ListUserCandidates(ctx context.Context, workspaceID string) ([]ListUserCandidatesRow, error)
+	ListUserNotifyPrefs(ctx context.Context, arg ListUserNotifyPrefsParams) ([]UserNotifyPref, error)
 	ListWorkspaceUnits(ctx context.Context, arg ListWorkspaceUnitsParams) ([]WorkspaceUnit, error)
 	LockBootstrapAdvisory(ctx context.Context) error
 	LockChainHead(ctx context.Context, workspaceID string) (ChainHead, error)
+	MarkAllNotificationsRead(ctx context.Context, arg MarkAllNotificationsReadParams) (pgconn.CommandTag, error)
 	MarkIntegrationVerified(ctx context.Context, arg MarkIntegrationVerifiedParams) (Integration, error)
+	// 只动自己的未读行；已读重复调用 0 行受影响，天然幂等。
+	MarkNotificationRead(ctx context.Context, arg MarkNotificationReadParams) error
 	MarkPRRefHeadVerified(ctx context.Context, arg MarkPRRefHeadVerifiedParams) (PrRef, error)
 	MarkPRRefMerged(ctx context.Context, arg MarkPRRefMergedParams) (PrRef, error)
 	// run.attach 应答用：服务端已持久化的最大 daemon seq，daemon 据此裁剪重放队列。
@@ -251,6 +276,7 @@ type Querier interface {
 	// daemon 注册（WS hello）：按 (workspace_id, name) 幂等 upsert，capabilities 存自报能力。
 	// id 只在首次插入使用，重连换 id 不重建行（租约/runtime_secret 挂在旧 id 上）。
 	UpsertRuntime(ctx context.Context, arg UpsertRuntimeParams) (Runtime, error)
+	UpsertUserNotifyPref(ctx context.Context, arg UpsertUserNotifyPrefParams) (UserNotifyPref, error)
 	// issue 联表不带 deleted_at 过滤：软删 issue 的历史用量仍计入 agent 归因
 	// （MISON-12 现状），但其私有项目归属对非成员不可见（谓词照常收紧）。
 	UsageByAgent(ctx context.Context, arg UsageByAgentParams) ([]UsageByAgentRow, error)
