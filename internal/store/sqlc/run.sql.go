@@ -49,9 +49,9 @@ func (q *Queries) AcquireLease(ctx context.Context, arg AcquireLeaseParams) (Lea
 }
 
 const appendRunEvent = `-- name: AppendRunEvent :one
-INSERT INTO run_event (run_id, seq, kind, payload)
-VALUES ($1, $2, $3, $4)
-RETURNING run_id, seq, kind, payload, created_at
+INSERT INTO run_event (run_id, seq, kind, payload, src)
+VALUES ($1, $2, $3, $4, 'server')
+RETURNING run_id, seq, kind, payload, created_at, src
 `
 
 type AppendRunEventParams struct {
@@ -61,6 +61,7 @@ type AppendRunEventParams struct {
 	Payload []byte `json:"payload"`
 }
 
+// 服务端注入（live_note）写 server 序列；daemon 事件走 InsertDaemonRunEvent。
 func (q *Queries) AppendRunEvent(ctx context.Context, arg AppendRunEventParams) (RunEvent, error) {
 	row := q.db.QueryRow(ctx, appendRunEvent,
 		arg.RunID,
@@ -75,6 +76,52 @@ func (q *Queries) AppendRunEvent(ctx context.Context, arg AppendRunEventParams) 
 		&i.Kind,
 		&i.Payload,
 		&i.CreatedAt,
+		&i.Src,
+	)
+	return i, err
+}
+
+const applyRunUsage = `-- name: ApplyRunUsage :one
+INSERT INTO run_usage (run_id, model, in_tok, out_tok, cost_microusd, unknown_cost)
+VALUES ($1, $5, $2, $3, $6, $4)
+ON CONFLICT (run_id) DO UPDATE SET
+  in_tok = run_usage.in_tok + EXCLUDED.in_tok,
+  out_tok = run_usage.out_tok + EXCLUDED.out_tok,
+  model = COALESCE(EXCLUDED.model, run_usage.model),
+  cost_microusd = COALESCE(run_usage.cost_microusd, 0) + COALESCE(EXCLUDED.cost_microusd, 0),
+  unknown_cost = run_usage.unknown_cost OR EXCLUDED.unknown_cost
+RETURNING run_id, model, in_tok, out_tok, cost_microusd, unknown_cost
+`
+
+type ApplyRunUsageParams struct {
+	RunID        string  `json:"run_id"`
+	InTok        int64   `json:"in_tok"`
+	OutTok       int64   `json:"out_tok"`
+	UnknownCost  bool    `json:"unknown_cost"`
+	Model        *string `json:"model"`
+	CostMicrousd *int64  `json:"cost_microusd"`
+}
+
+// 计费只在 InsertDaemonRunEvent 真正插入新行后同事务执行：重放的 usage 事件
+// 不会走到这里，杜绝断线重放重复计费（SPEC-P1-03 §2）。多次上报按累加合并
+// （resume 续跑会分多段报告用量）。
+func (q *Queries) ApplyRunUsage(ctx context.Context, arg ApplyRunUsageParams) (RunUsage, error) {
+	row := q.db.QueryRow(ctx, applyRunUsage,
+		arg.RunID,
+		arg.InTok,
+		arg.OutTok,
+		arg.UnknownCost,
+		arg.Model,
+		arg.CostMicrousd,
+	)
+	var i RunUsage
+	err := row.Scan(
+		&i.RunID,
+		&i.Model,
+		&i.InTok,
+		&i.OutTok,
+		&i.CostMicrousd,
+		&i.UnknownCost,
 	)
 	return i, err
 }
@@ -416,11 +463,108 @@ func (q *Queries) GetRunForUpdate(ctx context.Context, arg GetRunForUpdateParams
 	return i, err
 }
 
+const insertDaemonRunEvent = `-- name: InsertDaemonRunEvent :one
+INSERT INTO run_event (run_id, seq, kind, payload, src)
+VALUES ($1, $2, $3, $4, 'daemon')
+ON CONFLICT (run_id, seq, src) DO NOTHING
+RETURNING run_id, seq, kind, payload, created_at, src
+`
+
+type InsertDaemonRunEventParams struct {
+	RunID   string `json:"run_id"`
+	Seq     int64  `json:"seq"`
+	Kind    string `json:"kind"`
+	Payload []byte `json:"payload"`
+}
+
+// daemon 转录上报：(run_id, seq, src) 主键即重放去重键。0 行（ErrNoRows）表示
+// 该 seq 已入库 —— 断线重放的正常路径，不算错误，用量等副作用不得二次应用。
+func (q *Queries) InsertDaemonRunEvent(ctx context.Context, arg InsertDaemonRunEventParams) (RunEvent, error) {
+	row := q.db.QueryRow(ctx, insertDaemonRunEvent,
+		arg.RunID,
+		arg.Seq,
+		arg.Kind,
+		arg.Payload,
+	)
+	var i RunEvent
+	err := row.Scan(
+		&i.RunID,
+		&i.Seq,
+		&i.Kind,
+		&i.Payload,
+		&i.CreatedAt,
+		&i.Src,
+	)
+	return i, err
+}
+
+const listOfferableRuns = `-- name: ListOfferableRuns :many
+SELECT r.id, r.workspace_id, r.issue_id, r.agent_id, r.unit_id, r.state, r.attempt, r.head_sha, r.ci_mode, r.evidence_verified_by, r.evidence_head_sha, r.review_requested_at, r.idempotency_key, r.created_at, r.updated_at, r.runtime_id, r.trigger_comment_id, r.max_attempts, r.last_error_code, r.defer_reason, r.next_attempt_at, r.scheduled_at, r.evidence, r.started_at, r.ended_at FROM run r
+JOIN agent a ON a.workspace_id = r.workspace_id AND a.id = r.agent_id
+WHERE r.workspace_id = $1 AND a.runtime_id = $2 AND r.state = 'queued'
+  AND a.deleted_at IS NULL
+ORDER BY r.created_at
+LIMIT $3
+`
+
+type ListOfferableRunsParams struct {
+	WorkspaceID string  `json:"workspace_id"`
+	RuntimeID   *string `json:"runtime_id"`
+	Limit       int32   `json:"limit"`
+}
+
+// WS 认领 offer 用：绑定在该 runtime 上的 agent 的 queued run（先进先出）。
+func (q *Queries) ListOfferableRuns(ctx context.Context, arg ListOfferableRunsParams) ([]Run, error) {
+	rows, err := q.db.Query(ctx, listOfferableRuns, arg.WorkspaceID, arg.RuntimeID, arg.Limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []Run{}
+	for rows.Next() {
+		var i Run
+		if err := rows.Scan(
+			&i.ID,
+			&i.WorkspaceID,
+			&i.IssueID,
+			&i.AgentID,
+			&i.UnitID,
+			&i.State,
+			&i.Attempt,
+			&i.HeadSha,
+			&i.CiMode,
+			&i.EvidenceVerifiedBy,
+			&i.EvidenceHeadSha,
+			&i.ReviewRequestedAt,
+			&i.IdempotencyKey,
+			&i.CreatedAt,
+			&i.UpdatedAt,
+			&i.RuntimeID,
+			&i.TriggerCommentID,
+			&i.MaxAttempts,
+			&i.LastErrorCode,
+			&i.DeferReason,
+			&i.NextAttemptAt,
+			&i.ScheduledAt,
+			&i.Evidence,
+			&i.StartedAt,
+			&i.EndedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listRunEvents = `-- name: ListRunEvents :many
-SELECT re.run_id, re.seq, re.kind, re.payload, re.created_at FROM run_event re
+SELECT re.run_id, re.seq, re.kind, re.payload, re.created_at, re.src FROM run_event re
 JOIN run r ON r.id = re.run_id
 WHERE r.workspace_id = $1 AND re.run_id = $2
-ORDER BY re.seq
+ORDER BY re.created_at, re.src, re.seq
 LIMIT $3 OFFSET $4
 `
 
@@ -432,6 +576,7 @@ type ListRunEventsParams struct {
 }
 
 // 带 workspace 过滤：run_event 本身不带 workspace_id，靠 join run 守住租户边界。
+// daemon 与 server 各有一条 seq 链（见 0004），转录按落库时间合并。
 func (q *Queries) ListRunEvents(ctx context.Context, arg ListRunEventsParams) ([]RunEvent, error) {
 	rows, err := q.db.Query(ctx, listRunEvents,
 		arg.WorkspaceID,
@@ -452,6 +597,7 @@ func (q *Queries) ListRunEvents(ctx context.Context, arg ListRunEventsParams) ([
 			&i.Kind,
 			&i.Payload,
 			&i.CreatedAt,
+			&i.Src,
 		); err != nil {
 			return nil, err
 		}
@@ -594,10 +740,23 @@ func (q *Queries) ListRunsByIssue(ctx context.Context, arg ListRunsByIssueParams
 	return items, nil
 }
 
-const nextRunEventSeq = `-- name: NextRunEventSeq :one
-SELECT COALESCE(MAX(seq), 0) + 1 FROM run_event WHERE run_id = $1
+const maxDaemonRunEventSeq = `-- name: MaxDaemonRunEventSeq :one
+SELECT COALESCE(MAX(seq), 0) FROM run_event WHERE run_id = $1 AND src = 'daemon'
 `
 
+// run.attach 应答用：服务端已持久化的最大 daemon seq，daemon 据此裁剪重放队列。
+func (q *Queries) MaxDaemonRunEventSeq(ctx context.Context, runID string) (interface{}, error) {
+	row := q.db.QueryRow(ctx, maxDaemonRunEventSeq, runID)
+	var coalesce interface{}
+	err := row.Scan(&coalesce)
+	return coalesce, err
+}
+
+const nextRunEventSeq = `-- name: NextRunEventSeq :one
+SELECT COALESCE(MAX(seq), 0) + 1 FROM run_event WHERE run_id = $1 AND src = 'server'
+`
+
+// 服务端注入序列（live_note 等），只数 src='server' 的行；daemon 序列由 daemon 自管。
 func (q *Queries) NextRunEventSeq(ctx context.Context, runID string) (int32, error) {
 	row := q.db.QueryRow(ctx, nextRunEventSeq, runID)
 	var column_1 int32

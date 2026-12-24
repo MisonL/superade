@@ -146,6 +146,34 @@ func (q *Queries) GetRuntime(ctx context.Context, arg GetRuntimeParams) (Runtime
 	return i, err
 }
 
+const setRuntimeOnline = `-- name: SetRuntimeOnline :one
+UPDATE runtime SET status = 'offline', last_heartbeat = now()
+WHERE workspace_id = $1 AND id = $2
+RETURNING id, workspace_id, name, os, arch, capabilities, status, last_heartbeat
+`
+
+type SetRuntimeOnlineParams struct {
+	WorkspaceID string `json:"workspace_id"`
+	ID          string `json:"id"`
+}
+
+// 断连收尾用：daemon 掉线置 offline，调度不再向它 offer（SPEC-P1-03 §3 deferred 回收的前提）。
+func (q *Queries) SetRuntimeOnline(ctx context.Context, arg SetRuntimeOnlineParams) (Runtime, error) {
+	row := q.db.QueryRow(ctx, setRuntimeOnline, arg.WorkspaceID, arg.ID)
+	var i Runtime
+	err := row.Scan(
+		&i.ID,
+		&i.WorkspaceID,
+		&i.Name,
+		&i.Os,
+		&i.Arch,
+		&i.Capabilities,
+		&i.Status,
+		&i.LastHeartbeat,
+	)
+	return i, err
+}
+
 const setRuntimeStatus = `-- name: SetRuntimeStatus :one
 UPDATE runtime SET status = $3, last_heartbeat = now()
 WHERE workspace_id = $1 AND id = $2
@@ -160,6 +188,79 @@ type SetRuntimeStatusParams struct {
 
 func (q *Queries) SetRuntimeStatus(ctx context.Context, arg SetRuntimeStatusParams) (Runtime, error) {
 	row := q.db.QueryRow(ctx, setRuntimeStatus, arg.WorkspaceID, arg.ID, arg.Status)
+	var i Runtime
+	err := row.Scan(
+		&i.ID,
+		&i.WorkspaceID,
+		&i.Name,
+		&i.Os,
+		&i.Arch,
+		&i.Capabilities,
+		&i.Status,
+		&i.LastHeartbeat,
+	)
+	return i, err
+}
+
+const touchRuntimeHeartbeat = `-- name: TouchRuntimeHeartbeat :one
+UPDATE runtime SET status = 'online', last_heartbeat = now()
+WHERE workspace_id = $1 AND id = $2
+RETURNING id, workspace_id, name, os, arch, capabilities, status, last_heartbeat
+`
+
+type TouchRuntimeHeartbeatParams struct {
+	WorkspaceID string `json:"workspace_id"`
+	ID          string `json:"id"`
+}
+
+func (q *Queries) TouchRuntimeHeartbeat(ctx context.Context, arg TouchRuntimeHeartbeatParams) (Runtime, error) {
+	row := q.db.QueryRow(ctx, touchRuntimeHeartbeat, arg.WorkspaceID, arg.ID)
+	var i Runtime
+	err := row.Scan(
+		&i.ID,
+		&i.WorkspaceID,
+		&i.Name,
+		&i.Os,
+		&i.Arch,
+		&i.Capabilities,
+		&i.Status,
+		&i.LastHeartbeat,
+	)
+	return i, err
+}
+
+const upsertRuntime = `-- name: UpsertRuntime :one
+INSERT INTO runtime (id, workspace_id, name, os, arch, capabilities, status, last_heartbeat)
+VALUES ($1, $2, $3, $5, $6, $4, 'online', now())
+ON CONFLICT (workspace_id, name) DO UPDATE SET
+  os = EXCLUDED.os,
+  arch = EXCLUDED.arch,
+  capabilities = EXCLUDED.capabilities,
+  status = 'online',
+  last_heartbeat = now()
+RETURNING id, workspace_id, name, os, arch, capabilities, status, last_heartbeat
+`
+
+type UpsertRuntimeParams struct {
+	ID           string  `json:"id"`
+	WorkspaceID  string  `json:"workspace_id"`
+	Name         string  `json:"name"`
+	Capabilities []byte  `json:"capabilities"`
+	Os           *string `json:"os"`
+	Arch         *string `json:"arch"`
+}
+
+// daemon 注册（WS hello）：按 (workspace_id, name) 幂等 upsert，capabilities 存自报能力。
+// id 只在首次插入使用，重连换 id 不重建行（租约/runtime_secret 挂在旧 id 上）。
+func (q *Queries) UpsertRuntime(ctx context.Context, arg UpsertRuntimeParams) (Runtime, error) {
+	row := q.db.QueryRow(ctx, upsertRuntime,
+		arg.ID,
+		arg.WorkspaceID,
+		arg.Name,
+		arg.Capabilities,
+		arg.Os,
+		arg.Arch,
+	)
 	var i Runtime
 	err := row.Scan(
 		&i.ID,

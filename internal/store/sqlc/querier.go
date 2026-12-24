@@ -15,7 +15,12 @@ type Querier interface {
 	AcquireLease(ctx context.Context, arg AcquireLeaseParams) (Lease, error)
 	AddUnitReference(ctx context.Context, arg AddUnitReferenceParams) error
 	AppendAuditEvent(ctx context.Context, arg AppendAuditEventParams) (Event, error)
+	// 服务端注入（live_note）写 server 序列；daemon 事件走 InsertDaemonRunEvent。
 	AppendRunEvent(ctx context.Context, arg AppendRunEventParams) (RunEvent, error)
+	// 计费只在 InsertDaemonRunEvent 真正插入新行后同事务执行：重放的 usage 事件
+	// 不会走到这里，杜绝断线重放重复计费（SPEC-P1-03 §2）。多次上报按累加合并
+	// （resume 续跑会分多段报告用量）。
+	ApplyRunUsage(ctx context.Context, arg ApplyRunUsageParams) (RunUsage, error)
 	CanonicalJSON(ctx context.Context, dollar_1 []byte) (string, error)
 	// 不变量：同 agent 同 issue 串行。入队前检查是否已有未终态 run。
 	CountActiveRunsByAgentIssue(ctx context.Context, arg CountActiveRunsByAgentIssueParams) (int64, error)
@@ -105,6 +110,9 @@ type Querier interface {
 	GetWorkspace(ctx context.Context, id string) (Workspace, error)
 	GetWorkspaceBySlug(ctx context.Context, slug string) (Workspace, error)
 	GetWorkspaceUnit(ctx context.Context, arg GetWorkspaceUnitParams) (WorkspaceUnit, error)
+	// daemon 转录上报：(run_id, seq, src) 主键即重放去重键。0 行（ErrNoRows）表示
+	// 该 seq 已入库 —— 断线重放的正常路径，不算错误，用量等副作用不得二次应用。
+	InsertDaemonRunEvent(ctx context.Context, arg InsertDaemonRunEventParams) (RunEvent, error)
 	IssueRequestReview(ctx context.Context, arg IssueRequestReviewParams) (Issue, error)
 	ListAuditEvents(ctx context.Context, arg ListAuditEventsParams) ([]Event, error)
 	ListCommentsByIssue(ctx context.Context, arg ListCommentsByIssueParams) ([]Comment, error)
@@ -112,6 +120,8 @@ type Querier interface {
 	ListIssues(ctx context.Context, arg ListIssuesParams) ([]Issue, error)
 	ListMembershipsByUser(ctx context.Context, userID string) ([]Membership, error)
 	ListMembershipsByWorkspace(ctx context.Context, workspaceID string) ([]Membership, error)
+	// WS 认领 offer 用：绑定在该 runtime 上的 agent 的 queued run（先进先出）。
+	ListOfferableRuns(ctx context.Context, arg ListOfferableRunsParams) ([]Run, error)
 	ListPRRefsByRun(ctx context.Context, arg ListPRRefsByRunParams) ([]PrRef, error)
 	ListPendingInvitations(ctx context.Context, workspaceID string) ([]Invitation, error)
 	ListProjects(ctx context.Context, arg ListProjectsParams) ([]Project, error)
@@ -119,6 +129,7 @@ type Querier interface {
 	ListRepos(ctx context.Context, arg ListReposParams) ([]Repo, error)
 	ListReviewDecisionsByRun(ctx context.Context, arg ListReviewDecisionsByRunParams) ([]ReviewDecision, error)
 	// 带 workspace 过滤：run_event 本身不带 workspace_id，靠 join run 守住租户边界。
+	// daemon 与 server 各有一条 seq 链（见 0004），转录按落库时间合并。
 	ListRunEvents(ctx context.Context, arg ListRunEventsParams) ([]RunEvent, error)
 	ListRuns(ctx context.Context, arg ListRunsParams) ([]Run, error)
 	ListRunsByIssue(ctx context.Context, arg ListRunsByIssueParams) ([]Run, error)
@@ -130,8 +141,11 @@ type Querier interface {
 	LockChainHead(ctx context.Context, workspaceID string) (ChainHead, error)
 	MarkPRRefHeadVerified(ctx context.Context, arg MarkPRRefHeadVerifiedParams) (PrRef, error)
 	MarkPRRefMerged(ctx context.Context, arg MarkPRRefMergedParams) (PrRef, error)
+	// run.attach 应答用：服务端已持久化的最大 daemon seq，daemon 据此裁剪重放队列。
+	MaxDaemonRunEventSeq(ctx context.Context, runID string) (interface{}, error)
 	// issue / comment / trigger_outcome / review_decision 的领域查询（MISON-8）。
 	NextIssueNumber(ctx context.Context, workspaceID string) (int32, error)
+	// 服务端注入序列（live_note 等），只数 src='server' 的行；daemon 序列由 daemon 自管。
 	NextRunEventSeq(ctx context.Context, runID string) (int32, error)
 	// 抢占过期租约：只有 expires_at <= now() 才成立，epoch 单调 +1。
 	ReacquireLease(ctx context.Context, arg ReacquireLeaseParams) (Lease, error)
@@ -144,6 +158,8 @@ type Querier interface {
 	RevokeAuthSessionFamily(ctx context.Context, family string) error
 	SetRunEvidenceOverride(ctx context.Context, arg SetRunEvidenceOverrideParams) (Run, error)
 	SetRunUnitID(ctx context.Context, arg SetRunUnitIDParams) (Run, error)
+	// 断连收尾用：daemon 掉线置 offline，调度不再向它 offer（SPEC-P1-03 §3 deferred 回收的前提）。
+	SetRuntimeOnline(ctx context.Context, arg SetRuntimeOnlineParams) (Runtime, error)
 	SetRuntimeStatus(ctx context.Context, arg SetRuntimeStatusParams) (Runtime, error)
 	// 回收/终态：进入 merged/abandoned/dirty 时记 recycled_at（幂等：已有值不覆盖）。
 	SetWorkspaceUnitStatus(ctx context.Context, arg SetWorkspaceUnitStatusParams) (WorkspaceUnit, error)
@@ -151,6 +167,7 @@ type Querier interface {
 	SoftDeleteIssue(ctx context.Context, arg SoftDeleteIssueParams) (Issue, error)
 	SoftDeleteProject(ctx context.Context, arg SoftDeleteProjectParams) (Project, error)
 	SoftDeleteWorkspace(ctx context.Context, id string) (Workspace, error)
+	TouchRuntimeHeartbeat(ctx context.Context, arg TouchRuntimeHeartbeatParams) (Runtime, error)
 	// 状态机落库：WHERE 带旧状态，0 行返回即迁移未成立（并发/非法）。
 	TransitionRunState(ctx context.Context, arg TransitionRunStateParams) (Run, error)
 	UpdateCommentContent(ctx context.Context, arg UpdateCommentContentParams) (Comment, error)
@@ -167,6 +184,9 @@ type Querier interface {
 	UpdateWorkspace(ctx context.Context, arg UpdateWorkspaceParams) (Workspace, error)
 	UpsertChainHead(ctx context.Context, arg UpsertChainHeadParams) (ChainHead, error)
 	UpsertMembership(ctx context.Context, arg UpsertMembershipParams) (Membership, error)
+	// daemon 注册（WS hello）：按 (workspace_id, name) 幂等 upsert，capabilities 存自报能力。
+	// id 只在首次插入使用，重连换 id 不重建行（租约/runtime_secret 挂在旧 id 上）。
+	UpsertRuntime(ctx context.Context, arg UpsertRuntimeParams) (Runtime, error)
 }
 
 var _ Querier = (*Queries)(nil)

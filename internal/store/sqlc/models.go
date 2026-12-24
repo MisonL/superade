@@ -381,6 +381,7 @@ type RunEvent struct {
 	Kind      string    `json:"kind"`
 	Payload   []byte    `json:"payload"`
 	CreatedAt time.Time `json:"created_at"`
+	Src       string    `json:"src"`
 }
 
 type RunUsage struct {

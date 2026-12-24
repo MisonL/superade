@@ -74,16 +74,26 @@ WHERE workspace_id = $1 AND id = $2 AND state = $3
 RETURNING *;
 
 -- name: AppendRunEvent :one
-INSERT INTO run_event (run_id, seq, kind, payload)
-VALUES ($1, $2, $3, $4)
+-- 服务端注入（live_note）写 server 序列；daemon 事件走 InsertDaemonRunEvent。
+INSERT INTO run_event (run_id, seq, kind, payload, src)
+VALUES ($1, $2, $3, $4, 'server')
+RETURNING *;
+
+-- name: InsertDaemonRunEvent :one
+-- daemon 转录上报：(run_id, seq, src) 主键即重放去重键。0 行（ErrNoRows）表示
+-- 该 seq 已入库 —— 断线重放的正常路径，不算错误，用量等副作用不得二次应用。
+INSERT INTO run_event (run_id, seq, kind, payload, src)
+VALUES ($1, $2, $3, $4, 'daemon')
+ON CONFLICT (run_id, seq, src) DO NOTHING
 RETURNING *;
 
 -- name: ListRunEvents :many
 -- 带 workspace 过滤：run_event 本身不带 workspace_id，靠 join run 守住租户边界。
+-- daemon 与 server 各有一条 seq 链（见 0004），转录按落库时间合并。
 SELECT re.* FROM run_event re
 JOIN run r ON r.id = re.run_id
 WHERE r.workspace_id = $1 AND re.run_id = $2
-ORDER BY re.seq
+ORDER BY re.created_at, re.src, re.seq
 LIMIT $3 OFFSET $4;
 
 -- 租约：SPEC-P1-03 §2 的 CAS 目标是 lease 表，epoch 单调，旧 epoch 拒绝（fencing）。
@@ -136,7 +146,26 @@ WHERE l.workspace_id = $1 AND l.expires_at <= $2
 FOR UPDATE OF l;
 
 -- name: NextRunEventSeq :one
-SELECT COALESCE(MAX(seq), 0) + 1 FROM run_event WHERE run_id = $1;
+-- 服务端注入序列（live_note 等），只数 src='server' 的行；daemon 序列由 daemon 自管。
+SELECT COALESCE(MAX(seq), 0) + 1 FROM run_event WHERE run_id = $1 AND src = 'server';
+
+-- name: MaxDaemonRunEventSeq :one
+-- run.attach 应答用：服务端已持久化的最大 daemon seq，daemon 据此裁剪重放队列。
+SELECT COALESCE(MAX(seq), 0) FROM run_event WHERE run_id = $1 AND src = 'daemon';
+
+-- name: ApplyRunUsage :one
+-- 计费只在 InsertDaemonRunEvent 真正插入新行后同事务执行：重放的 usage 事件
+-- 不会走到这里，杜绝断线重放重复计费（SPEC-P1-03 §2）。多次上报按累加合并
+-- （resume 续跑会分多段报告用量）。
+INSERT INTO run_usage (run_id, model, in_tok, out_tok, cost_microusd, unknown_cost)
+VALUES ($1, sqlc.narg('model'), $2, $3, sqlc.narg('cost_microusd'), $4)
+ON CONFLICT (run_id) DO UPDATE SET
+  in_tok = run_usage.in_tok + EXCLUDED.in_tok,
+  out_tok = run_usage.out_tok + EXCLUDED.out_tok,
+  model = COALESCE(EXCLUDED.model, run_usage.model),
+  cost_microusd = COALESCE(run_usage.cost_microusd, 0) + COALESCE(EXCLUDED.cost_microusd, 0),
+  unknown_cost = run_usage.unknown_cost OR EXCLUDED.unknown_cost
+RETURNING *;
 
 -- name: SetRunEvidenceOverride :one
 UPDATE run
@@ -145,3 +174,12 @@ SET evidence_verified_by = 'human_override',
     updated_at = now()
 WHERE workspace_id = $1 AND id = $2
 RETURNING *;
+
+-- name: ListOfferableRuns :many
+-- WS 认领 offer 用：绑定在该 runtime 上的 agent 的 queued run（先进先出）。
+SELECT r.* FROM run r
+JOIN agent a ON a.workspace_id = r.workspace_id AND a.id = r.agent_id
+WHERE r.workspace_id = $1 AND a.runtime_id = $2 AND r.state = 'queued'
+  AND a.deleted_at IS NULL
+ORDER BY r.created_at
+LIMIT $3;
