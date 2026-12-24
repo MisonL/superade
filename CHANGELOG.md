@@ -27,6 +27,32 @@
   超长词按 rune 截断；私有项目可见性收紧与 q 叠加（搜索不是 RBAC 后门）。
   Web：`runs/[id]` 改造成回放视图（attempt 切换对比、标记着色、累计成本、失败点跳转），
   需求列表与 issue 详情评论加搜索框。
+- **交付看板三视图分组与阻塞归因**（MISON-26，M5-I，SPEC-P1-01 §4-11）：`GET /api/v1/dashboard/progress`
+  在既有三桶之上补 `buckets` 扩展段——`active` / `awaiting_review` / `blocked` 各带 `total`、
+  `cost_microusd`、`unknown_cost_runs` 与 `by_agent` / `by_member` 两个维度分组，
+  `sum(by_agent[].runs) == sum(by_member[].runs) == total`（未归因是显式类目，id 空串）。
+  按成员口径为"谁该动"：真人指派人优先（待评审列即评审人），退到真创建人，
+  两侧都指不到真实用户才落未归因；与 `GET /usage?group=owner` 的"谁花的钱"（发起人优先）
+  是两套有意区分的口径。
+  阻塞归因（`by_reason`）：`blocked` 桶逐行给出 `evidence_unverified` /
+  `inquire_awaiting_human` / `human_override_pending` / `unknown` 四类，`codes` 明细回指
+  行内原始 `last_error_code`；`active` 桶只归因等待行（`deferred` 带 `defer_reason` 明细、
+  `orphaned` 固定 `lease_reclaimed`），正常在跑与待评审行不归因。推不出原因的行一律进
+  `unknown`，绝不并进已知类目。每条待处理行带 `action_owner`：内容类指到 issue 真人，
+  容量类（无槽/能力不符、租约过期回收）归 workspace 管理员。
+  成本小计吃 MISON-23 的终态核验值：仅 `run_cost_check.final = true` 的核验可覆盖上报值，
+  运行中的预览核验不改标记也不改金额；`unknown_cost` 行只进 `unknown_cost_runs` 计数、
+  不折进金额。行级同步新增 `block_reason`、`action_owner`、`verified_cost_microusd`、
+  `cost_check_status` 四个可选字段。
+  行为补一条：`blocked` 迁移边现在把 reason 写进行内 `last_error_code`（此前只有
+  `failed` 边写），inquire 协作阻塞因此能在 run 行自证原因，与 `trigger_outcome`、
+  `issue_context` 用同一个 reason；`COALESCE` 语义保证空 reason 的后续迁移不擦掉既有码。
+  迁移 `0010_dashboard_indexes`（up/down 成对）：只加一个与查询谓词逐字一致的部分索引
+  `idx_run_dashboard_states`，让三视图读走有序扫描 + LIMIT 早停，不改任何表语义与取值。
+  可见性与兼容：分组与归因全部沿用 MISON-29 的私有项目谓词（非成员连分组计数都看不到
+  私有行），一律 workspace 强制过滤；既有 `active` / `awaiting_review` / `blocked` /
+  `total_runs` 字段名、取值与桶归属一字未动，旧客户端只读旧字段即可（golden 测试逐字节
+  钉住）。Web 看板新增维度切换（列表 / 按数字员工 / 按成员）与阻塞原因分布摘要。
 - **软性预算告警与按人成本归因**（MISON-18，M5-C，SPEC-P1-03 §1 budget/usage、SPEC-P1-01 §6）：
   预算是治理信号不是门禁——超限只写台账与通知，run 照常排队、上报、走状态机，
   全链路没有任何读路径把预算当拦截条件。
@@ -52,6 +78,7 @@
   Web 端：成本页顶部预算面板——每条预算一个进度条（当期已用/上限 + 百分比）、
   正常/预警/超限三态标记、停用与未知价注记；归因维度加"按人"；收件箱补两类预算
   通知的标签与静音开关。
+
 - **模型供应商与价目 CRUD（BYO）+ run 成本核验对账**（MISON-23，P1a Must#4）：接线 0001 建好但
   零引用的 `model_provider` / `model_price`。`GET|POST|PUT|DELETE /api/v1/model-providers`
   与 `GET|POST /api/v1/model-prices`（另有 `GET /model-prices/{id}`、

@@ -219,6 +219,15 @@ type Querier interface {
 	// （workspace owner/admin，服务层回填）放行全部；issue 未挂项目、项目未解析
 	// （悬挂引用）或非私有放行；私有项目要求 project_member 命中调用者。软删的
 	// 私有项目保持私有约束（与 guardIssue 链同口径）。
+	// MISON-26（M5-I）扩列（只加不改，既有列语义原样）：
+	//   归因到人需要的 issue 人际列（assignee_type/assignee_id/originator_user_id + 姓名），
+	//   MISON-23 核验结果原样带回（run_cost_check.status / recost / final——权威成本与
+	//   unknown_cost 翻转在服务层按 0009 注释口径计算：仅 final=true 的核验可翻转标记与
+	//   成本，unknown_cost 行不计金额、权威值 = COALESCE(recost, 上报值)），
+	//   以及 inquire 在等人答复的行级信号（issue_context.open_questions 存在
+	//   status='open' 且 run_id 命中的条目——inquire 边此前只写 outcome/context，run 行
+	//   自身不留痕，服务层同时把 last_error_code 补写为 inquire_awaiting_human，
+	//   本信号只兜住存量旧行）。可见性谓词不动：私有项目行整体不可见，扩列不放大范围。
 	ListDashboardRuns(ctx context.Context, arg ListDashboardRunsParams) ([]ListDashboardRunsRow, error)
 	ListIntegrationsByProvider(ctx context.Context, provider string) ([]Integration, error)
 	ListIssueStatuses(ctx context.Context, workspaceID string) ([]IssueStatus, error)
