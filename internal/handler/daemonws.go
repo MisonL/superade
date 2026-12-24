@@ -134,10 +134,13 @@ type daemonConn struct {
 	once      sync.Once
 	seq       atomic.Int64
 	steerCap  map[string]bool
-	mu        sync.Mutex
-	busy      int
-	slots     int
-	offered   map[string]bool
+	// harnessOrder 是 hello 上报的 harness 名序（= daemon 侧优先级，MISON-31）；
+	// run.prepare 点名默认取第 1 个，避免多 harness 下 map 随机序。
+	harnessOrder []string
+	mu           sync.Mutex
+	busy         int
+	slots        int
+	offered      map[string]bool
 }
 
 func (c *daemonConn) push(typ string, payload any) error {
@@ -240,9 +243,11 @@ func (h *Handler) serveDaemon(ctx context.Context, ws *websocket.Conn, p *identi
 	// 2) 注册 runtime（幂等 upsert + 绑定 agent）。
 	harnesses := make([]service.HarnessCapability, 0, len(hello.Harnesses))
 	steerCap := map[string]bool{}
+	harnessOrder := make([]string, 0, len(hello.Harnesses))
 	for _, hf := range hello.Harnesses {
 		harnesses = append(harnesses, service.HarnessCapability{Name: hf.Name, Version: hf.Version, Capabilities: hf.Capabilities})
 		steerCap[hf.Name] = hf.Capabilities["steer_in_flight"]
+		harnessOrder = append(harnessOrder, hf.Name)
 	}
 	view, err := h.domain.RegisterRuntime(ctx, sub, service.RegisterRuntimeInput{
 		Name: hello.RuntimeName, OS: hello.OS, Arch: hello.Arch,
@@ -259,7 +264,7 @@ func (h *Handler) serveDaemon(ctx context.Context, ws *websocket.Conn, p *identi
 	c := &daemonConn{
 		hub: h.hub, ws: ws, runtimeID: view.Runtime.ID, agentID: p.ActorID, sub: sub,
 		send: make(chan protocol.Envelope, daemonSendQueue), closed: make(chan struct{}),
-		steerCap: steerCap, slots: slots, offered: map[string]bool{},
+		steerCap: steerCap, harnessOrder: harnessOrder, slots: slots, offered: map[string]bool{},
 	}
 	h.hub.add(c)
 	defer h.hub.remove(c)
@@ -547,18 +552,30 @@ func (h *Handler) sendRunPrepare(ctx context.Context, c *daemonConn, run sqlc.Ru
 		observability.Logger(ctx).ErrorContext(ctx, "daemon: run.prepare prompt", "run_id", run.ID, "err", err)
 		return
 	}
-	harness := ""
 	c.mu.Lock()
-	for name := range c.steerCap {
-		harness = name
-		break
-	}
+	harness := preferredHarness(c.harnessOrder, c.steerCap)
 	c.mu.Unlock()
 	_ = c.push(protocol.TypeRunPrepare, protocol.RunPreparePayload{
 		RunID: run.ID, LeaseEpoch: lease.Epoch, IssueID: run.IssueID, AgentID: run.AgentID,
 		Model: rp.Model, Harness: harness,
 		IdleTimeoutSecs: daemonIdleTimeout, WallTimeoutSecs: daemonWallTimeout,
 	})
+}
+
+// preferredHarness 决定下发给 run.prepare 的 harness 名（MISON-31 选型链路的服务端点）：
+// hello 上报顺序即 daemon 侧 `--harness auto` 的优先级，点名第 1 个；
+// 无顺序信息（旧版 daemon 只报名字集合）时按名称稳定排序兜底——绝不用 map 随机序。
+func preferredHarness(order []string, caps map[string]bool) string {
+	if len(order) > 0 {
+		return order[0]
+	}
+	var fallback string
+	for name := range caps {
+		if fallback == "" || name < fallback {
+			fallback = name
+		}
+	}
+	return fallback
 }
 
 func (h *Handler) sendRunStart(ctx context.Context, c *daemonConn, run sqlc.Run, epoch int64) {

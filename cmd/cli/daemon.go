@@ -37,8 +37,10 @@ func runDaemonStart(parent context.Context, args []string, stdout, stderr io.Wri
 	output := fs.String("output", "", "输出格式 json|text（默认 json）")
 	runtimeName := fs.String("runtime", envOr("SUPERADE_RUNTIME_NAME", "local-daemon"), "runtime 名称")
 	slots := fs.Int("slots", 1, "并发槽位")
-	harnessNm := fs.String("harness", "claude-code", "harness 名称")
+	harnessNm := fs.String("harness", "auto",
+		"harness 名称：auto=按注册表优先级自动选型（claude-code → qwen-code）；显式名称=只用该 harness")
 	claudeBin := fs.String("claude-bin", envOr("SUPERADE_CLAUDE_BIN", ""), "claude 可执行文件路径（默认走 PATH）")
+	qwenBin := fs.String("qwen-bin", envOr("SUPERADE_QWEN_BIN", ""), "qwen（Qwen Code）可执行文件路径（默认走 PATH）")
 	workdir := fs.String("workdir", "", "run 工作目录根（默认系统临时目录）")
 	repoURL := fs.String("repo", "", "仓库克隆地址（可选）")
 	branch := fs.String("branch", "", "目标分支")
@@ -74,7 +76,8 @@ func runDaemonStart(parent context.Context, args []string, stdout, stderr io.Wri
 	if werr != nil {
 		return reportError(stdout, stderr, t.Output, werr)
 	}
-	adapter := harness.ClaudeCodeAdapter{ExecPath: *claudeBin}
+	// MISON-31：与 cmd/daemon 相同的 registry 装配（auto 按优先级探测选型）。
+	reg := harness.StandardRegistry(*claudeBin, *qwenBin)
 	var runUIDP *uint32
 	if *runUID > 0 {
 		u := uint32(*runUID)
@@ -82,7 +85,7 @@ func runDaemonStart(parent context.Context, args []string, stdout, stderr io.Wri
 	}
 	client, derr := daemon.New(daemon.Config{
 		ServerURL: wsURL, Token: token, WorkspaceID: t.Workspace,
-		RuntimeName: *runtimeName, Slots: *slots, HarnessName: *harnessNm, Adapter: adapter,
+		RuntimeName: *runtimeName, Slots: *slots, HarnessName: *harnessNm, Registry: reg,
 		Workdir: *workdir, RepoURL: *repoURL, Branch: *branch, TestCmd: *testCmd,
 		IdleTimeout: *idle, WallTimeout: *wall,
 		Log:         log.New(stderr, "daemon: ", log.LstdFlags),
