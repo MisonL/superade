@@ -417,7 +417,8 @@ func (h *Handler) dispatchDaemonMsg(ctx context.Context, c *daemonConn, env prot
 		}
 		applied, err := h.domain.ReportRunUsage(ctx, c.sub, service.RunUsageInput{
 			RunID: p.RunID, Epoch: p.LeaseEpoch, Seq: p.Seq, Model: p.Model,
-			InputTokens: p.Input, OutputTokens: p.Output, CacheRead: p.CacheRead,
+			ProviderID: p.ProviderID, InputTokens: p.Input, OutputTokens: p.Output,
+			CacheRead: p.CacheRead, CostMicrousd: p.CostMicrousd,
 			UnknownCost: p.UnknownCost,
 		})
 		if err != nil {

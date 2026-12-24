@@ -22,6 +22,9 @@ type Querier interface {
 	// 计费只在 InsertDaemonRunEvent 真正插入新行后同事务执行：重放的 usage 事件
 	// 不会走到这里，杜绝断线重放重复计费（SPEC-P1-03 §2）。多次上报按累加合并
 	// （resume 续跑会分多段报告用量）。
+	// MISON-23：补 cache_read_tok（核验按 price_cache_read 重算的数据源，daemon 早已上报
+	// 却从未落库）与 provider_id（归因到具体 BYO 供应商）。cost_microusd 仍是 daemon 上报值，
+	// 服务端不在此改写它——核验结果单独进 run_cost_check，对账口径见 model_cost.sql。
 	ApplyRunUsage(ctx context.Context, arg ApplyRunUsageParams) (RunUsage, error)
 	// daemon 注册时把 agent 绑到它所在的 runtime：offer 查询按 agent.runtime_id 派发。
 	// runtime_id 传 NULL 表示解绑（daemon 下线或 agent 迁走）。
@@ -53,6 +56,12 @@ type Querier interface {
 	// 也可能由领域侧建，所以 seeding 必须能重复执行且并发安全。
 	CreateIssueStatus(ctx context.Context, arg CreateIssueStatusParams) error
 	CreateMembership(ctx context.Context, arg CreateMembershipParams) (Membership, error)
+	CreateModelPrice(ctx context.Context, arg CreateModelPriceParams) (ModelPrice, error)
+	// MISON-23（M5-H）：模型供应商、价目与成本核验结果（SPEC-P1-01 §4 Must#4、§5「成本」）。
+	// 全部按 workspace_id 强制过滤（多租户纵深防御）；价目只增不改不删：
+	// 改价 = 新增 version + effective_from，历史价行永远可复算（无 UPDATE/DELETE 出口）。
+	// ------------------------------------------------------------ model_provider
+	CreateModelProvider(ctx context.Context, arg CreateModelProviderParams) (ModelProvider, error)
 	CreateNotification(ctx context.Context, arg CreateNotificationParams) (Notification, error)
 	CreatePRRef(ctx context.Context, arg CreatePRRefParams) (PrRef, error)
 	CreateProject(ctx context.Context, arg CreateProjectParams) (Project, error)
@@ -73,7 +82,12 @@ type Querier interface {
 	// ---------------------------------------------------------------- workspace_unit
 	CreateWorkspaceUnit(ctx context.Context, arg CreateWorkspaceUnitParams) (WorkspaceUnit, error)
 	DeleteMembership(ctx context.Context, arg DeleteMembershipParams) (string, error)
+	DeleteModelProvider(ctx context.Context, arg DeleteModelProviderParams) error
 	DeleteProjectMember(ctx context.Context, arg DeleteProjectMemberParams) error
+	// 删除供应商时回收其 model 域密钥（服务层先按 name/scope/workspace 三重匹配再调）。
+	DeleteSecretByID(ctx context.Context, arg DeleteSecretByIDParams) error
+	// 取价锚点 = run 完成时刻；同刻多版按版本号大者生效（改价事务里时间可能相同）。
+	EffectiveModelPrice(ctx context.Context, arg EffectiveModelPriceParams) (ModelPrice, error)
 	// 事件脊柱（SPEC-P1-02 §8 / SPEC-P1-03 §6）：链头串行 + append-only 事件。
 	// 创世：无链头时建 last_seq=0 / last_hash=32 字节全零；已有链头不覆盖（0 行返回）。
 	EnsureChainHead(ctx context.Context, arg EnsureChainHeadParams) (ChainHead, error)
@@ -121,6 +135,8 @@ type Querier interface {
 	GetLease(ctx context.Context, runID string) (Lease, error)
 	GetMembership(ctx context.Context, arg GetMembershipParams) (Membership, error)
 	GetMembershipForUpdate(ctx context.Context, arg GetMembershipForUpdateParams) (Membership, error)
+	GetModelPrice(ctx context.Context, arg GetModelPriceParams) (ModelPrice, error)
+	GetModelProvider(ctx context.Context, arg GetModelProviderParams) (ModelProvider, error)
 	GetNotification(ctx context.Context, arg GetNotificationParams) (Notification, error)
 	GetPRRef(ctx context.Context, arg GetPRRefParams) (PrRef, error)
 	GetPRRefByRepoNumber(ctx context.Context, arg GetPRRefByRepoNumberParams) (PrRef, error)
@@ -147,6 +163,7 @@ type Querier interface {
 	GetRepoWebhookByRepo(ctx context.Context, repoID string) (RepoWebhook, error)
 	GetRun(ctx context.Context, arg GetRunParams) (Run, error)
 	GetRunByIdempotencyKey(ctx context.Context, arg GetRunByIdempotencyKeyParams) (Run, error)
+	GetRunCostCheck(ctx context.Context, arg GetRunCostCheckParams) (RunCostCheck, error)
 	// 状态迁移必须先锁行：并发双写时第二条迁移读到的是已提交的旧状态，CAS 才能判失败。
 	GetRunForUpdate(ctx context.Context, arg GetRunForUpdateParams) (Run, error)
 	// 读单 run 的累计用量（验收/测试与后续计费展示用）。
@@ -184,6 +201,9 @@ type Querier interface {
 	ListIssues(ctx context.Context, arg ListIssuesParams) ([]Issue, error)
 	ListMembershipsByUser(ctx context.Context, userID string) ([]Membership, error)
 	ListMembershipsByWorkspace(ctx context.Context, workspaceID string) ([]Membership, error)
+	// model 未提供（NULL）时列全部；提供则按模型过滤（含历史版本）。
+	ListModelPrices(ctx context.Context, arg ListModelPricesParams) ([]ModelPrice, error)
+	ListModelProviders(ctx context.Context, workspaceID string) ([]ModelProvider, error)
 	// 静音判定（channel=inapp）：返回 enabled=false 的 kind 集合，'*' 通配全部。
 	ListMutedInboxKinds(ctx context.Context, arg ListMutedInboxKindsParams) ([]string, error)
 	// only_unread=true 只看未读；NULL/false 一律列全部（收件箱没有"只看已读"的用法，
@@ -229,6 +249,9 @@ type Querier interface {
 	MaxDaemonRunEventSeq(ctx context.Context, runID string) (int64, error)
 	// issue / comment / trigger_outcome / review_decision 的领域查询（MISON-8）。
 	NextIssueNumber(ctx context.Context, workspaceID string) (int32, error)
+	// ------------------------------------------------------------ model_price
+	// 改价语义的服务端实现：新版本号 = 该模型现有最大版本 + 1，客户端不能自选。
+	NextModelPriceVersion(ctx context.Context, arg NextModelPriceVersionParams) (int32, error)
 	// 服务端注入序列（live_note 等），只数 src='server' 的行；daemon 序列由 daemon 自管。
 	NextRunEventSeq(ctx context.Context, runID string) (int64, error)
 	// 抢占过期租约：只有 expires_at <= now() 才成立，epoch 单调 +1。
@@ -242,6 +265,12 @@ type Querier interface {
 	RevokeAuthSessionFamily(ctx context.Context, family string) error
 	SetRunEvidenceOverride(ctx context.Context, arg SetRunEvidenceOverrideParams) (Run, error)
 	SetRunUnitID(ctx context.Context, arg SetRunUnitIDParams) (Run, error)
+	// 终态核验成功（一致或已按价目重算出权威值）后清除 unknown 标记；
+	// cost_microusd 本身不动（它只存 daemon 上报值，服务端权威成本在 run_cost_check.recost）。
+	SetRunUsageCostKnown(ctx context.Context, runID string) error
+	// ------------------------------------------------------------ 配套小查询
+	// 缺价/币种异常等"给不出可核验成本"的情形显式钉住 unknown_cost（不得按 0 计入聚合）。
+	SetRunUsageUnknownCost(ctx context.Context, runID string) error
 	// 断连收尾用：daemon 掉线置 offline，调度不再向它 offer（SPEC-P1-03 §3 deferred 回收的前提）。
 	SetRuntimeOffline(ctx context.Context, arg SetRuntimeOfflineParams) (Runtime, error)
 	SetRuntimeStatus(ctx context.Context, arg SetRuntimeStatusParams) (Runtime, error)
@@ -263,9 +292,14 @@ type Querier interface {
 	UpdateIssueContextCAS(ctx context.Context, arg UpdateIssueContextCASParams) (IssueContext, error)
 	UpdateIssueStatus(ctx context.Context, arg UpdateIssueStatusParams) (Issue, error)
 	UpdateMembershipRole(ctx context.Context, arg UpdateMembershipRoleParams) (Membership, error)
+	// narg = 传 NULL 表示该列不动（enabled 用指针区分"未提供"与显式 false）。
+	UpdateModelProvider(ctx context.Context, arg UpdateModelProviderParams) (ModelProvider, error)
 	// PR 更新推送：head/base/url 变更新，旧的 head_sha_verified 作废。
 	UpdatePRRefHead(ctx context.Context, arg UpdatePRRefHeadParams) (PrRef, error)
 	UpdateProject(ctx context.Context, arg UpdateProjectParams) (Project, error)
+	// BYO API key 轮换：原地覆盖同一 secret 行的密文与 key 引用；明文只在参数里过境，
+	// 任何读出口都不返回它。created_at 不动（行身份连续）。
+	UpdateSecretCiphertext(ctx context.Context, arg UpdateSecretCiphertextParams) error
 	// 跨租户枚举不在本期能力内：ListWorkspaces 只回调用者自己所在空间，
 	// 基于 membership 的空间列表归 MISON-9（身份/多租户）。
 	UpdateWorkspace(ctx context.Context, arg UpdateWorkspaceParams) (Workspace, error)
@@ -273,6 +307,10 @@ type Querier interface {
 	UpsertMembership(ctx context.Context, arg UpsertMembershipParams) (Membership, error)
 	UpsertProjectMember(ctx context.Context, arg UpsertProjectMemberParams) (ProjectMember, error)
 	UpsertRepoWebhook(ctx context.Context, arg UpsertRepoWebhookParams) (RepoWebhook, error)
+	// ------------------------------------------------------------ run_cost_check
+	// 每 run 一行：recheck 原地覆盖（checked_at 恒为本次）。锚点保留规则在服务层
+	// （final + 用量指纹一致才沿用旧 completion_ts），这里只忠实落传入值。
+	UpsertRunCostCheck(ctx context.Context, arg UpsertRunCostCheckParams) (RunCostCheck, error)
 	// daemon 注册（WS hello）：按 (workspace_id, name) 幂等 upsert，capabilities 存自报能力。
 	// id 只在首次插入使用，重连换 id 不重建行（租约/runtime_secret 挂在旧 id 上）。
 	UpsertRuntime(ctx context.Context, arg UpsertRuntimeParams) (Runtime, error)

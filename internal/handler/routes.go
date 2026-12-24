@@ -103,6 +103,8 @@ func (h *Handler) Register(mux *http.ServeMux) {
 	h.registerIssueContext(mux)
 	// MISON-17：事件驱动站内通知与 Web 收件箱（/notifications*；内部自守卫 domain nil）。
 	h.registerNotifications(mux)
+	// MISON-23：模型供应商/价目 CRUD + 成本核验（内部自守卫 domain nil）。
+	h.registerModelCost(mux)
 }
 
 func (h *Handler) rate(next http.HandlerFunc) http.HandlerFunc {
