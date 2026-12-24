@@ -8,6 +8,22 @@
 
 ### Added
 
+- **Gitee 代码托管适配**（MISON-30，M3 / SPEC-P1-01 §4 P1b Must、§7 M3 exit，SPEC-P1-04 §一
+  「首批托管 P1b=Gitee」）：新增 `internal/vcs/gitee.go` Gitee 公开 v5 适配器（开 PR、读 PR
+  状态与 `head_sha`、以提交检查 check-runs 回读该 SHA 的 CI 结论、合并门），经 `internal/vcs`
+  的 `Router` 按 `repo.host_kind` 分派，GitLab 行为不变、未支持 kind 显式拒绝不静默降级；
+  token 从 `repo.auth_secret_id` 信封解密后经 `Authorization: Bearer` 头取用，不落盘、不进
+  URL 与错误文本。`internal/vcs/gitee_webhook.go` 补入站验签原语（Gitee 原生签名模式：
+  毫秒时间戳头 + `X-Gitee-Token` = base64(HMAC-SHA256(`ts\nsecret`))，兼容密码模式与
+  urlEncode 变体）与自动配 hook（`encryption_type=1` 只订阅 push/merge_request）。repo 注册链路
+  打通：`POST /repos/{id}/verify` 对 `host_kind=gitee` 走真仓库校验、`repo_webhook` 按原生
+  协议落 `sign_algo=gitee-sign`、配了回调基址时自动建签名模式 hook；入站三要件（验签 / ±300s
+  时间窗 / 事件 allowlist / 外部身份映射 / 去重）按 `sign_algo` 分派、与 GitLab 共用同一条
+  `processInbound` 管道。证据核验 `ci_mode=ci|none` 语义与 GitLab 完全一致（none 降级复用现状、
+  无新增 gate）。无新迁移（`repo.vcs_kind` 的 CHECK 自 0001 已含 `gitee`）。契约测试全部走
+  httptest 假 v5 端点（开 PR、状态回读、CI 回读、伪造 / 时间窗外重放被拒四条路径钉死），
+  e2e 以 GitLab 骨架同构改写为 Gitee 版（建 PR → `pr_ref` 回读 → 证据核验进 Review → 人合并）。
+
 - **第二 harness：Qwen Code 适配 + registry 选型**（MISON-31，M3-B，SPEC-P1-01 §4 P1b Must、
   SPEC-P1-04 §一、ADR-018 §6）：新增 `internal/harness` 的 Qwen Code（国产，阿里开源）无头适配器
   （`qwen --output-format stream-json`，提示词走 stdin；resume/usage/证据映射按其公开事件形态钉死），
@@ -20,7 +36,6 @@
   可执行路径一律 `--claude-bin`/`--qwen-bin` 或 `SUPERADE_CLAUDE_BIN`/`SUPERADE_QWEN_BIN` 注入。
   契约测试用自写假 CLI fixture 离线跑（事件流/usage/evidence 映射 + 失败分类），live 测试
   默认 skip。无新表无迁移；agent 级 harness 指向（SPEC `agent.kind`）待后续迁移落地。
-
 - **示例项目 + DoR 模板 + M2 exit 联合验收与 §6 指标**（MISON-19，M5-F，SPEC-P1-01 §4 Should、
   §6 度量、§7 M2 exit）：
   DoR 模板服务端化——`GET /api/v1/templates/dor` 提供 3 套结构化验收清单模板

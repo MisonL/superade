@@ -211,7 +211,7 @@ func (s *Service) resolvePRRepo(ctx context.Context, q *sqlc.Queries, wsID strin
 	}
 	kind := strings.TrimSpace(in.RepoKind)
 	if kind == "" {
-		kind = "gitlab"
+		kind = inferHostKindFromURL(in.URL)
 	}
 	if !validHostKind(kind) {
 		return sqlc.Repo{}, "", errInvalid("invalid_repo_kind", "host_kind 不在词表")
@@ -250,8 +250,9 @@ func validHostKind(k string) bool {
 	return false
 }
 
-// repoExternalIDFromURL 从 PR/MR URL 推导仓库标识（GitLab: groups/ns/project with /-/merge_requests/N）。
-// 返回 GitLab 可接受的 project 路径（REST API 的 :id 可为 URL 编码的 namespace/project）。
+// repoExternalIDFromURL 从 PR/MR URL 推导仓库标识（GitLab: groups/ns/project + /-/merge_requests/N；
+// Gitee: owner/repo + /pulls/N）。返回对应托管可接受的仓库路径形态（GitLab REST 的 :id 可为
+// URL 编码的 namespace/project；Gitee v5 用 path_with_namespace=owner/repo）。
 func repoExternalIDFromURL(raw string) string {
 	u, err := url.Parse(strings.TrimSpace(raw))
 	if err != nil || u.Host == "" {
@@ -261,7 +262,23 @@ func repoExternalIDFromURL(raw string) string {
 	if i := strings.Index(p, "/-/"); i > 0 {
 		p = p[:i]
 	}
+	if i := strings.LastIndex(p, "/pulls/"); i > 0 {
+		p = p[:i]
+	}
 	return p
+}
+
+// inferHostKindFromURL 未显式给 host_kind 时按 PR URL 的 host 推断仓库类型：
+// gitee.com（含 www）归 gitee，其余维持 P1a 默认 gitlab。显式 repo_id/host_kind 永远优先。
+func inferHostKindFromURL(raw string) string {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err == nil {
+		host := strings.ToLower(strings.TrimPrefix(u.Hostname(), "www."))
+		if host == "gitee.com" {
+			return "gitee"
+		}
+	}
+	return "gitlab"
 }
 
 // evidenceCIRef 取证据落库时记录的可信 CI 引用；旧数据没有时退回 verified_by。

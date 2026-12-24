@@ -98,9 +98,10 @@ func mountAPI(mux *http.ServeMux, db *pgxpool.Pool, keys *keystore.Store, webhoo
 	hub := handler.NewDaemonHub(log.Default())
 	// MISON-11：证据核验以 VCS 该 SHA 的 CI 结论为唯一可信源、合并门调 VCS 合并 MR；
 	// 仓库凭据从 secret 表信封解密（repo.auth_secret_id），未配置时匿名访问。
+	// MISON-30：P1b 起按 host_kind 分派（自建 GitLab + Gitee 公开 v5）。
 	// MISON-10：Steer 由 daemon hub 提供（能力协商 + 运行中注入投递）。
 	domain, err := service.New(db, appender, service.Options{
-		VCS:            vcs.NewGitLab(),
+		VCS:            vcs.NewRouter(vcs.NewGitLab(), vcs.NewGitee()),
 		VCSTokens:      &service.SecretRepoTokenSource{Env: env},
 		Steer:          hub,
 		Secrets:        &service.EnvelopeSecrets{Env: env},
