@@ -20,8 +20,8 @@ import (
 
 // superade CLI（SPEC-P1-03 §10，agent-first 最小集）。
 // MISON-15 起命令面：version | init | login | migrate | issue | run | review | daemon | doctor；
-// MISON-19 增补 sample（示例项目一键创建）；MISON-32 增补 claim（待认领队列）。
-// 输出与退出码契约见 client.go 顶部注释。
+// MISON-19 增补 sample（示例项目一键创建）；MISON-32 增补 claim（待认领队列）；
+// MISON-33 增补 skill（技能最简集）。// 输出与退出码契约见 client.go 顶部注释。
 
 func usage(w io.Writer) {
 	fmt.Fprintln(w, `usage: superade <command> [flags]
@@ -38,6 +38,7 @@ commands:
   claim list|bind|dismiss         外部身份待认领队列：列/绑定（--me 或 --user）/忽略
   daemon start                    前台启动本机 runtime（token 走 SUPERADE_AGENT_TOKEN）
   doctor                          三查：server 可达、凭据有效、runtime 在线
+  skill list|get|create|bind      技能：列/看（含正文）/建（多行走 --content-file）/整组绑定 agent（--agent --skills a,b；--skills "" 全解绑）
 
 约定：--output json|text（默认 json）；失败输出 {"error":{"code","message","recover"}}；
 退出码 0 成功 / 1 运行与 API 失败 / 2 用法参数错误。`)
@@ -76,6 +77,8 @@ func runCLI(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return cmdDaemon(args[1:], stdout, stderr)
 	case "doctor":
 		return cmdDoctor(args[1:], stdout, stderr)
+	case "skill":
+		return cmdSkill(args[1:], stdout, stderr)
 	case "help", "-h", "--help":
 		usage(stdout)
 		return exitOK

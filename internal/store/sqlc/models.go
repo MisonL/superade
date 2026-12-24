@@ -475,10 +475,18 @@ type Secret struct {
 }
 
 type Skill struct {
-	ID          string `json:"id"`
-	WorkspaceID string `json:"workspace_id"`
-	Name        string `json:"name"`
-	Revision    int32  `json:"revision"`
+	ID            string     `json:"id"`
+	WorkspaceID   string     `json:"workspace_id"`
+	Name          string     `json:"name"`
+	Revision      int32      `json:"revision"`
+	Description   string     `json:"description"`
+	Content       string     `json:"content"`
+	Visibility    string     `json:"visibility"`
+	CreatedByType *string    `json:"created_by_type"`
+	CreatedBy     *string    `json:"created_by"`
+	CreatedAt     time.Time  `json:"created_at"`
+	UpdatedAt     time.Time  `json:"updated_at"`
+	DeletedAt     *time.Time `json:"deleted_at"`
 }
 
 type SubIssue struct {

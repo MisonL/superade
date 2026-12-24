@@ -185,3 +185,10 @@ export interface PendingClaimItem {
   created_at?: string; claimed_by?: string; claimed_at?: string;
   inbound_count?: number; first_seen_at?: string; last_seen_at?: string;
 }
+// MISON-33 Skills 最简集（与 internal/handler/register_skills.go 视图对齐）。
+export interface Skill {
+  id: string; name: string; description: string; visibility: string; revision: number;
+  created_by_type?: string; created_by?: string; created_at?: string; updated_at?: string;
+  content?: string; can_edit: boolean; deleted?: boolean;
+}
+export interface AgentSkillItem { id: string; name: string; revision: number }

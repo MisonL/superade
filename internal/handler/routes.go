@@ -113,6 +113,8 @@ func (h *Handler) Register(mux *http.ServeMux) {
 	h.registerM5F(mux)
 	// MISON-32：外部身份待认领队列（/pending-claims*；内部自守卫 domain nil）。
 	h.registerClaims(mux)
+	// MISON-33：Skills 最简集（/skills* 与 /agents/{id}/skills；内部自守卫 domain nil）。
+	h.registerSkills(mux)
 }
 
 func (h *Handler) rate(next http.HandlerFunc) http.HandlerFunc {
