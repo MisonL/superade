@@ -1,29 +1,78 @@
 "use client";
 
-// run 详情：状态机轨迹（transcript 投影）+ 证据 + 评审面板复用。
+// run 回放（MISON-27）：transcript 列表升级为结构化时间线。
+// - 两条 seq 流（daemon/server）归并呈现，关键节点打标（steer/claim/迁移/打回/
+//   租约丢失/围栏拒写/证据核验/评审决策/inquire-答复）；
+// - 逐段 usage + 累计成本；多 attempt 切换对比；失败点定位并跳转。
 
 import Link from "next/link";
 import { useParams } from "next/navigation";
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import PRCard from "../../../components/pr-card";
 import Shell from "../../../components/shell";
 import { get } from "../../../lib/api";
-import type { PRRef, ReviewDecision, Run, TranscriptEvent } from "../../../lib/types";
+import type { PRRef, ReplayItem, ReplayMarker, ReplayResult, ReviewDecision, Run } from "../../../lib/types";
 
-export default function RunDetailPage() {
+const markerTone: Partial<Record<ReplayMarker, string>> = {
+  steer: "info", usage: "info", claim: "info",
+  review_requested: "info", merged: "ok", review_approve: "ok",
+  cancel: "warn", blocked: "bad", fail: "bad", rework_queued: "bad",
+  review_reject: "bad", lease_lost: "bad", fenced_reject: "bad",
+  override: "warn", cost_check: "warn",
+  inquire: "accent", answered: "ok", rework: "bad", pr: "accent",
+};
+
+const srcLabel: Record<ReplayItem["src"], string> = {
+  daemon: "转录", server: "注入", audit: "事件脊柱", review: "评审", context: "上下文",
+};
+
+function usd(microusd: number | undefined): string {
+  if (microusd === undefined) return "-";
+  return "$" + (microusd / 1_000_000).toFixed(4);
+}
+
+export default function RunReplayPage() {
   const { id } = useParams<{ id: string }>();
   const [run, setRun] = useState<Run | null>(null);
-  const [events, setEvents] = useState<TranscriptEvent[]>([]);
+  const [replay, setReplay] = useState<ReplayResult | null>(null);
   const [decisions, setDecisions] = useState<ReviewDecision[]>([]);
   const [prs, setPrs] = useState<PRRef[]>([]);
   const [err, setErr] = useState("");
+  // null = 全部 attempt；number = 只看该轮（多 attempt 切换对比）。
+  const [attemptFilter, setAttemptFilter] = useState<number | null>(null);
+  const [flashIndex, setFlashIndex] = useState<number | null>(null);
+  const listRef = useRef<HTMLDivElement | null>(null);
 
-  useEffect(() => {
+  const load = useCallback(() => {
     get<Run>(`/runs/${id}`).then(setRun).catch((e) => setErr(String(e?.message || e)));
-    get<{ items: TranscriptEvent[] }>(`/runs/${id}/transcript`).then((r) => setEvents(r.items || [])).catch(() => {});
+    get<ReplayResult>(`/runs/${id}/replay`).then(setReplay).catch(() => setReplay(null));
     get<{ items: ReviewDecision[] }>(`/runs/${id}/review-decisions`).then((r) => setDecisions(r.items || [])).catch(() => {});
     get<{ items: PRRef[] }>(`/runs/${id}/prs`).then((r) => setPrs(r.items || [])).catch(() => {});
   }, [id]);
+
+  useEffect(load, [load]);
+
+  const items = useMemo(() => {
+    if (!replay) return [];
+    return attemptFilter === null
+      ? replay.timeline
+      : replay.timeline.filter((it) => it.attempt === attemptFilter);
+  }, [replay, attemptFilter]);
+
+  const jumpToFailure = useCallback(() => {
+    if (!replay?.failure) return;
+    const f = replay.failure;
+    setAttemptFilter(null);
+    // 等过滤复位后再滚动；index 是全量 timeline 下标。
+    requestAnimationFrame(() => {
+      const el = listRef.current?.querySelector(`[data-idx="${f.index}"]`);
+      if (el) {
+        el.scrollIntoView({ behavior: "smooth", block: "center" });
+        setFlashIndex(f.index);
+        setTimeout(() => setFlashIndex(null), 2400);
+      }
+    });
+  }, [replay]);
 
   if (err) return <Shell><div className="error-box">{err}</div></Shell>;
   if (!run) return <Shell><p className="muted">载入中…</p></Shell>;
@@ -36,6 +85,7 @@ export default function RunDetailPage() {
         <span className="spacer" />
         <Link href={`/issues/${run.issue_id}`}>回到需求</Link>
       </div>
+
       <section className="card">
         <div className="kv">
           <span className="muted">agent</span><span>{run.agent_id}</span>
@@ -50,14 +100,37 @@ export default function RunDetailPage() {
           </span>
           {run.last_error_code && <><span className="muted">最近错误</span><span className="badge bad">{run.last_error_code}</span></>}
           {run.defer_reason && <><span className="muted">挂起原因</span><span>{run.defer_reason}</span></>}
+          {replay && <>
+            <span className="muted">上下文</span>
+            <span className="muted small">
+              {replay.context_available ? `issue_context rev ${replay.context_revision}（只读并入）` : "无上下文记录"}
+            </span>
+          </>}
         </div>
       </section>
+
+      {replay?.failure && (
+        <section className="card" style={{ borderColor: "var(--bad)" }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+            <span className="badge bad">失败点</span>
+            <code>{replay.failure.reason_code}</code>
+            <span className="muted small">
+              第 {replay.failure.attempt + 1} 轮 · {replay.failure.src}
+              {replay.failure.kind ? ` · ${replay.failure.kind}` : ""}
+            </span>
+            <span className="spacer" />
+            <button className="btn" onClick={jumpToFailure} type="button">跳到失败事件</button>
+          </div>
+        </section>
+      )}
+
       {run.state === "review" && prs.length > 0 && (
         prs.map((p) => <PRCard key={p.id} run={run} pr={p} onChanged={() => location.reload()} />)
       )}
       {run.state === "review" && prs.length === 0 && (
         <PRCard run={run} pr={{ id: "", repo_id: "", number: 0 }} onChanged={() => location.reload()} />
       )}
+
       {decisions.length > 0 && (
         <section className="card">
           <h2 style={{ fontSize: 17 }}>评审决策</h2>
@@ -69,12 +142,82 @@ export default function RunDetailPage() {
           ))}
         </section>
       )}
-      <section className="card">
-        <h2 style={{ fontSize: 17 }}>转录回放（{events.length} 事件）</h2>
-        <pre style={{ maxHeight: 420, overflow: "auto" }}>
-          {events.map((e) => `${String(e.seq).padStart(4, " ")} ${e.type} ${JSON.stringify(e.payload ?? {}).slice(0, 160)}`).join("\n")}
-        </pre>
-      </section>
+
+      {replay && (
+        <section className="card">
+          <h2 style={{ fontSize: 17, marginTop: 0 }}>回放时间线（{replay.totals.events} 条转录 · {replay.totals.markers} 个标记）</h2>
+          {replay.truncated && (
+            <p className="badge warn">事件超过上限，时间线只含前段；全量走 transcript 分页端点。</p>
+          )}
+          {/* attempt 切换对比 */}
+          <div style={{ display: "flex", gap: 8, flexWrap: "wrap", margin: "8px 0" }}>
+            <button type="button" className={"btn" + (attemptFilter === null ? " primary" : "")} onClick={() => setAttemptFilter(null)}>
+              全部（成本 {usd(replay.totals.cost_microusd)}）
+            </button>
+            {replay.attempts.map((a) => (
+              <button
+                key={a.attempt}
+                type="button"
+                className={"btn" + (attemptFilter === a.attempt ? " primary" : "")}
+                onClick={() => setAttemptFilter(attemptFilter === a.attempt ? null : a.attempt)}
+                title={`事件 ${a.events} · in ${a.usage_in} / out ${a.usage_out} · ${usd(a.cost_microusd)}`}
+              >
+                第 {a.attempt + 1} 轮
+                {a.failure_reason_code ? <span className="badge bad"> {a.failure_reason_code}</span> : null}
+              </button>
+            ))}
+          </div>
+          <div ref={listRef}>
+            {items.length === 0 && <p className="muted">这一轮还没有转录事件。</p>}
+            {items.map((it) => {
+              // 跳转锚点用全量下标，过滤视图里保持可寻。
+              const fullIdx = replay.timeline.indexOf(it);
+              const isFailure = replay.failure && replay.failure.index === fullIdx;
+              return (
+                <div
+                  key={`${it.src}-${it.seq ?? ""}-${it.at}-${fullIdx}`}
+                  data-idx={fullIdx}
+                  style={{
+                    display: "flex", gap: 8, alignItems: "baseline", flexWrap: "wrap",
+                    borderBottom: "1px solid var(--line)", padding: "7px 0",
+                    background: flashIndex === fullIdx ? "var(--accent-soft)" : undefined,
+                    transition: "background 0.6s",
+                  }}
+                >
+                  <span className="muted small" style={{ fontVariantNumeric: "tabular-nums", minWidth: 148 }}>
+                    {new Date(it.at).toLocaleString()}
+                  </span>
+                  <span className="badge" style={{ opacity: 0.85 }}>{srcLabel[it.src]}</span>
+                  {it.marker ? (
+                    <span className={"badge " + (markerTone[it.marker] || "")} title={it.marker}>{it.marker}</span>
+                  ) : (
+                    <span className="muted small">{it.kind}</span>
+                  )}
+                  <span style={{ flex: 1, minWidth: 220 }}>
+                    <span className="muted small">
+                      {it.src !== "audit" && it.seq ? `#${it.seq} ` : ""}
+                      第 {it.attempt + 1} 轮
+                      {it.tool ? ` · 工具 ${it.tool.name || "?"}${it.tool.is_error ? "（失败）" : ""}` : ""}
+                    </span>
+                    {it.text ? <div style={{ whiteSpace: "pre-wrap" }}>{it.text}</div> : null}
+                    {it.reason_code ? <code>{it.reason_code}</code> : null}
+                  </span>
+                  {it.usage && (
+                    <span className="muted small" style={{ fontVariantNumeric: "tabular-nums", textAlign: "right", whiteSpace: "nowrap" }}>
+                      +{it.usage.input_tokens}in/+{it.usage.output_tokens}out · {usd(it.usage.cost_microusd)}
+                      {it.usage.unknown_cost ? "（未知价）" : ""}
+                      {it.cumulative_cost_microusd !== undefined && (
+                        <> · 累计 {usd(it.cumulative_cost_microusd)}</>
+                      )}
+                    </span>
+                  )}
+                  {isFailure && <span className="badge bad">失败锚点</span>}
+                </div>
+              );
+            })}
+          </div>
+        </section>
+      )}
     </Shell>
   );
 }

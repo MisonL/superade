@@ -27,12 +27,18 @@ WHERE workspace_id = $1 AND number = $2 AND deleted_at IS NULL;
 -- name: ListIssues :many
 -- 可见性收紧（MISON-14）：挂在私有项目下、调用者既非 project_member 又非
 -- workspace owner/admin（admin_bypass）的 issue 不出现在列表里。
+-- 搜索（MISON-27）：q 非空时按 search_text 的 trigram 子串匹配（ILIKE 模式在服务端
+-- 转义过 %/_/\，这里不再二次加工）；相关度用 pg_trgm similarity 现算，排序键以
+-- (number DESC, id) 收尾钉死，保证分页稳定。可见性过滤与 q 同时生效——搜索不是
+-- 绕过 RBAC 的后门。
 SELECT i.* FROM issue i
 WHERE i.workspace_id = $1
   AND i.deleted_at IS NULL
   AND (sqlc.narg('project_id')::text IS NULL OR i.project_id = sqlc.narg('project_id'))
   AND (sqlc.narg('status')::text IS NULL OR i.status = sqlc.narg('status'))
   AND (sqlc.narg('assignee_id')::text IS NULL OR i.assignee_id = sqlc.narg('assignee_id'))
+  AND (sqlc.narg('q_pattern')::text IS NULL
+       OR i.search_text ILIKE sqlc.narg('q_pattern')::text)
   AND (i.project_id IS NULL
        OR sqlc.narg('admin_bypass')::bool IS TRUE
        OR NOT EXISTS (SELECT 1 FROM project p
@@ -42,7 +48,9 @@ WHERE i.workspace_id = $1
                   WHERE pm.workspace_id = i.workspace_id AND pm.project_id = i.project_id
                     AND pm.member_type = sqlc.narg('viewer_type')::text
                     AND pm.member_id = sqlc.narg('viewer_id')::text))
-ORDER BY i.number DESC
+ORDER BY CASE WHEN sqlc.narg('q')::text IS NULL THEN 0
+              ELSE -similarity(i.search_text, sqlc.narg('q')::text) END,
+         i.number DESC, i.id
 LIMIT $2 OFFSET $3;
 
 -- name: UpdateIssue :one
@@ -99,9 +107,14 @@ SELECT * FROM comment
 WHERE workspace_id = $1 AND id = $2 AND deleted_at IS NULL;
 
 -- name: ListCommentsByIssue :many
+-- 搜索（MISON-27）：q_pattern 同 ListIssues 的服务端转义口径。不匹配时保持
+-- created_at 线程序；匹配时相关度优先、以 (created_at, id) 收尾保分页稳定。
 SELECT * FROM comment
 WHERE workspace_id = $1 AND issue_id = $2 AND deleted_at IS NULL
-ORDER BY created_at
+  AND (sqlc.narg('q_pattern')::text IS NULL OR search_text ILIKE sqlc.narg('q_pattern')::text)
+ORDER BY CASE WHEN sqlc.narg('q')::text IS NULL THEN 0
+              ELSE -similarity(search_text, sqlc.narg('q')::text) END,
+         created_at, id
 LIMIT $3 OFFSET $4;
 
 -- name: UpdateCommentContent :one

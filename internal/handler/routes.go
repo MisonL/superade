@@ -107,6 +107,8 @@ func (h *Handler) Register(mux *http.ServeMux) {
 	h.registerBudget(mux)
 	// MISON-23：模型供应商/价目 CRUD + 成本核验（内部自守卫 domain nil）。
 	h.registerModelCost(mux)
+	// MISON-27：run 回放时间线（GET /runs/{id}/replay；内部自守卫 domain nil）。
+	h.registerReplay(mux)
 }
 
 func (h *Handler) rate(next http.HandlerFunc) http.HandlerFunc {

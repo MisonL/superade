@@ -100,7 +100,54 @@ export interface ReviewDecision {
   reason?: string; head_sha?: string; decided_at?: string;
 }
 export interface TranscriptEvent {
-  seq: number; type: string; payload?: unknown; created_at?: string;
+  seq: number;
+  // src 区分两条 seq 流（daemon 转录 / server 注入，0004 分区）；kind 是事件类型
+  // （历史字段名 type 与服务端 JSON 不一致，MISON-27 改造回放页时一并纠偏）。
+  src?: "daemon" | "server";
+  kind: string;
+  payload?: unknown; created_at?: string;
+}
+
+// MISON-27 run 回放（与 internal/service/replay.go 的 ReplayResult 对齐）。
+export type ReplayMarker =
+  | "steer" | "usage" | "claim" | "transition" | "cancel" | "fail" | "blocked"
+  | "rework_queued" | "review_requested" | "merged" | "lease_lost" | "fenced_reject"
+  | "override" | "cost_check" | "pr" | "review_approve" | "review_reject"
+  | "inquire" | "answered" | "rework";
+
+export interface ReplayUsageSeg {
+  model?: string; provider_id?: string;
+  input_tokens: number; output_tokens: number; cache_read_tokens?: number;
+  cost_microusd: number; unknown_cost?: boolean;
+}
+export interface ReplayToolInfo { name?: string; is_error?: boolean }
+export interface ReplayItem {
+  at: string;
+  src: "daemon" | "server" | "audit" | "review" | "context";
+  seq?: number; kind: string; marker?: ReplayMarker; attempt: number;
+  text?: string; payload?: unknown; reason_code?: string;
+  usage?: ReplayUsageSeg; tool?: ReplayToolInfo;
+  cumulative_cost_microusd?: number;
+}
+export interface ReplayAttempt {
+  attempt: number; claimed_at?: string; ended_at?: string; events: number;
+  usage_in: number; usage_out: number; cost_microusd: number;
+  failure_reason_code?: string;
+}
+export interface ReplayFailure {
+  reason_code: string; attempt: number; index: number; src: string; kind: string;
+}
+export interface ReplayResult {
+  run_id: string; issue_id: string; state: string; attempt: number;
+  last_error_code?: string;
+  timeline: ReplayItem[]; attempts: ReplayAttempt[];
+  failure?: ReplayFailure;
+  truncated: boolean;
+  context_revision: number; context_available: boolean;
+  totals: {
+    events: number; markers: number; in_tok: number; out_tok: number;
+    cost_microusd: number; unknown_cost: boolean;
+  };
 }
 
 export interface Runtime {

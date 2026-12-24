@@ -401,6 +401,10 @@ func (c *Client) runLoop(conn *wsConn, rh *runHandle) {
 		return
 	}
 	rh.epoch.Store(accepted.LeaseEpoch)
+	// MISON-27：服务端告知已入库的最大转录 seq，本轮从种子之后继续发号。
+	// 打回返工重认领若从 1 重排，新事件会与上一轮在 (run_id,seq,src) 主键相撞、
+	// 被重放去重静默吞掉。
+	rh.seq.Store(accepted.DaemonSeqSeed)
 
 	// 2) 等 run.prepare
 	var prep protocol.RunPreparePayload

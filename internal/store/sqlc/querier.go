@@ -209,6 +209,8 @@ type Querier interface {
 	// 读取面（GET /budget）：workspace 级全员可读；project 级沿用 MISON-29 的可见性谓词
 	// ——私有项目的预算名/消耗对非成员不可见（admin_bypass 放行），并带出项目名供展示。
 	ListBudgetsVisible(ctx context.Context, arg ListBudgetsVisibleParams) ([]ListBudgetsVisibleRow, error)
+	// 搜索（MISON-27）：q_pattern 同 ListIssues 的服务端转义口径。不匹配时保持
+	// created_at 线程序；匹配时相关度优先、以 (created_at, id) 收尾保分页稳定。
 	ListCommentsByIssue(ctx context.Context, arg ListCommentsByIssueParams) ([]Comment, error)
 	// 看板三视图与成本归因（MISON-12 / SPEC-P1-01 §4-11）：只读聚合，一律 workspace 过滤。
 	// 看板最小集 = 在跑（含排队/挂起）、待评审、阻塞，按人·agent 归组；成本来自 run_usage。
@@ -231,6 +233,10 @@ type Querier interface {
 	ListIssueStatuses(ctx context.Context, workspaceID string) ([]IssueStatus, error)
 	// 可见性收紧（MISON-14）：挂在私有项目下、调用者既非 project_member 又非
 	// workspace owner/admin（admin_bypass）的 issue 不出现在列表里。
+	// 搜索（MISON-27）：q 非空时按 search_text 的 trigram 子串匹配（ILIKE 模式在服务端
+	// 转义过 %/_/\，这里不再二次加工）；相关度用 pg_trgm similarity 现算，排序键以
+	// (number DESC, id) 收尾钉死，保证分页稳定。可见性过滤与 q 同时生效——搜索不是
+	// 绕过 RBAC 的后门。
 	ListIssues(ctx context.Context, arg ListIssuesParams) ([]Issue, error)
 	ListMembershipsByUser(ctx context.Context, userID string) ([]Membership, error)
 	ListMembershipsByWorkspace(ctx context.Context, workspaceID string) ([]Membership, error)
@@ -255,9 +261,18 @@ type Querier interface {
 	ListReachPoliciesByAgent(ctx context.Context, arg ListReachPoliciesByAgentParams) ([]AgentReachPolicy, error)
 	ListRepos(ctx context.Context, arg ListReposParams) ([]Repo, error)
 	ListReviewDecisionsByRun(ctx context.Context, arg ListReviewDecisionsByRunParams) ([]ReviewDecision, error)
+	// 事件脊柱里挂在该 run 上的节点（迁移/阻塞/租约回收/围栏拒绝/人工旁路等），
+	// 供回放打标记。seq 升序即链序；(workspace_id, run_id, seq) 部分索引（0011）覆盖。
+	ListRunAuditEvents(ctx context.Context, arg ListRunAuditEventsParams) ([]Event, error)
 	// 带 workspace 过滤：run_event 本身不带 workspace_id，靠 join run 守住租户边界。
 	// daemon 与 server 各有一条 seq 链（见 0004），转录按落库时间合并。
 	ListRunEvents(ctx context.Context, arg ListRunEventsParams) ([]RunEvent, error)
+	// MISON-27（M5-J）：run 回放时间线的读路径。
+	// transcript 端点（ListRunEvents，按落库时间分页）保持兼容不动；replay 需要
+	// "流内序"，两条 src 各自按 seq 取回，服务端再按 (created_at, src, seq) 归并——
+	// 断线重放迟到的旧 seq 会回到它在流里的位置，而不是按到达时间插到尾后。
+	// 带 workspace join：run_event 无租户列，靠 run 守边界（与 ListRunEvents 同法）。
+	ListRunEventsForReplay(ctx context.Context, arg ListRunEventsForReplayParams) ([]RunEvent, error)
 	// 可见性收紧（MISON-14）：run 的 issue 挂在私有项目下时，仅
 	// admin_bypass（workspace owner/admin）、project_member、以及 run 自己的执行
 	// agent（agent_self_id）可见；其余调用者按不存在处理。

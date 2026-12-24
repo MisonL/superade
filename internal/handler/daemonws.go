@@ -328,6 +328,32 @@ func (h *Handler) ackErr(c *daemonConn, env protocol.Envelope, code, msg string,
 	}
 }
 
+// dataPlaneErr 是转录数据面消息（run.prepared / run.event / run.usage / run.done /
+// run.failed / run.attach）的统一错误应答。除 nack 外，对租约围栏类拒绝
+// （fenced / lease_expired / lease_missing）补一条脊柱痕迹事件——MISON-27 的回放
+// 要能标出"旧代次写入被拒"。痕迹是尽力而为：失败只记日志，绝不改写给 daemon 的 nack。
+// lease.renew 不在这里落痕——续租失败按 TTL 节奏可重复，脊柱不该被控制面心跳刷写。
+func (h *Handler) dataPlaneErr(ctx context.Context, c *daemonConn, env protocol.Envelope, err error) {
+	code := errCode(err)
+	h.ackErr(c, env, code, errMessage(err), errDetails(err))
+	switch code {
+	case "fenced", "lease_expired", "lease_missing":
+	default:
+		return
+	}
+	var probe struct {
+		RunID string `json:"run_id"`
+	}
+	if json.Unmarshal(env.Payload, &probe) != nil || probe.RunID == "" {
+		return
+	}
+	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+	defer cancel()
+	if rerr := h.domain.RecordLeaseReject(rctx, c.sub, probe.RunID, env.Type, code); rerr != nil {
+		h.logPrintf("daemonws: 围栏拒绝痕迹写入失败 run=%s code=%s: %v", probe.RunID, code, rerr)
+	}
+}
+
 // dispatchDaemonMsg 是上行消息的总路由；每条消息必有且仅有一条 ack/nack。
 func (h *Handler) dispatchDaemonMsg(ctx context.Context, c *daemonConn, env protocol.Envelope) {
 	switch env.Type {
@@ -346,9 +372,18 @@ func (h *Handler) dispatchDaemonMsg(ctx context.Context, c *daemonConn, env prot
 			return
 		}
 		c.markOffered(p.RunID, false)
+		// MISON-27：转录流发号种子。读不到就 nack——daemon 会重试 claim.accept
+		//（同 runtime 的占用态认领在 DaemonClaim 里幂等返回当前租约），比带着
+		// 缺省种子 0 上路、让第二轮事件撞主键被静默吞掉诚实。
+		seed, serr := h.domain.RunDaemonSeq(ctx, c.sub, p.RunID)
+		if serr != nil {
+			h.ackErr(c, env, errCode(serr), errMessage(serr), errDetails(serr))
+			return
+		}
 		h.ack(c, env.ID, protocol.ClaimAcceptedData{
 			RunID: claim.Run.ID, LeaseEpoch: claim.Lease.Epoch,
 			LeaseExpiresAt: claim.Lease.ExpiresAt, State: claim.Run.State,
+			DaemonSeqSeed: seed,
 		})
 		h.sendRunPrepare(ctx, c, claim.Run, claim.Lease)
 
@@ -369,7 +404,7 @@ func (h *Handler) dispatchDaemonMsg(ctx context.Context, c *daemonConn, env prot
 		}
 		run, err := h.domain.DaemonPrepared(ctx, c.sub, p.RunID, p.LeaseEpoch)
 		if err != nil {
-			h.ackErr(c, env, errCode(err), errMessage(err), errDetails(err))
+			h.dataPlaneErr(ctx, c, env, err)
 			return
 		}
 		h.ack(c, env.ID, nil)
@@ -401,7 +436,7 @@ func (h *Handler) dispatchDaemonMsg(ctx context.Context, c *daemonConn, env prot
 			RunID: p.RunID, Epoch: p.LeaseEpoch, Seq: p.Seq, Kind: p.Kind, Payload: p.Payload,
 		})
 		if err != nil {
-			h.ackErr(c, env, errCode(err), errMessage(err), errDetails(err))
+			h.dataPlaneErr(ctx, c, env, err)
 			if errCode(err) == "fenced" || errCode(err) == "lease_expired" {
 				_ = c.push(protocol.TypeLeaseLost, protocol.LeaseLostPayload{RunID: p.RunID, Reason: errCode(err)})
 			}
@@ -422,7 +457,7 @@ func (h *Handler) dispatchDaemonMsg(ctx context.Context, c *daemonConn, env prot
 			UnknownCost: p.UnknownCost,
 		})
 		if err != nil {
-			h.ackErr(c, env, errCode(err), errMessage(err), errDetails(err))
+			h.dataPlaneErr(ctx, c, env, err)
 			return
 		}
 		h.ack(c, env.ID, map[string]any{"applied": applied, "seq": p.Seq})
@@ -441,7 +476,7 @@ func (h *Handler) dispatchDaemonMsg(ctx context.Context, c *daemonConn, env prot
 			},
 		})
 		if err != nil {
-			h.ackErr(c, env, errCode(err), errMessage(err), errDetails(err))
+			h.dataPlaneErr(ctx, c, env, err)
 			return
 		}
 		h.ack(c, env.ID, map[string]any{"state": run.State, "evidence_verified_by": derefStr(run.EvidenceVerifiedBy)})
@@ -456,7 +491,7 @@ func (h *Handler) dispatchDaemonMsg(ctx context.Context, c *daemonConn, env prot
 			RunID: p.RunID, Epoch: p.LeaseEpoch, Reason: p.ReasonCode, Retryable: p.Retryable,
 		})
 		if err != nil {
-			h.ackErr(c, env, errCode(err), errMessage(err), errDetails(err))
+			h.dataPlaneErr(ctx, c, env, err)
 			return
 		}
 		h.ack(c, env.ID, map[string]any{"state": run.State})
@@ -469,7 +504,7 @@ func (h *Handler) dispatchDaemonMsg(ctx context.Context, c *daemonConn, env prot
 		}
 		res, err := h.domain.AttachRun(ctx, c.sub, service.RunAttachInput{RunID: p.RunID, Epoch: p.LeaseEpoch})
 		if err != nil {
-			h.ackErr(c, env, errCode(err), errMessage(err), errDetails(err))
+			h.dataPlaneErr(ctx, c, env, err)
 			return
 		}
 		h.ack(c, env.ID, protocol.RunAttachedData{

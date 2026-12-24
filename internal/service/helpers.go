@@ -57,3 +57,23 @@ func optStrOr(v, fallback string) *string {
 	}
 	return optStr(v)
 }
+
+// maxSearchRunes 截断搜索词：超长查询没有匹配价值（trgm 的代价随模式长度线性涨），
+// 截断是显式行为并在测试里钉住，不报错打断列表。
+const maxSearchRunes = 128
+
+// searchArgs 把用户搜索词收成 (q, ilikePattern)：去空白后为空 => 双 nil（不过滤、
+// 不按相关度排序）。LIKE 元字符在服务端转义（\ 是 LIKE 默认转义符），用户输入里的
+// % / _ 按字面子串处理——绝不把原文直接拼进模式。
+func searchArgs(q string) (*string, *string) {
+	t := strings.TrimSpace(q)
+	if t == "" {
+		return nil, nil
+	}
+	if r := []rune(t); len(r) > maxSearchRunes {
+		t = string(r[:maxSearchRunes])
+	}
+	esc := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(t)
+	pattern := "%" + esc + "%"
+	return &t, &pattern
+}

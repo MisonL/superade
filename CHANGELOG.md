@@ -8,6 +8,25 @@
 
 ### Added
 
+- **run 回放时间线 + 中文全文搜索最简**（MISON-27，M5-J，SPEC-P1-01 §4 Must#11 收尾 + §4 Should）：
+  回放端点 `GET /api/v1/runs/{id}/replay` 把 daemon/server 两条 seq 流按流内序归并成单一时间线
+  （同 seq 重放靠 `(run_id,seq,src)` 分区天然去重、迟到的旧 seq 回到流内位置而非插尾），并入事件
+  脊柱、评审决策与 issue_context 的问答/返工条目打关键标记（steer/claim/迁移/打回/租约丢失/
+  围栏拒写/证据核验/评审决策/inquire-答复）；逐段 usage 与累计成本、逐 attempt 汇总对比，
+  `failure` 给出上一轮失败 reason_code 与可跳转锚点。transcript 端点契约不变（增量补 `src` 字段）。
+  修复多 attempt 转录流塌陷：`claim.accepted` 新增 `daemon_seq_seed`，新认领方从服务端已入库的
+  最大 daemon seq 之后续号——此前打回返工后第二轮事件从 1 重发，会与第一轮撞主键被去重逻辑
+  静默吞掉（旧 daemon 忽略新字段则行为同从前）。被围栏拒绝的占用态数据面写入补记脊柱痕迹
+  （`run.fenced_reject`），回放可见而此前无痕。
+  搜索取 `pg_trgm`（二选一取舍：`to_tsvector('simple')` 把连续 CJK 当单一 lexeme，中文子串
+  完全不命中；trigram 随 PG 自带、对中英文子串都成立；代价是索引偏大与短模式退化，注释写明），
+  迁移 `0011_replay_search`（up/down 成对、全 DDL 幂等可重入）给 `issue`（标题+正文+验收）与
+  `comment` 加 STORED 生成列 `search_text` + GIN trigram 索引，并为回放补
+  `(workspace_id, run_id, seq)` 部分索引；`GET /issues?q=`、`GET /issues/{id}/comments?q=`
+  命中按相关度排序、以 (number/created_at, id) 收尾保分页稳定，LIKE 元字符服务端转义、
+  超长词按 rune 截断；私有项目可见性收紧与 q 叠加（搜索不是 RBAC 后门）。
+  Web：`runs/[id]` 改造成回放视图（attempt 切换对比、标记着色、累计成本、失败点跳转），
+  需求列表与 issue 详情评论加搜索框。
 - **交付看板三视图分组与阻塞归因**（MISON-26，M5-I，SPEC-P1-01 §4-11）：`GET /api/v1/dashboard/progress`
   在既有三桶之上补 `buckets` 扩展段——`active` / `awaiting_review` / `blocked` 各带 `total`、
   `cost_microusd`、`unknown_cost_runs` 与 `by_agent` / `by_member` 两个维度分组，
@@ -34,7 +53,6 @@
   私有行），一律 workspace 强制过滤；既有 `active` / `awaiting_review` / `blocked` /
   `total_runs` 字段名、取值与桶归属一字未动，旧客户端只读旧字段即可（golden 测试逐字节
   钉住）。Web 看板新增维度切换（列表 / 按数字员工 / 按成员）与阻塞原因分布摘要。
-
 - **软性预算告警与按人成本归因**（MISON-18，M5-C，SPEC-P1-03 §1 budget/usage、SPEC-P1-01 §6）：
   预算是治理信号不是门禁——超限只写台账与通知，run 照常排队、上报、走状态机，
   全链路没有任何读路径把预算当拦截条件。

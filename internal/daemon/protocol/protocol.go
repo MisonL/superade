@@ -137,11 +137,15 @@ type ClaimAcceptPayload struct {
 }
 
 // ClaimAcceptedData 是 claim.accept 的 ack.data：daemon 从此持有 lease_epoch。
+// DaemonSeqSeed（MISON-27）是该 run 已入库的最大 daemon 转录 seq：新一轮认领
+// 必须从种子之后继续发号，否则打回返工后的事件会与上一轮在 (run_id,seq,src)
+// 主键相撞、被断线重放去重逻辑静默吞掉。旧版 daemon 忽略该字段（行为同从前）。
 type ClaimAcceptedData struct {
 	RunID          string    `json:"run_id"`
 	LeaseEpoch     int64     `json:"lease_epoch"`
 	LeaseExpiresAt time.Time `json:"lease_expires_at"`
 	State          string    `json:"state"`
+	DaemonSeqSeed  int64     `json:"daemon_seq_seed,omitempty"`
 }
 
 type ClaimDeferredPayload struct {

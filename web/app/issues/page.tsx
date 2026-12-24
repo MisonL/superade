@@ -18,22 +18,48 @@ function statusTone(s: string): string {
 function Inner() {
   const sp = useSearchParams();
   const project = sp.get("project") || "";
+  const initialQ = sp.get("q") || "";
   const [rows, setRows] = useState<Issue[]>([]);
   const [err, setErr] = useState("");
+  const [q, setQ] = useState(initialQ);
+  const [submitted, setSubmitted] = useState(initialQ);
   useEffect(() => {
-    get<{ items: Issue[] }>("/issues" + (project ? `?project_id=${project}` : ""))
+    const params = new URLSearchParams();
+    if (project) params.set("project_id", project);
+    if (submitted.trim()) params.set("q", submitted.trim());
+    const qs = params.toString();
+    get<{ items: Issue[] }>("/issues" + (qs ? `?${qs}` : ""))
       .then((r) => setRows(r.items || []))
       .catch((e) => setErr(String(e?.message || e)));
-  }, [project]);
+  }, [project, submitted]);
   return (
     <Shell>
       <div className="toolbar">
         <h1 style={{ margin: 0 }}>需求</h1>
-        <span className="spacer" />
+        <form
+          onSubmit={(e) => { e.preventDefault(); setSubmitted(q); }}
+          style={{ display: "flex", gap: 6, marginLeft: "auto" }}
+          role="search"
+        >
+          <input
+            aria-label="搜索需求"
+            placeholder="搜索标题 / 正文 / 验收"
+            value={q}
+            onChange={(e) => setQ(e.target.value)}
+            style={{ minWidth: 200 }}
+          />
+          <button className="btn" type="submit">搜索</button>
+          {submitted && (
+            <button className="btn" type="button" onClick={() => { setQ(""); setSubmitted(""); }}>清除</button>
+          )}
+        </form>
         <Link className="btn primary" href="/issues/new">
           新建需求
         </Link>
       </div>
+      {submitted && !err && (
+        <p className="muted small">搜索“{submitted}” · {rows.length} 条命中（中文子串，服务端 trigram 索引）</p>
+      )}
       {err && <div className="error-box">{err}</div>}
       <section className="card">
         <table>
@@ -65,7 +91,9 @@ function Inner() {
             {rows.length === 0 && (
               <tr>
                 <td colSpan={6} className="muted">
-                  还没有需求。建一条带验收标准的需求，是这条闭环的起点。
+                  {submitted
+                    ? `没有命中“${submitted}”的需求。`
+                    : "还没有需求。建一条带验收标准的需求，是这条闭环的起点。"}
                 </td>
               </tr>
             )}
