@@ -587,7 +587,23 @@ func (h *Handler) sendRunStart(ctx context.Context, c *daemonConn, run sqlc.Run,
 	_ = c.push(protocol.TypeRunStart, protocol.RunStartPayload{
 		RunID: run.ID, LeaseEpoch: epoch, Prompt: rp.Prompt,
 		ContextRevision: rp.ContextRevision, ContextTruncated: rp.ContextTruncated,
+		Skills: skillRefsToProtocol(rp.Skills), SkillsTruncated: rp.SkillsTruncated,
 	})
+}
+
+// skillRefsToProtocol 把服务端的注入引用映射为线格式（MISON-33；nil 进 nil，空集不占键）。
+func skillRefsToProtocol(refs []service.RunSkillRef) []protocol.SkillRef {
+	if len(refs) == 0 {
+		return nil
+	}
+	out := make([]protocol.SkillRef, 0, len(refs))
+	for _, r := range refs {
+		out = append(out, protocol.SkillRef{
+			ID: r.ID, Name: r.Name, Revision: r.Revision,
+			Skipped: r.Skipped, Truncated: r.Truncated,
+		})
+	}
+	return out
 }
 
 func (c *daemonConn) markOffered(runID string, on bool) {

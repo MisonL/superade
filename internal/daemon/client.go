@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -505,6 +506,14 @@ func (c *Client) runLoop(conn *wsConn, rh *runHandle) {
 		c.log.Printf("daemon: run %s 的 issue_context 摘要已截断（revision %d）", rh.runID, start.ContextRevision)
 	}
 
+	// MISON-33：技能注入留痕——列出本轮实际注入/省略/截断的技能引用，超限不静默。
+	if len(start.Skills) > 0 {
+		c.log.Printf("daemon: run %s 注入技能 %v（truncated=%v）", rh.runID, skillRefLabels(start.Skills), start.SkillsTruncated)
+	}
+	if start.SkillsTruncated {
+		c.log.Printf("daemon: run %s 的技能注入超出预算，已按上限截断或省略条目", rh.runID)
+	}
+
 	// 4) 跑 harness：事件进 chan，续租/取消走单独协程。
 	events := make(chan harness.StreamEvent, 256)
 	// MISON-31 选型链路：run.prepare 点名 harness（空 = 本连接主 harness），
@@ -524,6 +533,7 @@ func (c *Client) runLoop(conn *wsConn, rh *runHandle) {
 		WorktreePath: workdir, Prompt: start.Prompt, Model: prep.Model,
 		AllowedEgress: c.cfg.EgressAllow,
 		ResumeRef:     start.ResumeSessionRef,
+		SkillsRef:     harnessSkillRefs(start.Skills),
 		IdleTimeout:   c.cfg.IdleTimeout, WallTimeout: c.cfg.WallTimeout,
 		OnEvent: func(ev harness.StreamEvent) {
 			select {
@@ -1024,4 +1034,36 @@ func (c *wsConn) call(ctx context.Context, typ string, payload any) (protocol.En
 	case <-c.done:
 		return protocol.Envelope{}, errors.New("daemon: 连接已断开")
 	}
+}
+
+// skillRefLabels 把注入引用压成人读标签（name@revision，截断/省略显式标注）。
+func skillRefLabels(refs []protocol.SkillRef) []string {
+	out := make([]string, 0, len(refs))
+	for _, r := range refs {
+		label := r.Name + "@" + strconv.Itoa(int(r.Revision))
+		if r.Truncated {
+			label += "(截断)"
+		}
+		if r.Skipped {
+			label += "(省略)"
+		}
+		out = append(out, label)
+	}
+	return out
+}
+
+// harnessSkillRefs 把线格式引用映射进 LaunchSpec（MISON-33；适配器不解读，仅供
+// 日志与后续能力使用）。
+func harnessSkillRefs(refs []protocol.SkillRef) []harness.SkillRef {
+	if len(refs) == 0 {
+		return nil
+	}
+	out := make([]harness.SkillRef, 0, len(refs))
+	for _, r := range refs {
+		out = append(out, harness.SkillRef{
+			ID: r.ID, Name: r.Name, Revision: r.Revision,
+			Skipped: r.Skipped, Truncated: r.Truncated,
+		})
+	}
+	return out
 }

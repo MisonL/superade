@@ -49,6 +49,18 @@ type LaunchSpec struct {
 	ResumeRef string
 	// ExtraArgs 追加到 harness 命令行（daemon 侧测试注入用）。
 	ExtraArgs []string
+	// SkillsRef 是本次 run 注入的技能最小引用（MISON-33：正文已由服务端拼进 Prompt，
+	// 这里只带名字/revision 供日志与后续能力使用；适配器不解读该字段）。
+	SkillsRef []SkillRef
+}
+
+// SkillRef 是一次 run 所用技能的最小引用（daemon 组装 LaunchSpec 时从 run.start 填充）。
+type SkillRef struct {
+	ID        string
+	Name      string
+	Revision  int32
+	Skipped   bool // 整条省略（注入预算耗尽）
+	Truncated bool // 正文被截
 }
 
 // StreamEvent 是一条 harness 转录事件（进 run_event，不入审计链）。

@@ -178,6 +178,20 @@ type RunStartPayload struct {
 	// 截断标记（daemon 侧据此记录日志，超限不静默）。
 	ContextRevision  int32 `json:"context_revision,omitempty"`
 	ContextTruncated bool  `json:"context_truncated,omitempty"`
+	// Skills / SkillsTruncated：MISON-33 注入的技能引用（服务端已按预算截断正文进
+	// prompt；这里带的是名字与 revision 的最小引用，daemon 记日志与 LaunchSpec 用）。
+	Skills          []SkillRef `json:"skills,omitempty"`
+	SkillsTruncated bool       `json:"skills_truncated,omitempty"`
+}
+
+// SkillRef 是一次 run 注入的技能最小引用（不含正文，正文已进 Prompt）。
+type SkillRef struct {
+	ID       string `json:"id"`
+	Name     string `json:"name"`
+	Revision int32  `json:"revision"`
+	// Skipped 整条省略（预算耗尽）；Truncated 正文截断。两者都要在 daemon 日志可见。
+	Skipped   bool `json:"skipped,omitempty"`
+	Truncated bool `json:"truncated,omitempty"`
 }
 
 type RunPreparedPayload struct {
