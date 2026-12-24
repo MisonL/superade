@@ -39,6 +39,8 @@ type Querier interface {
 	CountActiveRunsByAgentIssue(ctx context.Context, arg CountActiveRunsByAgentIssueParams) (int64, error)
 	CountOwners(ctx context.Context, workspaceID string) (int64, error)
 	CountProjectRepos(ctx context.Context, arg CountProjectReposParams) (int64, error)
+	// 整组替换前的存在性校验：只数未软删的行，缺号即显式 400（不静默丢绑定）。
+	CountSkillsByID(ctx context.Context, arg CountSkillsByIDParams) ([]string, error)
 	// steer 额度：每 run 每来源<=5、全 agent<=20（SPEC-P1-03 §7）。authorType 传 NULL 表示统计全部来源。
 	CountSteerOutcomes(ctx context.Context, arg CountSteerOutcomesParams) (int64, error)
 	CountUnitsByRun(ctx context.Context, arg CountUnitsByRunParams) (int64, error)
@@ -75,6 +77,9 @@ type Querier interface {
 	CreateRun(ctx context.Context, arg CreateRunParams) (Run, error)
 	CreateRuntime(ctx context.Context, arg CreateRuntimeParams) (Runtime, error)
 	CreateSecret(ctx context.Context, arg CreateSecretParams) (Secret, error)
+	// MISON-33（M3-D）：Skills 最简集——skill 内容 CRUD + agent 整组绑定 + run 注入读取。
+	// 全部查询带 workspace_id（跨租户边界在服务层 requireScope 之后仍由 SQL 兜底）。
+	CreateSkill(ctx context.Context, arg CreateSkillParams) (Skill, error)
 	CreateTriggerOutcome(ctx context.Context, arg CreateTriggerOutcomeParams) (TriggerOutcome, error)
 	CreateUser(ctx context.Context, arg CreateUserParams) (User, error)
 	CreateUserIfAbsent(ctx context.Context, arg CreateUserIfAbsentParams) (User, error)
@@ -85,12 +90,15 @@ type Querier interface {
 	// MISON-11（M4-E）：workspace_unit / pr_ref / repo 的领域查询（均带 workspace_id）。
 	// ---------------------------------------------------------------- workspace_unit
 	CreateWorkspaceUnit(ctx context.Context, arg CreateWorkspaceUnitParams) (WorkspaceUnit, error)
+	// 整组替换第一步（调用方在同一事务里，失败一起回滚）。
+	DeleteAgentSkills(ctx context.Context, arg DeleteAgentSkillsParams) error
 	DeleteBudget(ctx context.Context, arg DeleteBudgetParams) (pgconn.CommandTag, error)
 	DeleteMembership(ctx context.Context, arg DeleteMembershipParams) (string, error)
 	DeleteModelProvider(ctx context.Context, arg DeleteModelProviderParams) error
 	DeleteProjectMember(ctx context.Context, arg DeleteProjectMemberParams) error
 	// 删除供应商时回收其 model 域密钥（服务层先按 name/scope/workspace 三重匹配再调）。
 	DeleteSecretByID(ctx context.Context, arg DeleteSecretByIDParams) error
+	DeleteSkill(ctx context.Context, arg DeleteSkillParams) (Skill, error)
 	// 取价锚点 = run 完成时刻；同刻多版按版本号大者生效（改价事务里时间可能相同）。
 	EffectiveModelPrice(ctx context.Context, arg EffectiveModelPriceParams) (ModelPrice, error)
 	// 事件脊柱（SPEC-P1-02 §8 / SPEC-P1-03 §6）：链头串行 + append-only 事件。
@@ -179,11 +187,14 @@ type Querier interface {
 	GetRunUsage(ctx context.Context, runID string) (RunUsage, error)
 	GetRuntime(ctx context.Context, arg GetRuntimeParams) (Runtime, error)
 	GetSecretByID(ctx context.Context, id string) (Secret, error)
+	GetSkill(ctx context.Context, arg GetSkillParams) (Skill, error)
 	GetUser(ctx context.Context, id string) (User, error)
 	GetUserByEmail(ctx context.Context, email string) (User, error)
 	GetWorkspace(ctx context.Context, id string) (Workspace, error)
 	GetWorkspaceBySlug(ctx context.Context, slug string) (Workspace, error)
 	GetWorkspaceUnit(ctx context.Context, arg GetWorkspaceUnitParams) (WorkspaceUnit, error)
+	// 整组替换第二步：空数组即"只删不增"（全解绑）。
+	InsertAgentSkillBindings(ctx context.Context, arg InsertAgentSkillBindingsParams) error
 	// 台账占位即去重：同 (budget, period, level) 只有第一次插入会影响 1 行，
 	// 影响 0 行 = 本期该阈值已告警过，调用方据此不再发通知（恰好一次的落点）。
 	InsertBudgetAlert(ctx context.Context, arg InsertBudgetAlertParams) (pgconn.CommandTag, error)
@@ -196,6 +207,13 @@ type Querier interface {
 	IssueRequestReview(ctx context.Context, arg IssueRequestReviewParams) (Issue, error)
 	// mention-candidates（SPEC-P1-03 §5）：当前空间可见 agent 的候选集，模糊过滤在 service 层做。
 	ListAgentCandidates(ctx context.Context, workspaceID string) ([]ListAgentCandidatesRow, error)
+	// 绑定视图（GET /agents/{id}/skills）：只回名字与 revision，不外泄正文。
+	ListAgentSkillBindings(ctx context.Context, arg ListAgentSkillBindingsParams) ([]ListAgentSkillBindingsRow, error)
+	// run 注入用：按绑定取技能正文，名字序保证注入顺序稳定（同一绑定集两次组装结果
+	// 逐字节一致，契约测试按这条钉）。软删技能不出现在注入里。private 正文是否允许进
+	// run 不由这里判断——绑定动作已在服务层收紧（非 admin 只能绑自己的 private），
+	// 绑上即代表创建者/管理员同意随该 agent 的 run 注入。
+	ListAgentSkills(ctx context.Context, arg ListAgentSkillsParams) ([]ListAgentSkillsRow, error)
 	ListAuditEvents(ctx context.Context, arg ListAuditEventsParams) ([]Event, error)
 	// 告警受众 = workspace owner/admin（预算是治理配置，钱超了先拍板的人必须知道）。
 	// 与收件箱受众口径一致，只发人（user），不发 agent。
@@ -280,6 +298,7 @@ type Querier interface {
 	ListRunsByIssue(ctx context.Context, arg ListRunsByIssueParams) ([]Run, error)
 	ListRunsByIssueForUpdate(ctx context.Context, arg ListRunsByIssueForUpdateParams) ([]Run, error)
 	ListRuntimes(ctx context.Context, workspaceID string) ([]ListRuntimesRow, error)
+	ListSkills(ctx context.Context, workspaceID string) ([]ListSkillsRow, error)
 	ListTriggerOutcomesByComment(ctx context.Context, arg ListTriggerOutcomesByCommentParams) ([]TriggerOutcome, error)
 	ListTriggerOutcomesByTarget(ctx context.Context, arg ListTriggerOutcomesByTargetParams) ([]TriggerOutcome, error)
 	ListUserCandidates(ctx context.Context, workspaceID string) ([]ListUserCandidatesRow, error)
@@ -332,6 +351,9 @@ type Querier interface {
 	NextModelPriceVersion(ctx context.Context, arg NextModelPriceVersionParams) (int32, error)
 	// 服务端注入序列（live_note 等），只数 src='server' 的行；daemon 序列由 daemon 自管。
 	NextRunEventSeq(ctx context.Context, runID string) (int64, error)
+	// PATCH 语义：NULL = 不改该列（空串是合法的"清空"取值，用 narg 区分两者）。
+	// 每次实际改动 revision +1：run 注入记录所用 revision，绑定/内容变更可追溯。
+	PatchSkill(ctx context.Context, arg PatchSkillParams) (Skill, error)
 	// 抢占过期租约：只有 expires_at <= now() 才成立，epoch 单调 +1。
 	ReacquireLease(ctx context.Context, arg ReacquireLeaseParams) (Lease, error)
 	// 释放不删行：保留 epoch，让重新认领走 ReacquireLease 递增。删行的话新租约又回到
