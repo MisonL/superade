@@ -31,6 +31,22 @@ cmd/*            → internal/handler → internal/service → internal/domain
 4. 状态机迁移唯一入口是 `service` 里的 transition 函数：先判边（`illegal_transition`），
    占用态再校验 `lease_epoch`（`fenced`），进 `review` 再过证据核验（`evidence_unverified`）。
 
+## 项目可见性与仓库交汇（MISON-14）
+
+- `project.visibility=private` 时，项目及其 issue/run/评论只对 **project_member**
+  （`member_type/member_id` 与调用者匹配）可读；workspace owner/admin 是治理例外，
+  system 主体（内部作业）与 run 的执行 agent（仅其名下 run）分别豁免。
+  不可见与不存在一律同形 404 `not_found`，不泄露存在性。
+- 成员管理（`GET|POST|DELETE /projects/{id}/members`）与仓库绑定
+  （`GET|POST|DELETE /projects/{id}/repos`，天然幂等）仅 workspace owner/admin 可写；
+  建项目者自动成为 `role=owner` 的成员，避免自锁。
+- run 涉及的仓库：当 issue 所属项目声明了 `project_repo` 绑定时，登记 PR 与
+  run.prepare 放行前都必须命中绑定（`repo_not_in_project`），且执行 agent 的
+  `agent_reach_policy` 需授予该仓库（`repo_reach_denied`）；未声明绑定的存量
+  项目行为不变。求值统一走 `service.ReachDecide` 单点。
+- 以上每次实际写入同事务写事件脊柱（`project_member.add/remove`、
+  `project_repo.bind/unbind`）；幂等重放不产生重复审计。
+
 ## 数据库
 
 - PostgreSQL 17；DDL 在 `migrations/NNNN_*.up.sql`（附 `.down.sql`）。已编号：`0001_init`、
