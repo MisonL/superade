@@ -40,6 +40,8 @@ type Handler struct {
 	log      *log.Logger
 	// 认证端点限流（AGENTS：登录/引导要限流防撞库）。
 	authLimiter *httpx.Limiter
+	// 入站回调限流（MISON-12）：机器流量宽一些，但必须有界（防刷审计链）。
+	inboundLimiter *httpx.Limiter
 }
 
 func New(d Deps) (*Handler, error) {
@@ -53,6 +55,7 @@ func New(d Deps) (*Handler, error) {
 	return &Handler{
 		id: d.Identity, iss: d.Issuer, gate: d.Gate, override: d.Override,
 		domain: d.Domain, hub: d.Hub, log: lg, authLimiter: httpx.NewLimiter(10, 20),
+		inboundLimiter: httpx.NewLimiter(60, 120),
 	}, nil
 }
 
@@ -82,6 +85,9 @@ func (h *Handler) Register(mux *http.ServeMux) {
 
 	// MISON-8：issue/run 领域路由（同一套鉴权与作用域）。
 	h.RegisterDomain(mux)
+	// MISON-12：协作路由（trigger-preview/看板/成本/verify/diff）与入站回调白名单。
+	h.registerCollab(mux)
+	h.registerInbound(mux)
 }
 
 func (h *Handler) rate(next http.HandlerFunc) http.HandlerFunc {

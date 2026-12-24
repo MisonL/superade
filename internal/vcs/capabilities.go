@@ -1,0 +1,31 @@
+package vcs
+
+import "context"
+
+// 可选能力接口：VerifyRepo 用类型断言取用，主 Client 接口不因 MISON-12 扩展而破坏
+// 既有 fake（P1a 只有 GitLab 实现这两个能力）。
+
+// Pinger 校验仓库凭据是否可用（token 有效性探测）。
+type Pinger interface {
+	Ping(ctx context.Context, repo RepoRef) error
+}
+
+// WebhookProvisioner 在代码托管侧幂等创建/更新入站回调 hook。
+type WebhookProvisioner interface {
+	// EnsureWebhook 以 hookURL + secret 建 hook；已存在同 URL hook 时更新密钥。
+	EnsureWebhook(ctx context.Context, repo RepoRef, hookURL, secret string) error
+}
+
+// DiffFile 是 MR 单文件 diff 的最小投影（Web 端渲染用）。
+type DiffFile struct {
+	Path        string `json:"path"`
+	Diff        string `json:"diff"`
+	NewFile     bool   `json:"new_file"`
+	DeletedFile bool   `json:"deleted_file"`
+	RenamedFile bool   `json:"renamed_file"`
+}
+
+// DiffProvider 读取 MR 的文件级 diff（P1a 仅 GitLab 实现）。
+type DiffProvider interface {
+	MergeRequestDiff(ctx context.Context, repo RepoRef, iid int64) ([]DiffFile, error)
+}

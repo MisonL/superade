@@ -54,3 +54,17 @@ RETURNING *;
 UPDATE agent SET runtime_id = sqlc.narg('runtime_id')
 WHERE workspace_id = $1 AND id = $2 AND deleted_at IS NULL
 RETURNING *;
+
+-- name: ListAgentCandidates :many
+-- mention-candidates（SPEC-P1-03 §5）：当前空间可见 agent 的候选集，模糊过滤在 service 层做。
+SELECT id, name, runtime_id FROM agent
+WHERE workspace_id = $1 AND deleted_at IS NULL
+ORDER BY name
+LIMIT 50;
+
+-- name: ListUserCandidates :many
+SELECT u.id, u.name, u.email, m.role FROM membership m
+JOIN users u ON u.id = m.user_id
+WHERE m.workspace_id = $1
+ORDER BY u.name
+LIMIT 50;

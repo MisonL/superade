@@ -178,6 +178,80 @@ func (q *Queries) GetRuntime(ctx context.Context, arg GetRuntimeParams) (Runtime
 	return i, err
 }
 
+const listAgentCandidates = `-- name: ListAgentCandidates :many
+SELECT id, name, runtime_id FROM agent
+WHERE workspace_id = $1 AND deleted_at IS NULL
+ORDER BY name
+LIMIT 50
+`
+
+type ListAgentCandidatesRow struct {
+	ID        string  `json:"id"`
+	Name      string  `json:"name"`
+	RuntimeID *string `json:"runtime_id"`
+}
+
+// mention-candidates（SPEC-P1-03 §5）：当前空间可见 agent 的候选集，模糊过滤在 service 层做。
+func (q *Queries) ListAgentCandidates(ctx context.Context, workspaceID string) ([]ListAgentCandidatesRow, error) {
+	rows, err := q.db.Query(ctx, listAgentCandidates, workspaceID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListAgentCandidatesRow{}
+	for rows.Next() {
+		var i ListAgentCandidatesRow
+		if err := rows.Scan(&i.ID, &i.Name, &i.RuntimeID); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listUserCandidates = `-- name: ListUserCandidates :many
+SELECT u.id, u.name, u.email, m.role FROM membership m
+JOIN users u ON u.id = m.user_id
+WHERE m.workspace_id = $1
+ORDER BY u.name
+LIMIT 50
+`
+
+type ListUserCandidatesRow struct {
+	ID    string `json:"id"`
+	Name  string `json:"name"`
+	Email string `json:"email"`
+	Role  string `json:"role"`
+}
+
+func (q *Queries) ListUserCandidates(ctx context.Context, workspaceID string) ([]ListUserCandidatesRow, error) {
+	rows, err := q.db.Query(ctx, listUserCandidates, workspaceID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListUserCandidatesRow{}
+	for rows.Next() {
+		var i ListUserCandidatesRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.Name,
+			&i.Email,
+			&i.Role,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const setRuntimeOffline = `-- name: SetRuntimeOffline :one
 UPDATE runtime SET status = 'offline', last_heartbeat = now()
 WHERE workspace_id = $1 AND id = $2

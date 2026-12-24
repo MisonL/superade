@@ -83,6 +83,7 @@ type Querier interface {
 	GetChainHead(ctx context.Context, workspaceID string) (ChainHead, error)
 	GetComment(ctx context.Context, arg GetCommentParams) (Comment, error)
 	GetEncryptionKey(ctx context.Context, arg GetEncryptionKeyParams) (EncryptionKey, error)
+	GetExternalIdentity(ctx context.Context, arg GetExternalIdentityParams) (ExternalIdentity, error)
 	GetFirstProjectRepo(ctx context.Context, arg GetFirstProjectRepoParams) (Repo, error)
 	GetInvitationByToken(ctx context.Context, token string) (Invitation, error)
 	GetIssue(ctx context.Context, arg GetIssueParams) (Issue, error)
@@ -97,11 +98,15 @@ type Querier interface {
 	GetPRRefByRepoNumber(ctx context.Context, arg GetPRRefByRepoNumberParams) (PrRef, error)
 	GetPRRefForUpdate(ctx context.Context, arg GetPRRefForUpdateParams) (PrRef, error)
 	GetPasswordCredential(ctx context.Context, userID string) (Credential, error)
+	GetPendingClaim(ctx context.Context, arg GetPendingClaimParams) (PendingClaim, error)
 	GetProject(ctx context.Context, arg GetProjectParams) (Project, error)
 	GetProjectBySlug(ctx context.Context, arg GetProjectBySlugParams) (Project, error)
 	// ---------------------------------------------------------------- repo / pr_ref
 	GetRepo(ctx context.Context, arg GetRepoParams) (Repo, error)
 	GetRepoByExternal(ctx context.Context, arg GetRepoByExternalParams) (Repo, error)
+	// 入站回调只有 repo id，先按 id 归属 workspace（租户过滤在归属后进行）。
+	GetRepoByID(ctx context.Context, id string) (Repo, error)
+	GetRepoWebhookByRepo(ctx context.Context, repoID string) (RepoWebhook, error)
 	GetRun(ctx context.Context, arg GetRunParams) (Run, error)
 	GetRunByIdempotencyKey(ctx context.Context, arg GetRunByIdempotencyKeyParams) (Run, error)
 	// 状态迁移必须先锁行：并发双写时第二条迁移读到的是已提交的旧状态，CAS 才能判失败。
@@ -118,9 +123,18 @@ type Querier interface {
 	// daemon 转录上报：(run_id, seq, src) 主键即重放去重键。0 行（ErrNoRows）表示
 	// 该 seq 已入库 —— 断线重放的正常路径，不算错误，用量等副作用不得二次应用。
 	InsertDaemonRunEvent(ctx context.Context, arg InsertDaemonRunEventParams) (RunEvent, error)
+	// 入站回调三要件（MISON-12 / SPEC-P1-03 §0）：去重、外部身份映射、未绑定认领、webhook 配置。
+	InsertEventDedup(ctx context.Context, arg InsertEventDedupParams) (ExternalEventDedup, error)
+	InsertPendingClaim(ctx context.Context, arg InsertPendingClaimParams) (PendingClaim, error)
 	IssueRequestReview(ctx context.Context, arg IssueRequestReviewParams) (Issue, error)
+	// mention-candidates（SPEC-P1-03 §5）：当前空间可见 agent 的候选集，模糊过滤在 service 层做。
+	ListAgentCandidates(ctx context.Context, workspaceID string) ([]ListAgentCandidatesRow, error)
 	ListAuditEvents(ctx context.Context, arg ListAuditEventsParams) ([]Event, error)
 	ListCommentsByIssue(ctx context.Context, arg ListCommentsByIssueParams) ([]Comment, error)
+	// 看板三视图与成本归因（MISON-12 / SPEC-P1-01 §4-11）：只读聚合，一律 workspace 过滤。
+	// 看板最小集 = 在跑（含排队/挂起）、待评审、阻塞，按人·agent 归组；成本来自 run_usage。
+	ListDashboardRuns(ctx context.Context, workspaceID string) ([]ListDashboardRunsRow, error)
+	ListIntegrationsByProvider(ctx context.Context, provider string) ([]Integration, error)
 	ListIssueStatuses(ctx context.Context, workspaceID string) ([]IssueStatus, error)
 	ListIssues(ctx context.Context, arg ListIssuesParams) ([]Issue, error)
 	ListMembershipsByUser(ctx context.Context, userID string) ([]Membership, error)
@@ -141,9 +155,11 @@ type Querier interface {
 	ListRunsByIssueForUpdate(ctx context.Context, arg ListRunsByIssueForUpdateParams) ([]Run, error)
 	ListTriggerOutcomesByComment(ctx context.Context, arg ListTriggerOutcomesByCommentParams) ([]TriggerOutcome, error)
 	ListTriggerOutcomesByTarget(ctx context.Context, arg ListTriggerOutcomesByTargetParams) ([]TriggerOutcome, error)
+	ListUserCandidates(ctx context.Context, workspaceID string) ([]ListUserCandidatesRow, error)
 	ListWorkspaceUnits(ctx context.Context, arg ListWorkspaceUnitsParams) ([]WorkspaceUnit, error)
 	LockBootstrapAdvisory(ctx context.Context) error
 	LockChainHead(ctx context.Context, workspaceID string) (ChainHead, error)
+	MarkIntegrationVerified(ctx context.Context, arg MarkIntegrationVerifiedParams) (Integration, error)
 	MarkPRRefHeadVerified(ctx context.Context, arg MarkPRRefHeadVerifiedParams) (PrRef, error)
 	MarkPRRefMerged(ctx context.Context, arg MarkPRRefMergedParams) (PrRef, error)
 	// run.attach 应答用：服务端已持久化的最大 daemon seq，daemon 据此裁剪重放队列。
@@ -189,9 +205,13 @@ type Querier interface {
 	UpdateWorkspace(ctx context.Context, arg UpdateWorkspaceParams) (Workspace, error)
 	UpsertChainHead(ctx context.Context, arg UpsertChainHeadParams) (ChainHead, error)
 	UpsertMembership(ctx context.Context, arg UpsertMembershipParams) (Membership, error)
+	UpsertRepoWebhook(ctx context.Context, arg UpsertRepoWebhookParams) (RepoWebhook, error)
 	// daemon 注册（WS hello）：按 (workspace_id, name) 幂等 upsert，capabilities 存自报能力。
 	// id 只在首次插入使用，重连换 id 不重建行（租约/runtime_secret 挂在旧 id 上）。
 	UpsertRuntime(ctx context.Context, arg UpsertRuntimeParams) (Runtime, error)
+	UsageByAgent(ctx context.Context, arg UsageByAgentParams) ([]UsageByAgentRow, error)
+	UsageByIssue(ctx context.Context, arg UsageByIssueParams) ([]UsageByIssueRow, error)
+	UsageByProject(ctx context.Context, arg UsageByProjectParams) ([]UsageByProjectRow, error)
 }
 
 var _ Querier = (*Queries)(nil)
