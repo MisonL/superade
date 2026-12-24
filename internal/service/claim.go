@@ -45,6 +45,9 @@ func (s *Service) ClaimRun(ctx context.Context, sub authz.Subject, runID, runtim
 			}
 			return newError(httpStatusInternal, "get_run", err.Error())
 		}
+		if err := guardRun(ctx, q, wsID, sub, run); err != nil {
+			return err
+		}
 		if err := domain.Guard(domain.GuardInput{
 			From: run.State, To: domain.RunClaimed, ActorType: domain.ActorType(sub.ActorType),
 			Attempt: int(run.Attempt), MaxAttempts: int(run.MaxAttempts),
@@ -147,6 +150,11 @@ func (s *Service) GetRun(ctx context.Context, sub authz.Subject, id string) (sql
 		}
 		return sqlc.Run{}, newError(httpStatusInternal, "get_run", err.Error())
 	}
+	// MISON-14：私有项目下别人名下的 run 对非成员按不存在处理；
+	// 执行 agent 读自己的 run 不受限（见 project_access.go 可见性模型）。
+	if err := guardRun(ctx, s.q(), wsID, sub, run); err != nil {
+		return sqlc.Run{}, err
+	}
 	return run, nil
 }
 
@@ -169,9 +177,15 @@ func (s *Service) ListRuns(ctx context.Context, sub authz.Subject, in ListRunsIn
 		return nil, err
 	}
 	only := in.OnlyActive
+	viewerType, viewerID, adminBypass := viewerArgs(sub)
+	var agentSelf *string
+	if sub.ActorType == "agent" {
+		agentSelf = strPtr(sub.ActorID)
+	}
 	rows, err := s.q().ListRuns(ctx, sqlc.ListRunsParams{
 		WorkspaceID: wsID, Limit: clampLimit(in.Limit), Offset: in.Offset,
 		IssueID: optStr(in.IssueID), AgentID: optStr(in.AgentID), OnlyActive: &only,
+		AgentSelfID: agentSelf, ViewerType: viewerType, ViewerID: viewerID, AdminBypass: adminBypass,
 	})
 	if err != nil {
 		return nil, newError(httpStatusInternal, "list_runs", err.Error())

@@ -74,11 +74,16 @@ func (s *Service) PreviewCommentTriggers(ctx context.Context, sub authz.Subject,
 		return res, errInvalid("invalid_intent", "intent 不在词表内: "+intent)
 	}
 	q := s.q()
-	if _, err := q.GetIssue(ctx, sqlc.GetIssueParams{WorkspaceID: wsID, ID: issueID}); err != nil {
+	iss, err := q.GetIssue(ctx, sqlc.GetIssueParams{WorkspaceID: wsID, ID: issueID})
+	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return res, errNotFound("issue", issueID)
 		}
 		return res, newError(httpStatusInternal, "get_issue", err.Error())
+	}
+	// MISON-14：预览与实际发布一致——私有项目 issue 对非成员不可见，预览也 404。
+	if err := guardIssue(ctx, q, wsID, sub, iss); err != nil {
+		return res, err
 	}
 	activeRuns, err := q.ListRunsByIssue(ctx, sqlc.ListRunsByIssueParams{WorkspaceID: wsID, IssueID: issueID})
 	if err != nil {

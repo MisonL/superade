@@ -513,6 +513,14 @@ func (s *Service) PRDiff(ctx context.Context, sub authz.Subject, prID string) ([
 		}
 		return nil, newError(httpStatusInternal, "get_pr", err.Error())
 	}
+	// MISON-14：PR diff 属代码内容读，归属 run 时沿 run→issue→project 收紧。
+	if pr.RunID != nil {
+		if run, rerr := s.q().GetRun(ctx, sqlc.GetRunParams{WorkspaceID: wsID, ID: *pr.RunID}); rerr == nil {
+			if gerr := guardRun(ctx, s.q(), wsID, sub, run); gerr != nil {
+				return nil, gerr
+			}
+		}
+	}
 	repo, err := s.q().GetRepo(ctx, sqlc.GetRepoParams{WorkspaceID: wsID, ID: pr.RepoID})
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {

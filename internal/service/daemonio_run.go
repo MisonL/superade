@@ -31,6 +31,11 @@ func (s *Service) DaemonPrepared(ctx context.Context, sub authz.Subject, runID s
 	if err := requireAgentOwnsRun(sub, cur); err != nil {
 		return sqlc.Run{}, err
 	}
+	// MISON-14：run.prepare 是 SPEC-P1-03 §9 规定的可达范围强制点——
+	// 工作副本已挂上仓库时，仓库必须命中 project_repo 且执行 agent 有 reach 授权。
+	if err := s.enforcePreparedRepoAccess(ctx, wsID, cur); err != nil {
+		return sqlc.Run{}, err
+	}
 	if cur.State == domain.RunPreparing || cur.State == domain.RunWorking {
 		return cur, nil // 重连重放 run.prepared：幂等
 	}
@@ -65,6 +70,11 @@ func (s *Service) RunPrompt(ctx context.Context, sub authz.Subject, runID string
 			return RunPromptResult{}, errNotFound("run", runID)
 		}
 		return RunPromptResult{}, newError(httpStatusInternal, "get_run", err.Error())
+	}
+	// MISON-14：提示词组装即 run.prepare/run.start 的放行点；工作副本挂的仓库
+	// 必须命中 project_repo 且执行 agent 有 reach 授权，否则不派发提示词。
+	if err := s.enforcePreparedRepoAccess(ctx, wsID, run); err != nil {
+		return RunPromptResult{}, err
 	}
 	iss, err := q.GetIssue(ctx, sqlc.GetIssueParams{WorkspaceID: wsID, ID: run.IssueID})
 	if err != nil {

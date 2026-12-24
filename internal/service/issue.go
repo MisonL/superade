@@ -67,11 +67,9 @@ func (s *Service) CreateIssue(ctx context.Context, sub authz.Subject, in CreateI
 			return err
 		}
 		if in.ProjectID != "" {
-			if _, err := q.GetProject(ctx, sqlc.GetProjectParams{WorkspaceID: wsID, ID: in.ProjectID}); err != nil {
-				if errors.Is(err, pgx.ErrNoRows) {
-					return errNotFound("project", in.ProjectID)
-				}
-				return newError(httpStatusInternal, "get_project", err.Error())
+			// 私有项目对不可见调用者不存在：挂单只能挂到自己读得到的项目。
+			if _, err := guardProject(ctx, q, wsID, sub, in.ProjectID); err != nil {
+				return err
 			}
 		}
 		assigneeType, assigneeID, err := resolveAssignee(ctx, q, wsID, in.Assignee, sub)
@@ -126,6 +124,10 @@ func (s *Service) GetIssue(ctx context.Context, sub authz.Subject, id string) (s
 		}
 		return sqlc.Issue{}, newError(httpStatusInternal, "get_issue", err.Error())
 	}
+	// MISON-14：私有项目下的 issue 对非成员按不存在处理。
+	if err := guardIssue(ctx, s.q(), wsID, sub, iss); err != nil {
+		return sqlc.Issue{}, err
+	}
 	return iss, nil
 }
 
@@ -138,9 +140,11 @@ func (s *Service) ListIssues(ctx context.Context, sub authz.Subject, projectID, 
 	if err := s.authorize(ctx, sub, "read", "issue", ""); err != nil {
 		return nil, err
 	}
+	viewerType, viewerID, adminBypass := viewerArgs(sub)
 	rows, err := s.q().ListIssues(ctx, sqlc.ListIssuesParams{
 		WorkspaceID: wsID, Limit: clampLimit(limit), Offset: offset,
 		ProjectID: optStr(projectID), Status: optStr(status), AssigneeID: optStr(assigneeID),
+		ViewerType: viewerType, ViewerID: viewerID, AdminBypass: adminBypass,
 	})
 	if err != nil {
 		return nil, newError(httpStatusInternal, "list_issues", err.Error())
@@ -162,11 +166,21 @@ func (s *Service) UpdateIssue(ctx context.Context, sub authz.Subject, id string,
 	}
 	var out sqlc.Issue
 	err = s.wsTx(ctx, wsID, func(tx pgx.Tx, q *sqlc.Queries) error {
-		if _, err := q.GetIssue(ctx, sqlc.GetIssueParams{WorkspaceID: wsID, ID: id}); err != nil {
+		prev, err := q.GetIssue(ctx, sqlc.GetIssueParams{WorkspaceID: wsID, ID: id})
+		if err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
 				return errNotFound("issue", id)
 			}
 			return newError(httpStatusInternal, "get_issue", err.Error())
+		}
+		// MISON-14：写路径同样收紧；换项目还要保证目标项目可见。
+		if err := guardIssue(ctx, q, wsID, sub, prev); err != nil {
+			return err
+		}
+		if in.ProjectID != "" && in.ProjectID != derefStr(prev.ProjectID) {
+			if _, err := guardProject(ctx, q, wsID, sub, in.ProjectID); err != nil {
+				return err
+			}
 		}
 		if in.CIMode != "" && in.CIMode != "ci" && in.CIMode != "none" {
 			return errInvalid("invalid_ci_mode", "ci_mode 只能是 ci|none")
@@ -230,6 +244,9 @@ func (s *Service) SetIssueStatus(ctx context.Context, sub authz.Subject, id, sta
 			}
 			return newError(httpStatusInternal, "get_issue", err.Error())
 		}
+		if err := guardIssue(ctx, q, wsID, sub, prev); err != nil {
+			return err
+		}
 		iss, err := q.UpdateIssueStatus(ctx, sqlc.UpdateIssueStatusParams{
 			WorkspaceID: wsID, ID: id, Status: status,
 		})
@@ -261,6 +278,16 @@ func (s *Service) AssignIssue(ctx context.Context, sub authz.Subject, id string,
 	}
 	var out sqlc.Issue
 	err = s.wsTx(ctx, wsID, func(tx pgx.Tx, q *sqlc.Queries) error {
+		iss0, err := q.GetIssue(ctx, sqlc.GetIssueParams{WorkspaceID: wsID, ID: id})
+		if err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return errNotFound("issue", id)
+			}
+			return newError(httpStatusInternal, "get_issue", err.Error())
+		}
+		if err := guardIssue(ctx, q, wsID, sub, iss0); err != nil {
+			return err
+		}
 		assigneeType, assigneeID, err := resolveAssignee(ctx, q, wsID, in, sub)
 		if err != nil {
 			return err
@@ -309,6 +336,16 @@ func (s *Service) DeleteIssue(ctx context.Context, sub authz.Subject, id string)
 	}
 	var out sqlc.Issue
 	err = s.wsTx(ctx, wsID, func(tx pgx.Tx, q *sqlc.Queries) error {
+		iss0, err := q.GetIssue(ctx, sqlc.GetIssueParams{WorkspaceID: wsID, ID: id})
+		if err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return errNotFound("issue", id)
+			}
+			return newError(httpStatusInternal, "get_issue", err.Error())
+		}
+		if err := guardIssue(ctx, q, wsID, sub, iss0); err != nil {
+			return err
+		}
 		iss, err := q.SoftDeleteIssue(ctx, sqlc.SoftDeleteIssueParams{WorkspaceID: wsID, ID: id})
 		if err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
