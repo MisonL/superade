@@ -347,3 +347,64 @@ func TestCLIIssueRunReviewEndToEnd(t *testing.T) {
 		t.Fatalf("doctor = %s", out)
 	}
 }
+
+// TestCLISampleEndToEnd 钉住 `superade sample`（MISON-19）：init/login 后经 CLI
+// 一键建示例项目，命令面输出统一 ok 包络（project + 3 issues），再 list 读回可见。
+func TestCLISampleEndToEnd(t *testing.T) {
+	srv, _ := newRealServer(t)
+	cliEnv(t, srv.URL, "", "")
+	email := fmt.Sprintf("sowner-%d@local.test", time.Now().UnixNano())
+	slug := fmt.Sprintf("sample-%d", time.Now().UnixNano())
+	// 哑测试口令：一次性 schema 内的夹具，由本测试的 email 派生（值侧无字符串
+	// 字面量——GitGuardian 的 Generic Password 会误报测试常量，真实凭据策略见
+	// AGENTS §7；此处不存在任何可外泄凭据）。
+	pw := strings.ReplaceAll(email, "@", "-")
+	t.Setenv("SUPERADE_PASSWORD", pw)
+
+	if code, out, _ := cliRun(t, "init", "--email", email, "--name", "Owner",
+		"--workspace", slug, "--workspace-name", "样例空间"); code != 0 {
+		t.Fatalf("init exit=%d out=%s", code, out)
+	}
+	if code, out, _ := cliRun(t, "login", "--email", email); code != 0 {
+		t.Fatalf("login exit=%d out=%s", code, out)
+	}
+
+	// 一键建示例项目（走 POST /projects/sample）。
+	code, out, _ := cliRun(t, "sample")
+	if code != 0 {
+		t.Fatalf("sample exit=%d out=%s", code, out)
+	}
+	data := parseOK(t, out)
+	proj, _ := data["project"].(map[string]any)
+	issues, _ := data["issues"].([]any)
+	projID, _ := proj["id"].(string)
+	if projID == "" || proj["slug"] != "sample-project" {
+		t.Fatalf("sample project = %+v", proj)
+	}
+	if len(issues) != 3 {
+		t.Fatalf("样例需求数 = %d, want 3", len(issues))
+	}
+	// 每条样例需求带验收清单与意图示例（agent-first：新人读得懂闭环）。
+	for _, raw := range issues {
+		it := raw.(map[string]any)
+		iss, _ := it["issue"].(map[string]any)
+		acc, _ := iss["acceptance"].(string)
+		if !strings.HasPrefix(strings.TrimSpace(acc), "- [ ]") {
+			t.Fatalf("样例验收非清单: %q", acc)
+		}
+	}
+
+	// CLI issue list 读回这 3 条（同 project_id 过滤）。
+	code, out, _ = cliRun(t, "issue", "list", "--project", projID)
+	if code != 0 {
+		t.Fatalf("issue list exit=%d out=%s", code, out)
+	}
+	if items := parseOK(t, out)["items"].([]any); len(items) != 3 {
+		t.Fatalf("issue list items = %d, want 3", len(items))
+	}
+
+	// text 输出也不报错（agent-first 双格式契约）。
+	if code, _, _ := cliRun(t, "sample", "--output", "text"); code != 0 {
+		t.Fatalf("sample --output text exit=%d", code)
+	}
+}
