@@ -35,7 +35,7 @@ func (q *Queries) GetExternalIdentity(ctx context.Context, arg GetExternalIdenti
 }
 
 const getPendingClaim = `-- name: GetPendingClaim :one
-SELECT id, workspace_id, provider, external_user_id, payload, status, created_at FROM pending_claim
+SELECT id, workspace_id, provider, external_user_id, payload, status, created_at, claimed_by, claimed_at FROM pending_claim
 WHERE workspace_id = $1 AND provider = $2 AND external_user_id = $3 AND status = 'pending'
 `
 
@@ -56,6 +56,8 @@ func (q *Queries) GetPendingClaim(ctx context.Context, arg GetPendingClaimParams
 		&i.Payload,
 		&i.Status,
 		&i.CreatedAt,
+		&i.ClaimedBy,
+		&i.ClaimedAt,
 	)
 	return i, err
 }
@@ -137,7 +139,7 @@ func (q *Queries) InsertEventDedup(ctx context.Context, arg InsertEventDedupPara
 const insertPendingClaim = `-- name: InsertPendingClaim :one
 INSERT INTO pending_claim (id, workspace_id, provider, external_user_id, payload)
 VALUES ($1, $2, $3, $4, $5)
-RETURNING id, workspace_id, provider, external_user_id, payload, status, created_at
+RETURNING id, workspace_id, provider, external_user_id, payload, status, created_at, claimed_by, claimed_at
 `
 
 type InsertPendingClaimParams struct {
@@ -165,6 +167,8 @@ func (q *Queries) InsertPendingClaim(ctx context.Context, arg InsertPendingClaim
 		&i.Payload,
 		&i.Status,
 		&i.CreatedAt,
+		&i.ClaimedBy,
+		&i.ClaimedAt,
 	)
 	return i, err
 }
