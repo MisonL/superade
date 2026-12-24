@@ -15,9 +15,9 @@ import (
 	"github.com/superade/superade/migrations"
 )
 
-// const wantTables 是迁移后 0001+0002 的建表总数（46 张；0002 新增 auth_session），
-// 与 SPEC-P1-04 的 DDL 清单一致；新增迁移时同步更新。
-const wantTables = 46
+// const wantTables 是迁移后的建表总数（48 张；0002 新增 auth_session，
+// 0007 新增 budget/budget_alert），与 SPEC-P1-04 的 DDL 清单一致；新增迁移时同步更新。
+const wantTables = 48
 
 // TestMigrationRoundTripPostgres 在真实 PostgreSQL 上验证 up -> down -> up 往返，
 // 并顺带验证 sqlc 生成代码对 jsonb/bytea/timestamptz 的映射。

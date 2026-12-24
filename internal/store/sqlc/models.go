@@ -61,6 +61,30 @@ type Blocker struct {
 	BlockerID   string `json:"blocker_id"`
 }
 
+type Budget struct {
+	ID            string    `json:"id"`
+	WorkspaceID   string    `json:"workspace_id"`
+	Scope         string    `json:"scope"`
+	ProjectID     *string   `json:"project_id"`
+	Period        string    `json:"period"`
+	LimitMicrousd int64     `json:"limit_microusd"`
+	WarnPct       int32     `json:"warn_pct"`
+	Enabled       bool      `json:"enabled"`
+	CreatedBy     *string   `json:"created_by"`
+	CreatedAt     time.Time `json:"created_at"`
+	UpdatedAt     time.Time `json:"updated_at"`
+}
+
+type BudgetAlert struct {
+	ID            string    `json:"id"`
+	WorkspaceID   string    `json:"workspace_id"`
+	BudgetID      string    `json:"budget_id"`
+	PeriodStart   time.Time `json:"period_start"`
+	Level         string    `json:"level"`
+	SpentMicrousd int64     `json:"spent_microusd"`
+	CreatedAt     time.Time `json:"created_at"`
+}
+
 type ChainHead struct {
 	WorkspaceID string `json:"workspace_id"`
 	LastSeq     int64  `json:"last_seq"`
