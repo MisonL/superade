@@ -18,6 +18,14 @@ type Capabilities struct {
 	ModelSelect   bool
 }
 
+// CapsMap 把能力声明投影为协议键值表（daemon hello 上报与 doctor 探测输出共用口径）。
+func CapsMap(c Capabilities) map[string]bool {
+	return map[string]bool{
+		"resume": c.Resume, "steer_in_flight": c.SteerInFlight, "interrupt": c.Interrupt,
+		"usage_schema": c.UsageSchema, "mcp_support": c.MCPSupport, "model_select": c.ModelSelect,
+	}
+}
+
 type LaunchSpec struct {
 	WorktreePath  string
 	Branch        string
