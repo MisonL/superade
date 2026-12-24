@@ -75,7 +75,8 @@ export default function ProjectsPage() {
             {rows.map((p) => (
               <tr key={p.id}>
                 <td>
-                  <Link href={`/issues?project=${p.id}`}>{p.name}</Link>
+                  <Link href={`/projects/${p.id}`}>{p.name}</Link>{" "}
+                  <Link href={`/issues?project=${p.id}`} className="muted small">需求</Link>
                 </td>
                 <td className="muted">{p.slug}</td>
                 <td>{p.visibility}</td>
