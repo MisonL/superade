@@ -93,6 +93,15 @@ func (s *Service) ClaimRun(ctx context.Context, sub authz.Subject, runID, runtim
 			}); err != nil {
 			return err
 		}
+		// MISON-11：每次认领确保该 run 有独立工作副本（worktree/分支带 run 标识）。
+		// 已有 active unit 复用（blocked 续跑/中断续跑），否则新建；同事务写 unit.create 审计。
+		unitID, err := s.ensureUnitForClaim(ctx, tx, q, wsID, sub, updated)
+		if err != nil {
+			return err
+		}
+		if unitID != nil {
+			updated.UnitID = unitID
+		}
 		res = ClaimResult{Run: updated, Lease: lease}
 		return nil
 	})

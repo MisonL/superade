@@ -21,6 +21,7 @@ import (
 	"github.com/superade/superade/internal/keystore"
 	"github.com/superade/superade/internal/service"
 	"github.com/superade/superade/internal/store"
+	"github.com/superade/superade/internal/vcs"
 )
 
 // newRouter 组装健康探针与业务 API。db 为空时只服务探针（没配数据库也能做
@@ -89,7 +90,12 @@ func mountAPI(mux *http.ServeMux, db *pgxpool.Pool, keys *keystore.Store) error 
 	if err != nil {
 		return err
 	}
-	domain, err := service.New(db, appender, service.Options{})
+	// MISON-11：证据核验以 VCS 该 SHA 的 CI 结论为唯一可信源、合并门调 VCS 合并 MR；
+	// 仓库凭据从 secret 表信封解密（repo.auth_secret_id），未配置时匿名访问。
+	domain, err := service.New(db, appender, service.Options{
+		VCS:       vcs.NewGitLab(),
+		VCSTokens: &service.SecretRepoTokenSource{Env: env},
+	})
 	if err != nil {
 		return err
 	}

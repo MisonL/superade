@@ -60,6 +60,13 @@ func (h *Handler) RegisterDomain(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/v1/runs/{id}/lease/renew", guard(authz.VerbWrite, "run", h.renewLease))
 	mux.HandleFunc("POST /api/v1/runs/{id}/review", guard(authz.VerbReview, "run", h.reviewRun))
 	mux.HandleFunc("POST /api/v1/runs/{id}/cancel", guard(authz.VerbUpdate, "run", h.cancelRun))
+	// MISON-11（M4-E）：run↔代码↔PR 生命周期、证据核验与合并门。
+	mux.HandleFunc("POST /api/v1/runs/{id}/pr", guard(authz.VerbWrite, "run", h.registerPR))
+	mux.HandleFunc("GET /api/v1/runs/{id}/prs", guard(authz.VerbRead, "run", h.listRunPRs))
+	mux.HandleFunc("GET /api/v1/prs/{id}", guard(authz.VerbRead, "pr", h.getPR))
+	mux.HandleFunc("POST /api/v1/prs/{id}/merge", guard(authz.VerbMerge, "pr", h.mergePR))
+	mux.HandleFunc("GET /api/v1/workspace-units", guard(authz.VerbRead, "workspace_unit", h.listWorkspaceUnits))
+	mux.HandleFunc("GET /api/v1/workspace-units/{id}", guard(authz.VerbRead, "workspace_unit", h.getWorkspaceUnit))
 	mux.HandleFunc("GET /api/v1/runs/{id}/transcript", guard(authz.VerbRead, "run", h.runTranscript))
 	mux.HandleFunc("GET /api/v1/runs/{id}/review-decisions", guard(authz.VerbRead, "run", h.listReviewDecisions))
 }

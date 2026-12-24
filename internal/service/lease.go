@@ -216,6 +216,11 @@ func (s *Service) RecoverExpiredLeases(ctx context.Context, sub authz.Subject) (
 			if err := s.releaseLease(ctx, tx, row.ID, updated); err != nil {
 				return err
 			}
+			// MISON-11：回收路径同样按目标态收尾工作副本（working→orphaned 记 dirty，
+			// claimed/preparing→queued 与 cancelling→cancelled 记 abandoned）。
+			if err := s.recycleUnitForTransition(ctx, tx, q, wsID, sub, updated, row.State, to); err != nil {
+				return err
+			}
 			verb := "run.requeue"
 			switch to {
 			case domain.RunOrphaned:

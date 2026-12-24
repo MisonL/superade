@@ -1,0 +1,691 @@
+package service
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/url"
+	"strings"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+
+	"github.com/superade/superade/internal/authz"
+	"github.com/superade/superade/internal/crypto"
+	"github.com/superade/superade/internal/domain"
+	"github.com/superade/superade/internal/ids"
+	"github.com/superade/superade/internal/store/sqlc"
+	"github.com/superade/superade/internal/vcs"
+)
+
+// MISON-11（M4-E）：run↔代码↔PR 生命周期 + 证据核验 + Review 门。
+// 约定（ADR-010、SPEC-P1-03 §3/§4）：
+//   - 每次认领为一个 run 建独立 workspace_unit（worktree 形态、分支带 run 标识），
+//     离开占用态/终态时按结果回收（blocked 保留、merged 记 merged、打回记 abandoned、
+//     orphaned 记 dirty），下一次认领新建。
+//   - agent 只能登记 PR（POST /runs/{id}/pr，idempotent 按 repo+number）；
+//     证据核验以"已登记 PR 的 tip == 证据 head_sha 且该 SHA 的 CI 为 success"为准。
+//   - 合并门是 user-only：POST /prs/{id}/merge 才把 PR 标 merged 并把 run 推终态；
+//     打回只把 run 退回 queued 并 attempt+1，同时回收工作副本。
+//   - ci_mode=none 降级：隔离测试通过即可进评审（verified_by=daemon），合并仍须人。
+const (
+	unitKindWorktree = "worktree"
+	unitStatusActive = "active"
+
+	// 审计 verb（事件脊柱）。
+	auditUnitCreate  = "unit.create"
+	auditUnitRecycle = "unit.recycle"
+	auditPRCreate    = "pr.create"
+	auditPRMerge     = "run.merge"
+)
+
+// PRInput 是登记 PR 的入参（POST /runs/{id}/pr）。
+type PRInput struct {
+	URL      string
+	HeadSHA  string
+	BaseSHA  string
+	Number   *int64
+	RepoID   string
+	Title    string
+	Reason   string
+	RepoKind string // 可选覆盖 host_kind；缺省取仓库记录
+}
+
+// RegisterPR 把一个 run 的 PR 回流登记到服务端：它是证据核验的"tip"来源，
+// 也是合并门的对象。幂等键：同 run 同 repo 同 number 重复登记直接返回既有行，
+// 不重复写审计；head_sha 变化（PR 更新推送）时更新行并作废旧核验（head_sha_verified=false）。
+func (s *Service) RegisterPR(ctx context.Context, sub authz.Subject, runID string, in PRInput) (sqlc.PrRef, bool, error) {
+	wsID, err := s.requireScope(sub)
+	if err != nil {
+		return sqlc.PrRef{}, false, err
+	}
+	if err := s.authorize(ctx, sub, "update", "run", runID); err != nil {
+		return sqlc.PrRef{}, false, err
+	}
+	if strings.TrimSpace(in.URL) == "" || strings.TrimSpace(in.HeadSHA) == "" {
+		return sqlc.PrRef{}, false, errInvalid("pr_fields_required", "pr 登记需要 url 与 head_sha")
+	}
+	var (
+		out      sqlc.PrRef
+		replayed bool
+	)
+	err = s.wsTx(ctx, wsID, func(tx pgx.Tx, q *sqlc.Queries) error {
+		run, err := q.GetRunForUpdate(ctx, sqlc.GetRunForUpdateParams{WorkspaceID: wsID, ID: runID})
+		if err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return errNotFound("run", runID)
+			}
+			return newError(httpStatusInternal, "get_run", err.Error())
+		}
+		if domain.Terminal(run.State) {
+			return errConflict("run_terminal", "已终态的 run 不再登记 PR").withDetails("state", run.State)
+		}
+		repo, repoID, err := s.resolvePRRepo(ctx, q, wsID, run, in)
+		if err != nil {
+			return err
+		}
+		number, err := s.resolvePRNumber(ctx, q, wsID, repo.ID, in, run.ID)
+		if err != nil {
+			return err
+		}
+		existing, err := q.GetPRRefByRepoNumber(ctx, sqlc.GetPRRefByRepoNumberParams{
+			WorkspaceID: wsID, RepoID: repo.ID, Number: number,
+		})
+		if err == nil {
+			// 同 (repo, number) 已被别的 run 登记 → 冲突，先于幂等重放判定，避免误回放别人的 PR。
+			if existing.RunID != nil && *existing.RunID != run.ID {
+				return errConflict("pr_taken", "该 PR 已登记在其它 run 名下").
+					withDetails("pr_id", existing.ID, "run_id", *existing.RunID)
+			}
+			// 同 run 的重复登记 → 幂等重放；head_sha 变化则视为 PR 更新（失效旧核验）。
+			if existing.HeadSha == in.HeadSHA && existing.Url == in.URL {
+				out = existing
+				replayed = true
+				return nil
+			}
+			if existing.Merged {
+				return errConflict("pr_already_merged", "已合并的 PR 不能再改 head").withDetails("pr_id", existing.ID)
+			}
+			updated, err := q.UpdatePRRefHead(ctx, sqlc.UpdatePRRefHeadParams{
+				WorkspaceID: wsID, ID: existing.ID, Url: in.URL,
+				HeadSha: in.HeadSHA, BaseSha: optStr(in.BaseSHA),
+			})
+			if err != nil {
+				return newError(httpStatusInternal, "update_pr", err.Error())
+			}
+			if _, err := s.appendAudit(ctx, tx, wsID, sub, auditPRCreate, "pr", updated.ID, run.ID, in.Reason,
+				map[string]any{
+					"event": "updated", "pr_id": updated.ID, "repo_id": updated.RepoID,
+					"number": updated.Number, "head_sha": updated.HeadSha,
+					"previous_head_sha": existing.HeadSha,
+				}); err != nil {
+				return err
+			}
+			out = updated
+			return nil
+		}
+		if !errors.Is(err, pgx.ErrNoRows) {
+			return newError(httpStatusInternal, "get_pr", err.Error())
+		}
+		runIDPtr := run.ID
+		created, err := q.CreatePRRef(ctx, sqlc.CreatePRRefParams{
+			ID: ids.New(), WorkspaceID: wsID, RepoID: repo.ID, RunID: &runIDPtr,
+			Number: number, Url: in.URL, HeadSha: in.HeadSHA, BaseSha: optStr(in.BaseSHA),
+		})
+		if err != nil {
+			if isUniqueViolation(err) {
+				return errConflict("pr_taken", "该 PR 已登记")
+			}
+			return newError(httpStatusInternal, "create_pr", err.Error())
+		}
+		if run.UnitID != nil {
+			if err := q.AddUnitReference(ctx, sqlc.AddUnitReferenceParams{
+				UnitID: *run.UnitID, ExternalUrl: created.Url, IssueKey: optStr(strings.TrimSpace(in.Reason)),
+			}); err != nil && !isUniqueViolation(err) && !isCheckViolation(err) {
+				return newError(httpStatusInternal, "unit_reference", err.Error())
+			}
+		}
+		if _, err := s.appendAudit(ctx, tx, wsID, sub, auditPRCreate, "pr", created.ID, run.ID, in.Reason,
+			map[string]any{
+				"event": "created", "pr_id": created.ID, "repo_id": created.RepoID, "repo_id_in": repoID,
+				"number": created.Number, "head_sha": created.HeadSha, "url": created.Url,
+			}); err != nil {
+			return err
+		}
+		out = created
+		return nil
+	})
+	return out, replayed, err
+}
+
+// resolvePRRepo 定位 PR 的仓库：显式 repo_id 优先；否则按 run 所属项目绑定的第一个仓库；
+// 都没有时按 clone_url 的 host_kind 自动建一条（带 external_id 推导）——P1a 最小闭环允许
+// 尚未接入 vcs 配置的仓库先登记 PR，CI 回读时再按凭证报 vcs 未授权。
+func (s *Service) resolvePRRepo(ctx context.Context, q *sqlc.Queries, wsID string, run sqlc.Run, in PRInput) (sqlc.Repo, string, error) {
+	if id := strings.TrimSpace(in.RepoID); id != "" {
+		r, err := q.GetRepo(ctx, sqlc.GetRepoParams{WorkspaceID: wsID, ID: id})
+		if err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return sqlc.Repo{}, "", errNotFound("repo", id)
+			}
+			return sqlc.Repo{}, "", newError(httpStatusInternal, "get_repo", err.Error())
+		}
+		return r, r.ID, nil
+	}
+	iss, err := q.GetIssue(ctx, sqlc.GetIssueParams{WorkspaceID: wsID, ID: run.IssueID})
+	if err != nil {
+		return sqlc.Repo{}, "", newError(httpStatusInternal, "get_issue", err.Error())
+	}
+	if iss.ProjectID != nil {
+		if r, err := q.GetFirstProjectRepo(ctx, sqlc.GetFirstProjectRepoParams{
+			WorkspaceID: wsID, ProjectID: *iss.ProjectID,
+		}); err == nil {
+			return r, r.ID, nil
+		} else if !errors.Is(err, pgx.ErrNoRows) {
+			return sqlc.Repo{}, "", newError(httpStatusInternal, "project_repo", err.Error())
+		}
+	}
+	kind := strings.TrimSpace(in.RepoKind)
+	if kind == "" {
+		kind = "gitlab"
+	}
+	if !validHostKind(kind) {
+		return sqlc.Repo{}, "", errInvalid("invalid_repo_kind", "host_kind 不在词表")
+	}
+	cloneURL := strings.TrimSpace(in.URL)
+	externalID := repoExternalIDFromURL(cloneURL)
+	if externalID == "" {
+		externalID = "pr:" + run.ID
+	}
+	// 已按 (host_kind, external_id) 登记过的仓库直接复用，不重复建。
+	if existing, err := q.GetRepoByExternal(ctx, sqlc.GetRepoByExternalParams{
+		WorkspaceID: wsID, HostKind: kind, ExternalID: externalID,
+	}); err == nil {
+		return existing, existing.ID, nil
+	} else if !errors.Is(err, pgx.ErrNoRows) {
+		return sqlc.Repo{}, "", newError(httpStatusInternal, "get_repo", err.Error())
+	}
+	created, err := q.CreateRepo(ctx, sqlc.CreateRepoParams{
+		ID: ids.New(), WorkspaceID: wsID, HostKind: kind, ExternalID: externalID,
+		CloneUrl: cloneURL, DefaultBranch: "main",
+	})
+	if err != nil {
+		if isUniqueViolation(err) {
+			return sqlc.Repo{}, "", errConflict("repo_taken", "同一 workspace 下仓库标识冲突")
+		}
+		return sqlc.Repo{}, "", newError(httpStatusInternal, "create_repo", err.Error())
+	}
+	return created, created.ID, nil
+}
+
+func validHostKind(k string) bool {
+	switch k {
+	case "gitlab", "gitee", "codeup", "coding", "generic_http":
+		return true
+	}
+	return false
+}
+
+// repoExternalIDFromURL 从 PR/MR URL 推导仓库标识（GitLab: groups/ns/project with /-/merge_requests/N）。
+// 返回 GitLab 可接受的 project 路径（REST API 的 :id 可为 URL 编码的 namespace/project）。
+func repoExternalIDFromURL(raw string) string {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Host == "" {
+		return ""
+	}
+	p := strings.Trim(u.Path, "/")
+	if i := strings.Index(p, "/-/"); i > 0 {
+		p = p[:i]
+	}
+	return p
+}
+
+// evidenceCIRef 取证据落库时记录的可信 CI 引用；旧数据没有时退回 verified_by。
+func evidenceCIRef(run sqlc.Run) string {
+	var doc struct {
+		CIRef string `json:"ci_ref"`
+	}
+	if len(run.Evidence) > 0 {
+		_ = json.Unmarshal(run.Evidence, &doc)
+	}
+	if s := strings.TrimSpace(doc.CIRef); s != "" {
+		return s
+	}
+	return derefStr(run.EvidenceVerifiedBy)
+}
+
+// resolvePRNumber 决定 PR 编号：显式 number 优先；否则按 repo 内已有 PR 最大号 +1（与 VCS 语义
+// 不一致时以显式 number 为准；URL 末段能解析出数字时也用它兜底）。
+func (s *Service) resolvePRNumber(ctx context.Context, q *sqlc.Queries, wsID, repoID string, in PRInput, runID string) (int64, error) {
+	if in.Number != nil && *in.Number > 0 {
+		return *in.Number, nil
+	}
+	if n := trailingNumber(in.URL); n > 0 {
+		return n, nil
+	}
+	// 没有显式编号：取当前仓库内最大值 +1；值与 VCS 真号可能不同，
+	// 因此只用于最小闭环，显式编号是推荐用法。
+	var max int64
+	if err := s.pool.QueryRow(ctx,
+		`SELECT COALESCE(MAX(number), 0) FROM pr_ref WHERE workspace_id = $1 AND repo_id = $2`,
+		wsID, repoID).Scan(&max); err != nil {
+		return 0, newError(httpStatusInternal, "pr_number", err.Error())
+	}
+	return max + 1, nil
+}
+
+func trailingNumber(raw string) int64 {
+	s := strings.TrimRight(strings.TrimSpace(raw), "/")
+	i := len(s)
+	for i > 0 && s[i-1] >= '0' && s[i-1] <= '9' {
+		i--
+	}
+	if i == len(s) || len(s)-i > 18 {
+		return 0
+	}
+	var n int64
+	for _, c := range s[i:] {
+		n = n*10 + int64(c-'0')
+	}
+	return n
+}
+
+// MergePRInput 是 POST /prs/{id}/merge 的入参。
+type MergePRInput struct {
+	// ExpectedHeadSHA 可选：人评审时看到的 head；不一致即 409，防"看的是旧 diff"。
+	ExpectedHeadSHA string
+	Reason          string
+}
+
+// MergePR 是 PR 合并门（user-only，经 Gate + 状态机双层校验）：
+//  1. PR 未合并；所属 run 必须在 review 状态（否则 not_in_review）；
+//  2. 证据必须已核验（verified_by 非空），且 PR head 与证据 head 一致（否则 head_sha_mismatch）；
+//  3. ExpectedHeadSHA 给了就必须等于 PR head；
+//  4. 若装配了 VCS 客户端：先核 MR 实际 tip 仍等于 head（防评审后 PR 又被推进），再调合并 API；
+//  5. 同事务：PR 标 merged、run 推 merged（attempt/消耗、ended_at）、review_decision 留痕、unit 回收、审计。
+//
+// 幂等：已合并的 PR 直接返回当前状态（不再写审计/调 VCS）。
+func (s *Service) MergePR(ctx context.Context, sub authz.Subject, prID string, in MergePRInput) (sqlc.PrRef, sqlc.Run, error) {
+	wsID, err := s.requireScope(sub)
+	if err != nil {
+		return sqlc.PrRef{}, sqlc.Run{}, err
+	}
+	if err := s.authorize(ctx, sub, authz.VerbMerge, "pr", prID); err != nil {
+		return sqlc.PrRef{}, sqlc.Run{}, err
+	}
+	var (
+		outPR  sqlc.PrRef
+		outRun sqlc.Run
+	)
+	err = s.wsTx(ctx, wsID, func(tx pgx.Tx, q *sqlc.Queries) error {
+		pr, err := q.GetPRRefForUpdate(ctx, sqlc.GetPRRefForUpdateParams{WorkspaceID: wsID, ID: prID})
+		if err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return errNotFound("pr", prID)
+			}
+			return newError(httpStatusInternal, "get_pr", err.Error())
+		}
+		if pr.Merged {
+			outPR = pr
+			if pr.RunID != nil {
+				if r, gerr := q.GetRun(ctx, sqlc.GetRunParams{WorkspaceID: wsID, ID: *pr.RunID}); gerr == nil {
+					outRun = r
+				}
+			}
+			return nil
+		}
+		if pr.RunID == nil {
+			return errConflict("pr_unbound", "PR 没有归属 run，无法走合并门").withDetails("pr_id", pr.ID)
+		}
+		run, err := s.lockRunTx(ctx, q, wsID, *pr.RunID)
+		if err != nil {
+			return err
+		}
+		pr2, run2, err := s.mergePRTx(ctx, tx, q, wsID, sub, pr, run, in.ExpectedHeadSHA, in.Reason)
+		if err != nil {
+			return err
+		}
+		outPR, outRun = pr2, run2
+		return nil
+	})
+	return outPR, outRun, err
+}
+
+func (s *Service) lockRunTx(ctx context.Context, q *sqlc.Queries, wsID, runID string) (sqlc.Run, error) {
+	run, err := q.GetRunForUpdate(ctx, sqlc.GetRunForUpdateParams{WorkspaceID: wsID, ID: runID})
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return sqlc.Run{}, errNotFound("run", runID)
+		}
+		return sqlc.Run{}, newError(httpStatusInternal, "get_run", err.Error())
+	}
+	return run, nil
+}
+
+// mergePRTx 是合并门的唯一实现（POST /prs/{id}/merge 与 review approve 都走这里）。
+// 调用方必须已锁住 pr 与 run 行、并确认 sub 是有权合并的用户。
+func (s *Service) mergePRTx(ctx context.Context, tx pgx.Tx, q *sqlc.Queries, wsID string, sub authz.Subject,
+	pr sqlc.PrRef, run sqlc.Run, expectedHeadSHA, reason string) (sqlc.PrRef, sqlc.Run, error) {
+	// 合并门只对人开放：Gate 之外再有一层守卫，避免装配失误时 agent 也能触发 VCS 合并。
+	if sub.ActorType != string(domain.ActorUser) {
+		return sqlc.PrRef{}, sqlc.Run{}, errForbidden("actor_not_allowed", "只有 user 可以合并 PR")
+	}
+	if run.State != domain.RunReview {
+		return sqlc.PrRef{}, sqlc.Run{}, errConflict("not_in_review", "只有待评审的 run 可以合并 PR").
+			withDetails("state", run.State, "pr_id", pr.ID, "run_id", run.ID)
+	}
+	evHead := derefStr(run.EvidenceHeadSha)
+	if evHead == "" || derefStr(run.EvidenceVerifiedBy) == "" {
+		return sqlc.PrRef{}, sqlc.Run{}, errConflict("evidence_unverified", "run 尚未通过证据核验，不能合并").
+			withDetails("run_id", run.ID)
+	}
+	if evHead != pr.HeadSha {
+		return sqlc.PrRef{}, sqlc.Run{}, errConflict("head_sha_mismatch", "评审的 head 与 PR 当前 head 不一致").
+			withDetails("evidence_head_sha", evHead, "pr_head_sha", pr.HeadSha)
+	}
+	if expectedHeadSHA != "" && expectedHeadSHA != pr.HeadSha {
+		return sqlc.PrRef{}, sqlc.Run{}, errConflict("head_sha_mismatch", "expected_head_sha 与 PR head 不一致").
+			withDetails("expected", expectedHeadSHA, "current", pr.HeadSha)
+	}
+	// 4) VCS 侧：MR tip 仍等于评审 head 才允许合并（防评审后被推进）。
+	if s.vcs != nil {
+		repo, rerr := q.GetRepo(ctx, sqlc.GetRepoParams{WorkspaceID: wsID, ID: pr.RepoID})
+		if rerr != nil {
+			return sqlc.PrRef{}, sqlc.Run{}, newError(httpStatusInternal, "get_repo", rerr.Error())
+		}
+		ref, refErr := s.vcsRefFor(ctx, q, repo)
+		if refErr != nil {
+			return sqlc.PrRef{}, sqlc.Run{}, refErr
+		}
+		mr, merr := s.vcs.MergeRequestForIID(ctx, ref, pr.Number)
+		if merr != nil {
+			v := vcsFailureVerdict(merr, "读取 MR 失败")
+			return sqlc.PrRef{}, sqlc.Run{}, errConflict("vcs_merge_failed", v.Detail).withDetails("reason_code", v.ReasonCode)
+		}
+		if mr.SHA != pr.HeadSha {
+			return sqlc.PrRef{}, sqlc.Run{}, errConflict("head_sha_mismatch", "VCS 上 PR tip 已变化，需重新评审").
+				withDetails("pr_head_sha", pr.HeadSha, "vcs_head_sha", mr.SHA)
+		}
+		if mr.State != "merged" {
+			if err := s.vcs.MergeMergeRequest(ctx, ref, pr.Number, pr.HeadSha); err != nil {
+				v := vcsFailureVerdict(err, "合并 MR 失败")
+				return sqlc.PrRef{}, sqlc.Run{}, errConflict("vcs_merge_failed", v.Detail).withDetails("reason_code", v.ReasonCode)
+			}
+		}
+	}
+	// 5) 同事务：先走状态机 review→merged（ended_at 落库），再更新 PR/决策/unit/审计。
+	res, err := s.applyRunTransition(ctx, tx, q, wsID, sub, run, TransitionInput{
+		To: domain.RunMerged, Reason: reason,
+	})
+	if err != nil {
+		return sqlc.PrRef{}, sqlc.Run{}, err
+	}
+	if res.rejected != nil {
+		return sqlc.PrRef{}, sqlc.Run{}, res.rejected
+	}
+	mergedRun := res.run
+	mergedBy := sub.ActorID
+	updatedPR, err := q.MarkPRRefMerged(ctx, sqlc.MarkPRRefMergedParams{
+		WorkspaceID: wsID, ID: pr.ID, ReviewState: "merged", MergedBy: &mergedBy,
+	})
+	if err != nil {
+		return sqlc.PrRef{}, sqlc.Run{}, newError(httpStatusInternal, "mark_pr_merged", err.Error())
+	}
+	if _, err := q.CreateReviewDecision(ctx, sqlc.CreateReviewDecisionParams{
+		ID: ids.New(), WorkspaceID: wsID, RunID: run.ID, ReviewerID: sub.ActorID,
+		Decision: "approve", Reason: reason, HeadSha: pr.HeadSha, CiRef: optStr(evidenceCIRef(run)),
+	}); err != nil {
+		return sqlc.PrRef{}, sqlc.Run{}, newError(httpStatusInternal, "review_decision", err.Error())
+	}
+	if _, err := s.appendAudit(ctx, tx, wsID, sub, auditPRMerge, "pr", updatedPR.ID, run.ID, reason,
+		map[string]any{
+			"pr_id": updatedPR.ID, "run_id": run.ID, "head_sha": updatedPR.HeadSha,
+			"merged_by": mergedBy, "ci_ref": evidenceCIRef(run),
+		}); err != nil {
+		return sqlc.PrRef{}, sqlc.Run{}, err
+	}
+	return updatedPR, mergedRun, nil
+}
+
+// GetPR 读一条 PR（带租户）。
+func (s *Service) GetPR(ctx context.Context, sub authz.Subject, prID string) (sqlc.PrRef, error) {
+	wsID, err := s.requireScope(sub)
+	if err != nil {
+		return sqlc.PrRef{}, err
+	}
+	if err := s.authorize(ctx, sub, "read", "pr", prID); err != nil {
+		return sqlc.PrRef{}, err
+	}
+	pr, err := s.q().GetPRRef(ctx, sqlc.GetPRRefParams{WorkspaceID: wsID, ID: prID})
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return sqlc.PrRef{}, errNotFound("pr", prID)
+		}
+		return sqlc.PrRef{}, newError(httpStatusInternal, "get_pr", err.Error())
+	}
+	return pr, nil
+}
+
+// ListPRsByRun 列某 run 名下全部 PR（最新在前）。
+func (s *Service) ListPRsByRun(ctx context.Context, sub authz.Subject, runID string) ([]sqlc.PrRef, error) {
+	wsID, err := s.requireScope(sub)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := s.GetRun(ctx, sub, runID); err != nil {
+		return nil, err
+	}
+	rows, err := s.q().ListPRRefsByRun(ctx, sqlc.ListPRRefsByRunParams{WorkspaceID: wsID, RunID: &runID})
+	if err != nil {
+		return nil, newError(httpStatusInternal, "list_prs", err.Error())
+	}
+	return rows, nil
+}
+
+// ListWorkspaceUnitsInput 列任务空间的过滤条件。
+type ListWorkspaceUnitsInput struct {
+	RunID  string
+	Limit  int32
+	Offset int32
+}
+
+// ListWorkspaceUnits 列任务空间（带租户）。
+func (s *Service) ListWorkspaceUnits(ctx context.Context, sub authz.Subject, in ListWorkspaceUnitsInput) ([]sqlc.WorkspaceUnit, error) {
+	wsID, err := s.requireScope(sub)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.authorize(ctx, sub, "read", "workspace_unit", ""); err != nil {
+		return nil, err
+	}
+	rows, err := s.q().ListWorkspaceUnits(ctx, sqlc.ListWorkspaceUnitsParams{
+		WorkspaceID: wsID, Limit: clampLimit(in.Limit), Offset: in.Offset, RunID: optStr(in.RunID),
+	})
+	if err != nil {
+		return nil, newError(httpStatusInternal, "list_units", err.Error())
+	}
+	return rows, nil
+}
+
+// GetWorkspaceUnit 读单个任务空间。
+func (s *Service) GetWorkspaceUnit(ctx context.Context, sub authz.Subject, id string) (sqlc.WorkspaceUnit, error) {
+	wsID, err := s.requireScope(sub)
+	if err != nil {
+		return sqlc.WorkspaceUnit{}, err
+	}
+	if err := s.authorize(ctx, sub, "read", "workspace_unit", id); err != nil {
+		return sqlc.WorkspaceUnit{}, err
+	}
+	u, err := s.q().GetWorkspaceUnit(ctx, sqlc.GetWorkspaceUnitParams{WorkspaceID: wsID, ID: id})
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return sqlc.WorkspaceUnit{}, errNotFound("workspace_unit", id)
+		}
+		return sqlc.WorkspaceUnit{}, newError(httpStatusInternal, "get_unit", err.Error())
+	}
+	return u, nil
+}
+
+// ensureUnitForClaim 在认领事务内确保 run 有 active 的工作副本：
+// 已有 active unit 就复用（blocked 后续跑、interrupted 续跑不换工作副本），
+// 否则新建一份 worktree 形态的 unit 并把 run.unit_id 指向它。
+func (s *Service) ensureUnitForClaim(ctx context.Context, tx pgx.Tx, q *sqlc.Queries, wsID string, sub authz.Subject, run sqlc.Run) (*string, error) {
+	existing, err := q.GetActiveUnitByRun(ctx, sqlc.GetActiveUnitByRunParams{WorkspaceID: wsID, RunID: &run.ID})
+	if err == nil {
+		if run.UnitID != nil && *run.UnitID != existing.ID {
+			if _, uerr := q.SetRunUnitID(ctx, sqlc.SetRunUnitIDParams{WorkspaceID: wsID, ID: run.ID, UnitID: &existing.ID}); uerr != nil {
+				return nil, newError(httpStatusInternal, "set_run_unit", uerr.Error())
+			}
+		}
+		return &existing.ID, nil
+	}
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return nil, newError(httpStatusInternal, "get_unit", err.Error())
+	}
+	// 分支带 run 标识（ADR-010 §1）：superade/run/<runID>；目录按 run 标识区分。
+	short := run.ID
+	if len(short) > 12 {
+		short = short[:12]
+	}
+	branch := "superade/run/" + run.ID
+	workdir := "runs/" + short
+	var repoID *string
+	if iss, ierr := q.GetIssue(ctx, sqlc.GetIssueParams{WorkspaceID: wsID, ID: run.IssueID}); ierr == nil && iss.ProjectID != nil {
+		if r, rerr := q.GetFirstProjectRepo(ctx, sqlc.GetFirstProjectRepoParams{
+			WorkspaceID: wsID, ProjectID: *iss.ProjectID,
+		}); rerr == nil {
+			repoID = &r.ID
+		}
+	}
+	runID := run.ID
+	now := s.now().UTC().Truncate(time.Microsecond)
+	unit, err := q.CreateWorkspaceUnit(ctx, sqlc.CreateWorkspaceUnitParams{
+		ID: ids.New(), WorkspaceID: wsID, Kind: unitKindWorktree, Status: unitStatusActive,
+		Branch: &branch, Path: &workdir, RunID: &runID, RepoID: repoID, LastActiveAt: &now,
+	})
+	if err != nil {
+		if isCheckViolation(err) {
+			return nil, errInvalid("invalid_unit_field", "workspace_unit 字段不在枚举内")
+		}
+		return nil, newError(httpStatusInternal, "create_unit", err.Error())
+	}
+	if _, err := q.SetRunUnitID(ctx, sqlc.SetRunUnitIDParams{WorkspaceID: wsID, ID: run.ID, UnitID: &unit.ID}); err != nil {
+		return nil, newError(httpStatusInternal, "set_run_unit", err.Error())
+	}
+	if _, err := s.appendAudit(ctx, tx, wsID, sub, auditUnitCreate, "workspace_unit", unit.ID, run.ID, "",
+		map[string]any{
+			"unit_id": unit.ID, "run_id": run.ID, "kind": unit.Kind,
+			"branch": branch, "path": workdir,
+		}); err != nil {
+		return nil, err
+	}
+	return &unit.ID, nil
+}
+
+// recycleUnit 把一个 run 的 active 工作副本按结果标态（幂等：已非 active 的不再改）：
+// merged（合并）/ abandoned（打回/取消未占用）/ dirty（孤儿，需要人看现场）。
+func (s *Service) recycleUnit(ctx context.Context, tx pgx.Tx, q *sqlc.Queries, wsID string, sub authz.Subject,
+	runID string, unitID *string, status string, auditRunID string) error {
+	if unitID == nil || *unitID == "" {
+		return nil
+	}
+	u, err := q.GetWorkspaceUnit(ctx, sqlc.GetWorkspaceUnitParams{WorkspaceID: wsID, ID: *unitID})
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil
+		}
+		return newError(httpStatusInternal, "get_unit", err.Error())
+	}
+	if u.Status != unitStatusActive {
+		return nil // 已回收/已回收过：幂等跳过
+	}
+	updated, err := q.SetWorkspaceUnitStatus(ctx, sqlc.SetWorkspaceUnitStatusParams{
+		WorkspaceID: wsID, ID: u.ID, Status: status,
+	})
+	if err != nil {
+		return newError(httpStatusInternal, "recycle_unit", err.Error())
+	}
+	if _, err := s.appendAudit(ctx, tx, wsID, sub, auditUnitRecycle, "workspace_unit", updated.ID, auditRunID,
+		"run="+runID,
+		map[string]any{"unit_id": updated.ID, "run_id": runID, "from": u.Status, "to": updated.Status}); err != nil {
+		return err
+	}
+	return nil
+}
+
+// recycleUnitForTransition 在状态迁移的事务里响应占用态离开/终态：
+// merged→merged、cancelled/failed→abandoned、orphaned→dirty；
+// blocked 保留 active（等人答复后续跑复用同一副本）；
+// blocked→queued 也保留（答复续跑，同一 attempt）；其余 →queued（打回返工、租约回收）
+// 意味着本 attempt 收尾，标 abandoned，下次认领新建干净副本。
+func (s *Service) recycleUnitForTransition(ctx context.Context, tx pgx.Tx, q *sqlc.Queries, wsID string,
+	sub authz.Subject, run sqlc.Run, from, to string) error {
+	if run.UnitID == nil {
+		return nil
+	}
+	status := ""
+	switch to {
+	case domain.RunMerged:
+		status = "merged"
+	case domain.RunCancelled, domain.RunFailed:
+		status = "abandoned"
+	case domain.RunQueued:
+		if from == domain.RunBlocked {
+			return nil
+		}
+		status = "abandoned"
+	case domain.RunOrphaned:
+		status = "dirty"
+	default:
+		return nil
+	}
+	return s.recycleUnit(ctx, tx, q, wsID, sub, run.ID, run.UnitID, status, run.ID)
+}
+
+// RepoTokenSource 解析仓库访问凭据（GitLab token）。生产实现从 secret 表信封解密；
+// 未配置时返回空（匿名访问只能读公共仓库）。密钥不落日志、不进事件 payload。
+type RepoTokenSource interface {
+	RepoToken(ctx context.Context, q *sqlc.Queries, repo sqlc.Repo) (string, error)
+}
+
+// SecretRepoTokenSource 从 repo.auth_secret_id → secret（envelope 解密）取 token。
+type SecretRepoTokenSource struct {
+	Env *crypto.Envelope
+}
+
+func (t *SecretRepoTokenSource) RepoToken(ctx context.Context, q *sqlc.Queries, repo sqlc.Repo) (string, error) {
+	if repo.AuthSecretID == nil || *repo.AuthSecretID == "" || t.Env == nil {
+		return "", nil
+	}
+	sec, err := q.GetSecretByID(ctx, *repo.AuthSecretID)
+	if err != nil {
+		return "", err
+	}
+	if sec.WorkspaceID != repo.WorkspaceID {
+		return "", errors.New("secret workspace mismatch")
+	}
+	pt, err := t.Env.Decrypt(sec.KeyID, sec.Ciphertext)
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(string(pt)), nil
+}
+
+// vcsRefFor 构造 VCS 调用定位（base_url 由 clone_url 推导 + 仓库凭据）。
+func (s *Service) vcsRefFor(ctx context.Context, q *sqlc.Queries, repo sqlc.Repo) (vcs.RepoRef, error) {
+	base, err := vcs.BaseURLFromCloneURL(repo.CloneUrl)
+	if err != nil {
+		return vcs.RepoRef{}, newError(httpStatusInternal, "repo_clone_url", err.Error())
+	}
+	ref := vcs.RepoRef{
+		HostKind: repo.HostKind, BaseURL: base, ProjectID: repo.ExternalID,
+	}
+	if s.vcsTokens != nil {
+		tok, terr := s.vcsTokens.RepoToken(ctx, q, repo)
+		if terr != nil {
+			return vcs.RepoRef{}, newError(httpStatusInternal, "repo_token", terr.Error())
+		}
+		ref.Token = tok
+	}
+	return ref, nil
+}

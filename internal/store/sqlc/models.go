@@ -270,16 +270,20 @@ type PendingClaim struct {
 }
 
 type PrRef struct {
-	ID          string    `json:"id"`
-	WorkspaceID string    `json:"workspace_id"`
-	RepoID      string    `json:"repo_id"`
-	Number      int64     `json:"number"`
-	Url         string    `json:"url"`
-	HeadSha     string    `json:"head_sha"`
-	BaseSha     *string   `json:"base_sha"`
-	ReviewState string    `json:"review_state"`
-	Merged      bool      `json:"merged"`
-	CreatedAt   time.Time `json:"created_at"`
+	ID              string     `json:"id"`
+	WorkspaceID     string     `json:"workspace_id"`
+	RepoID          string     `json:"repo_id"`
+	Number          int64      `json:"number"`
+	Url             string     `json:"url"`
+	HeadSha         string     `json:"head_sha"`
+	BaseSha         *string    `json:"base_sha"`
+	ReviewState     string     `json:"review_state"`
+	Merged          bool       `json:"merged"`
+	CreatedAt       time.Time  `json:"created_at"`
+	RunID           *string    `json:"run_id"`
+	MergedAt        *time.Time `json:"merged_at"`
+	MergedBy        *string    `json:"merged_by"`
+	HeadShaVerified bool       `json:"head_sha_verified"`
 }
 
 type Project struct {
@@ -472,12 +476,16 @@ type Workspace struct {
 }
 
 type WorkspaceUnit struct {
-	ID           string    `json:"id"`
-	WorkspaceID  string    `json:"workspace_id"`
-	Kind         string    `json:"kind"`
-	Branch       *string   `json:"branch"`
-	Path         *string   `json:"path"`
-	ParentUnitID *string   `json:"parent_unit_id"`
-	Status       string    `json:"status"`
-	CreatedAt    time.Time `json:"created_at"`
+	ID           string     `json:"id"`
+	WorkspaceID  string     `json:"workspace_id"`
+	Kind         string     `json:"kind"`
+	Branch       *string    `json:"branch"`
+	Path         *string    `json:"path"`
+	ParentUnitID *string    `json:"parent_unit_id"`
+	Status       string     `json:"status"`
+	CreatedAt    time.Time  `json:"created_at"`
+	RunID        *string    `json:"run_id"`
+	RepoID       *string    `json:"repo_id"`
+	LastActiveAt *time.Time `json:"last_active_at"`
+	RecycledAt   *time.Time `json:"recycled_at"`
 }
