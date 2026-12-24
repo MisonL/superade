@@ -83,6 +83,23 @@ SUPERADE_DATABASE_URL='postgres://postgres@localhost:5432/superade_test?sslmode=
   bash scripts/first-run.sh
 ```
 
+## CLI（agent-first，SPEC-P1-03 §10）
+
+```console
+superade version | init | login | migrate up|down|ls
+superade issue create|list|show        # 多行描述走 --description-file，不用 here-doc
+superade run list|show|log             # log = 转录回放（--tail 只看最后一段）
+superade review list|approve|reject    # reject 必须 --reason；评审门由服务端强制仅 user 可决策
+superade daemon start                  # 封装 daemon 客户端；agent token 走 SUPERADE_AGENT_TOKEN
+superade doctor                        # 三查：server 可达、凭据有效、runtime 在线
+```
+
+输出契约全部机器可读：`--output json`（默认）成功为 `{"ok":true,"data":…}`，失败为
+`{"error":{"code","message","recover"}}` 且非 0 退出（1 运行时/API 失败，2 用法参数错误）；
+`--output text` 供人快速查看。token 只从登录态文件（`~/.superade/credentials.json`，0600）
+或环境变量读取，不上命令行明文历史；`--server` / `--workspace` 缺省沿用登录态。
+CLI 只走公开 `/api/v1` REST，不开特权通道——agent token 调 `review` 会如实收到服务端 403。
+
 ## 常用命令
 
 ```console
@@ -104,7 +121,7 @@ make clean        # 清掉 bin/ dist/
 | --- | --- |
 | `cmd/server` | HTTP/WebSocket 服务端（REST `/api/v1`、健康检查） |
 | `cmd/daemon` | 跑在用户机器上的执行器：领取 run、执行 agent、上报证据 |
-| `cmd/cli` | `superade` 命令行：version / init / login / migrate |
+| `cmd/cli` | `superade` 命令行：version / init / login / migrate / issue / run / review / daemon / doctor |
 | `web/` | Web 端（Next.js + TypeScript + React）：闭环 UI、看板、路由预览、评审 |
 | `internal/daemon` | daemon 客户端与 OS 级最小隔离（单元目录/env 洗除/出网 allowlist） |
 | `internal/domain` | 纯领域规则：run 状态机（14 态 + 守卫）、触发意图映射，不依赖 DB/HTTP |

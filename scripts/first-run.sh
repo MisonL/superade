@@ -62,4 +62,32 @@ CODE="$(curl -s -o /dev/null -w '%{http_code}' -X POST "$HTTP/api/v1/auth/bootst
   -d '{"email":"late@local.test","password":"late-passphrase-12","workspace_slug":"late-slug"}')"
 [ "$CODE" = "409" ] || { echo "expected 409, got $CODE"; exit 1; }
 
+echo "== CLI 最小集（MISON-15）：doctor 三查结构 + issue list 机器可读"
+# daemon 尚未启动：server/credentials 必须 pass，runtime 检查存在即可（fail 是预期）。
+DOCTOR_OUT="$(./bin/superade doctor --server "$HTTP")" || DOCTOR_RC=$?
+DOCTOR_RC="${DOCTOR_RC:-0}"
+[ "$DOCTOR_RC" -ne 0 ] || { echo "doctor should exit non-zero without runtime"; exit 1; }
+for want in '"name": *"server"' '"name": *"credentials"' '"name": *"runtime"'; do
+  echo "$DOCTOR_OUT" | grep -Eq "$want" || { echo "doctor missing check: $want -> $DOCTOR_OUT"; exit 1; }
+done
+if command -v jq >/dev/null; then
+  echo "$DOCTOR_OUT" | jq -e '.checks[] | select(.name=="server") | select(.status=="pass")' >/dev/null \
+    || { echo "doctor server check not pass: $DOCTOR_OUT"; exit 1; }
+  echo "$DOCTOR_OUT" | jq -e '.checks[] | select(.name=="credentials") | select(.status=="pass")' >/dev/null \
+    || { echo "doctor credentials check not pass: $DOCTOR_OUT"; exit 1; }
+fi
+ISSUE_OUT="$(./bin/superade issue list --server "$HTTP")"
+echo "$ISSUE_OUT" | grep -Eq '"ok": *true' || { echo "issue list not ok: $ISSUE_OUT"; exit 1; }
+if command -v jq >/dev/null; then
+  echo "$ISSUE_OUT" | jq -e '.data.items | type=="array"' >/dev/null \
+    || { echo "issue list items not array: $ISSUE_OUT"; exit 1; }
+fi
+# 参数错误必须结构化非 0 退出（agent-first 契约）。
+set +e
+ERR_OUT="$(./bin/superade issue create --server "$HTTP" 2>/dev/null)"
+ERR_RC=$?
+set -e
+[ "$ERR_RC" -ne 0 ] || { echo "issue create without --title must fail"; exit 1; }
+echo "$ERR_OUT" | grep -Eq '"code": *"invalid_args"' || { echo "usage error not structured: $ERR_OUT"; exit 1; }
+
 echo "FIRST-RUN OK"
