@@ -225,6 +225,57 @@ func (s *Service) DaemonClaim(ctx context.Context, sub authz.Subject, runID, run
 		withDetails("run_id", runID, "state", run.State)
 }
 
+// RunDaemonSeq 返回该 run 的 daemon 转录流当前已入库的最大 seq。新认领方把它
+// 作为发号种子（seq 从种子+1 继续），同一 run 打回返工后的第二轮事件才不会与
+// 第一轮在 (run_id,seq,src='daemon') 主键上相撞、被去重逻辑当重放吞掉。
+// 归属校验走 GetRun（agent 只能读自己名下 run 的 seed 由 handler 侧的 claim 流程保证）。
+func (s *Service) RunDaemonSeq(ctx context.Context, sub authz.Subject, runID string) (int64, error) {
+	if _, err := s.GetRun(ctx, sub, runID); err != nil {
+		return 0, err
+	}
+	seq, err := s.q().MaxDaemonRunEventSeq(ctx, runID)
+	if err != nil {
+		return 0, newError(httpStatusInternal, "max_daemon_seq", err.Error())
+	}
+	return seq, nil
+}
+
+// RecordLeaseReject 给被租约围栏拒绝的占用态数据面写入补一条脊柱事件（MISON-27 回放的
+// fenced_reject 标记）。独立事务：被拒的业务事务已回滚，痕迹不能陪葬。调用方只在
+// fenced/lease_expired/lease_missing 且消息属于转录数据面时进入。
+// 30s 抑制窗：nack 后旧 daemon 可能还有一段事件队列在排（每条一个 nack），没有窗口就会
+// 按事件数刷写脊柱；同一 run 同一拒绝码半分钟最多留一条痕迹。失败只记日志，
+// 绝不改写给 daemon 的 nack。
+func (s *Service) RecordLeaseReject(ctx context.Context, sub authz.Subject, runID, msgType, code string) error {
+	wsID, err := s.requireScope(sub)
+	if err != nil {
+		return err
+	}
+	return s.wsTx(ctx, wsID, func(tx pgx.Tx, q *sqlc.Queries) error {
+		run, err := q.GetRun(ctx, sqlc.GetRunParams{WorkspaceID: wsID, ID: runID})
+		if err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return errNotFound("run", runID)
+			}
+			return newError(httpStatusInternal, "get_run", err.Error())
+		}
+		if err := requireAgentOwnsRun(sub, run); err != nil {
+			return err
+		}
+		var lastTS time.Time
+		lerr := tx.QueryRow(ctx,
+			`SELECT ts FROM event
+			 WHERE workspace_id = $1 AND run_id = $2 AND verb = 'run.fenced_reject' AND reason = $3
+			 ORDER BY seq DESC LIMIT 1`, wsID, runID, code).Scan(&lastTS)
+		if lerr == nil && s.now().Sub(lastTS) < 30*time.Second {
+			return nil // 抑制窗内已留痕
+		}
+		_, aerr := s.appendAudit(ctx, tx, wsID, sub, "run.fenced_reject", "run", run.ID, run.ID, code,
+			map[string]any{"msg_type": msgType})
+		return aerr
+	})
+}
+
 // RunEventInput 是一条 daemon 转录事件的上报。
 type RunEventInput struct {
 	RunID   string

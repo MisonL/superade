@@ -65,7 +65,7 @@ func TestWorkspaceProjectIssueCommentCRUD(t *testing.T) {
 	if i1.CiMode != "ci" {
 		t.Fatalf("default ci_mode = %s", i1.CiMode)
 	}
-	items, err := h.svc.ListIssues(ctx, h.user, p.ID, "", "", 10, 0)
+	items, err := h.svc.ListIssues(ctx, h.user, p.ID, "", "", "", 10, 0)
 	if err != nil || len(items) != 2 {
 		t.Fatalf("list issues = %d err=%v", len(items), err)
 	}
@@ -111,7 +111,7 @@ func TestWorkspaceProjectIssueCommentCRUD(t *testing.T) {
 	if _, err := h.svc.CreateComment(ctx, h.user, CreateCommentInput{IssueID: other.ID, Content: "x", ParentID: cm.Comment.ID}); err == nil {
 		t.Fatal("cross-issue parent should be rejected")
 	}
-	list2, err := h.svc.ListComments(ctx, h.user, i1.ID, 10, 0)
+	list2, err := h.svc.ListComments(ctx, h.user, i1.ID, "", 10, 0)
 	if err != nil || len(list2) != 2 {
 		t.Fatalf("list comments = %d err=%v", len(list2), err)
 	}
@@ -225,7 +225,7 @@ func TestCrossWorkspaceIsolation(t *testing.T) {
 		t.Fatal("cross-workspace transition must fail")
 	}
 	// 空作用域直接拒
-	if se := mustSvcErr(t, runErr(h.svc.ListIssues(ctx, authz.Subject{ActorType: "user", ActorID: "user-1"}, "", "", "", 10, 0))); se.Status != 400 {
+	if se := mustSvcErr(t, runErr(h.svc.ListIssues(ctx, authz.Subject{ActorType: "user", ActorID: "user-1"}, "", "", "", "", 10, 0))); se.Status != 400 {
 		t.Fatalf("no-scope list status = %d", se.Status)
 	}
 }

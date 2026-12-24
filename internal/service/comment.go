@@ -418,8 +418,9 @@ func (s *Service) GetComment(ctx context.Context, sub authz.Subject, id string) 
 	return cm, nil
 }
 
-// ListComments 列某 issue 的评论。
-func (s *Service) ListComments(ctx context.Context, sub authz.Subject, issueID string, limit, offset int32) ([]sqlc.Comment, error) {
+// ListComments 列某 issue 的评论。q 非空时按 search_text trigram 子串过滤（MISON-27，
+// 转义口径与 ListIssues 共用 searchArgs），命中按相关度优先、(created_at, id) 收尾。
+func (s *Service) ListComments(ctx context.Context, sub authz.Subject, issueID, q string, limit, offset int32) ([]sqlc.Comment, error) {
 	wsID, err := s.requireScope(sub)
 	if err != nil {
 		return nil, err
@@ -437,8 +438,10 @@ func (s *Service) ListComments(ctx context.Context, sub authz.Subject, issueID s
 	if err := guardIssue(ctx, s.q(), wsID, sub, iss); err != nil {
 		return nil, err
 	}
+	qArg, patternArg := searchArgs(q)
 	rows, err := s.q().ListCommentsByIssue(ctx, sqlc.ListCommentsByIssueParams{
 		WorkspaceID: wsID, IssueID: issueID, Limit: clampLimit(limit), Offset: offset,
+		QPattern: patternArg, Q: qArg,
 	})
 	if err != nil {
 		return nil, newError(httpStatusInternal, "list_comments", err.Error())

@@ -56,7 +56,7 @@ func (h *Handler) listIssues(w http.ResponseWriter, r *http.Request, _ context.C
 	sub := p.Subject()
 	rows, err := h.domain.ListIssues(r.Context(), sub,
 		queryStr(r, "project_id"), queryStr(r, "status"), queryStr(r, "assignee_id"),
-		queryInt(r, "limit", 50), queryInt(r, "offset", 0))
+		queryStr(r, "q"), queryInt(r, "limit", 50), queryInt(r, "offset", 0))
 	if err != nil {
 		h.mapDomainError(r.Context(), w, err)
 		return
@@ -181,7 +181,7 @@ type commentResultView struct {
 func (h *Handler) listComments(w http.ResponseWriter, r *http.Request, _ context.Context, p *identity.Principal) {
 	sub := p.Subject()
 	rows, err := h.domain.ListComments(r.Context(), sub, r.PathValue("id"),
-		queryInt(r, "limit", 50), queryInt(r, "offset", 0))
+		queryStr(r, "q"), queryInt(r, "limit", 50), queryInt(r, "offset", 0))
 	if err != nil {
 		h.mapDomainError(r.Context(), w, err)
 		return

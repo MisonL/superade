@@ -131,8 +131,10 @@ func (s *Service) GetIssue(ctx context.Context, sub authz.Subject, id string) (s
 	return iss, nil
 }
 
-// ListIssues 列需求；projectID/status/assigneeID 为空即不过滤。
-func (s *Service) ListIssues(ctx context.Context, sub authz.Subject, projectID, status, assigneeID string, limit, offset int32) ([]sqlc.Issue, error) {
+// ListIssues 列需求；projectID/status/assigneeID 为空即不过滤。q 非空时按
+// search_text 的 trigram 子串匹配（MISON-27，服务端转义 LIKE 元字符），命中结果按
+// 相关度优先、(number DESC, id) 收尾，保证分页稳定。
+func (s *Service) ListIssues(ctx context.Context, sub authz.Subject, projectID, status, assigneeID, q string, limit, offset int32) ([]sqlc.Issue, error) {
 	wsID, err := s.requireScope(sub)
 	if err != nil {
 		return nil, err
@@ -141,10 +143,12 @@ func (s *Service) ListIssues(ctx context.Context, sub authz.Subject, projectID, 
 		return nil, err
 	}
 	viewerType, viewerID, adminBypass := viewerArgs(sub)
+	qArg, patternArg := searchArgs(q)
 	rows, err := s.q().ListIssues(ctx, sqlc.ListIssuesParams{
 		WorkspaceID: wsID, Limit: clampLimit(limit), Offset: offset,
 		ProjectID: optStr(projectID), Status: optStr(status), AssigneeID: optStr(assigneeID),
 		ViewerType: viewerType, ViewerID: viewerID, AdminBypass: adminBypass,
+		QPattern: patternArg, Q: qArg,
 	})
 	if err != nil {
 		return nil, newError(httpStatusInternal, "list_issues", err.Error())

@@ -290,7 +290,7 @@ func TestPrivateProjectReadHardening(t *testing.T) {
 			t.Fatal("private project leaked into pleb list")
 		}
 	}
-	issues, err := h.svc.ListIssues(ctx, pleb, "", "", "", 50, 0)
+	issues, err := h.svc.ListIssues(ctx, pleb, "", "", "", "", 50, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -317,7 +317,7 @@ func TestPrivateProjectReadHardening(t *testing.T) {
 	if _, err := h.svc.GetComment(ctx, pleb, cm.Comment.ID); err == nil {
 		t.Fatal("pleb must not read comment of private issue")
 	}
-	if _, err := h.svc.ListComments(ctx, pleb, issPriv.ID, 50, 0); err == nil {
+	if _, err := h.svc.ListComments(ctx, pleb, issPriv.ID, "", 50, 0); err == nil {
 		t.Fatal("pleb must not list comments of private issue")
 	}
 	if _, err := h.svc.ListTriggerOutcomesByComment(ctx, pleb, cm.Comment.ID); err == nil {
