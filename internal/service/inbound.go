@@ -41,9 +41,15 @@ import (
 // inboundClockSkew 是时间窗硬参数（SPEC-P1-03 §0：±300s）。
 const inboundClockSkew = 300 * time.Second
 
-// SecretBox 是 service 用到的信封加密最小面（webhook secret 的存与取）。
+// SecretBox 是 service 用到的信封加密最小面（webhook secret 的存与取；
+// MISON-23 扩到 model 域密钥的存、轮换）。
 type SecretBox interface {
 	Seal(ctx context.Context, q *sqlc.Queries, wsID, name string, plaintext []byte) (secretID string, err error)
+	// SealScoped 指定 secret.scope（repo|model|...）；调用方负责 scope 合法性，
+	// 库侧 CHECK 兜底。明文只在参数里过境，任何出口不回显。
+	SealScoped(ctx context.Context, q *sqlc.Queries, wsID, name string, plaintext []byte, scope string) (secretID string, err error)
+	// Rotate 原地覆盖既有 secret 行的密文（BYO key 轮换：行身份连续，历史审计指向不悬空）。
+	Rotate(ctx context.Context, q *sqlc.Queries, secretID string, plaintext []byte) error
 	Open(ctx context.Context, q *sqlc.Queries, secretID string) ([]byte, error)
 }
 
@@ -82,6 +88,10 @@ func (b *EnvelopeSecrets) keyID(ctx context.Context, q *sqlc.Queries) (string, e
 }
 
 func (b *EnvelopeSecrets) Seal(ctx context.Context, q *sqlc.Queries, wsID, name string, plaintext []byte) (string, error) {
+	return b.SealScoped(ctx, q, wsID, name, plaintext, "repo")
+}
+
+func (b *EnvelopeSecrets) SealScoped(ctx context.Context, q *sqlc.Queries, wsID, name string, plaintext []byte, scope string) (string, error) {
 	keyID, err := b.keyID(ctx, q)
 	if err != nil {
 		return "", err
@@ -91,12 +101,27 @@ func (b *EnvelopeSecrets) Seal(ctx context.Context, q *sqlc.Queries, wsID, name 
 		return "", err
 	}
 	sec, err := q.CreateSecret(ctx, sqlc.CreateSecretParams{
-		ID: ids.New(), WorkspaceID: wsID, Name: name, Ciphertext: ct, KeyID: keyID, Scope: "repo",
+		ID: ids.New(), WorkspaceID: wsID, Name: name, Ciphertext: ct, KeyID: keyID, Scope: scope,
 	})
 	if err != nil {
 		return "", err
 	}
 	return sec.ID, nil
+}
+
+// Rotate 覆盖同一行的密文；secret 行必须已存在（调用方先按 workspace 校验归属）。
+func (b *EnvelopeSecrets) Rotate(ctx context.Context, q *sqlc.Queries, secretID string, plaintext []byte) error {
+	keyID, err := b.keyID(ctx, q)
+	if err != nil {
+		return err
+	}
+	ct, err := b.Env.Encrypt(keyID, plaintext)
+	if err != nil {
+		return err
+	}
+	return q.UpdateSecretCiphertext(ctx, sqlc.UpdateSecretCiphertextParams{
+		ID: secretID, Ciphertext: ct, KeyID: keyID,
+	})
 }
 
 func (b *EnvelopeSecrets) Open(ctx context.Context, q *sqlc.Queries, secretID string) ([]byte, error) {

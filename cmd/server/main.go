@@ -30,7 +30,7 @@ import (
 // newRouter 组装健康探针、/metrics 与业务 API。db 为空时只服务探针（没配数据库
 // 也能做容器就绪检查），此时 /api/v1 除 ping 外没有路由，ServeMux 自然回 404。
 // /metrics 始终挂载且不走 JWT（M5-E；自托管的访问边界见 docs/observability.md）。
-func newRouter(db *pgxpool.Pool, keys *keystore.Store, webhookBaseURL string, m *observability.Metrics) (*http.ServeMux, error) {
+func newRouter(db *pgxpool.Pool, keys *keystore.Store, webhookBaseURL string, modelProviderHosts []string, m *observability.Metrics) (*http.ServeMux, error) {
 	mux := http.NewServeMux()
 	mux.Handle("GET /metrics", m.Handler())
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
@@ -55,7 +55,7 @@ func newRouter(db *pgxpool.Pool, keys *keystore.Store, webhookBaseURL string, m 
 		if keys == nil {
 			return nil, errors.New("server: keystore required when database is configured")
 		}
-		if err := mountAPI(mux, db, keys, webhookBaseURL, m); err != nil {
+		if err := mountAPI(mux, db, keys, webhookBaseURL, modelProviderHosts, m); err != nil {
 			return nil, err
 		}
 	}
@@ -64,7 +64,7 @@ func newRouter(db *pgxpool.Pool, keys *keystore.Store, webhookBaseURL string, m 
 
 // mountAPI 装配 M4-C（身份/授权/human_override）与 MISON-8（issue/run 领域服务）：
 // 两边共用同一把链密钥（keystore chain）、同一个 Gate 与同一个 Handler。
-func mountAPI(mux *http.ServeMux, db *pgxpool.Pool, keys *keystore.Store, webhookBaseURL string, m *observability.Metrics) error {
+func mountAPI(mux *http.ServeMux, db *pgxpool.Pool, keys *keystore.Store, webhookBaseURL string, modelProviderHosts []string, m *observability.Metrics) error {
 	jwtKey, err := keys.Key(keystore.KeyJWT)
 	if err != nil {
 		return err
@@ -107,6 +107,8 @@ func mountAPI(mux *http.ServeMux, db *pgxpool.Pool, keys *keystore.Store, webhoo
 		WebhookBaseURL: webhookBaseURL,
 		Log:            log.Default(),
 		Metrics:        m,
+		// MISON-23：BYO 供应商 base_url 白名单（空 = 服务层内置默认清单）。
+		ModelProviderHosts: modelProviderHosts,
 	})
 	if err != nil {
 		return err
@@ -166,7 +168,7 @@ func main() {
 	}
 
 	m := observability.NewMetrics()
-	router, err := newRouter(db, keys, cfg.WebhookBaseURL, m)
+	router, err := newRouter(db, keys, cfg.WebhookBaseURL, cfg.ModelProviderHosts, m)
 	if err != nil {
 		log.Fatalf("server: routes: %v", err)
 	}

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strings"
 
 	"github.com/superade/superade/internal/keystore"
 )
@@ -17,6 +18,9 @@ type Config struct {
 	KeyFile     string
 	// WebhookBaseURL 是入站回调对外基址（如 https://ade.example.com）；空 = 不自动配托管侧 hook。
 	WebhookBaseURL string
+	// ModelProviderHosts 是 BYO 供应商 base_url 的域名 allowlist（MISON-23，逗号分隔；
+	// 空 = 内置默认清单）。内网字面 IP/元数据地址在任何配置下都直接拒绝。
+	ModelProviderHosts []string
 }
 
 // Load 从环境变量读取并校验；缺失关键项直接报错（不静默回退）。
@@ -30,6 +34,14 @@ func Load() (Config, error) {
 		KeyFile:     os.Getenv("SUPERADE_KEY_FILE"),
 
 		WebhookBaseURL: os.Getenv("SUPERADE_WEBHOOK_BASE_URL"),
+	}
+	// MISON-23：供应商 base_url allowlist 覆盖（空则服务层用内置默认清单）。
+	if hosts := os.Getenv("SUPERADE_MODEL_PROVIDER_HOSTS"); hosts != "" {
+		for _, hs := range strings.Split(hosts, ",") {
+			if hs = strings.TrimSpace(hs); hs != "" {
+				c.ModelProviderHosts = append(c.ModelProviderHosts, hs)
+			}
+		}
 	}
 	if c.DatabaseURL == "" {
 		return c, errors.New("config: SUPERADE_DATABASE_URL is required")
