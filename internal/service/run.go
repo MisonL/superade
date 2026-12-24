@@ -476,7 +476,7 @@ func (s *Service) applyRunTransition(
 			// MISON-22：证据缺失也是一条返工要求，返工 run 的 prompt 要看得见原因。
 			if err := s.recordReworkTx(ctx, tx, q, wsID, sub, run.IssueID, "evidence", "missing_evidence",
 				ContextRework{
-					RunID: run.ID, Attempt: int(run.Attempt) + 1, Source: "evidence",
+					RunID: run.ID, Attempt: int(run.Attempt), Source: "evidence",
 					Reason: "run.done 必须携带证据才能进评审", ReasonCode: "missing_evidence",
 				}); err != nil {
 				return transitionOutcome{}, err
@@ -500,7 +500,7 @@ func (s *Service) applyRunTransition(
 			// head_sha 进上下文，下一轮才不会再拿同一个 head 顶回来。
 			if err := s.recordReworkTx(ctx, tx, q, wsID, sub, run.IssueID, "evidence", verdict.ReasonCode,
 				ContextRework{
-					RunID: run.ID, Attempt: int(run.Attempt) + 1, Source: "evidence",
+					RunID: run.ID, Attempt: int(run.Attempt), Source: "evidence",
 					Reason: verdict.Detail, ReasonCode: verdict.ReasonCode,
 					HeadSHA: strings.TrimSpace(in.Evidence.HeadSHA),
 				}); err != nil {
@@ -611,7 +611,7 @@ func (s *Service) applyRunTransition(
 	// 也能自推这条边（VerbWrite 放 agent、blocked 不占租约），不按 actor 收口就等于
 	// 让 agent 把自填的 reason 写成"人已答复"再喂回下一轮 prompt。
 	if from == domain.RunBlocked && to == domain.RunQueued && sub.ActorType == string(domain.ActorUser) {
-		if err := s.answerOpenQuestionTx(ctx, tx, q, wsID, sub, run.IssueID, run.ID, in.Reason); err != nil {
+		if err := s.answerOpenQuestionTx(ctx, tx, q, wsID, sub, run.IssueID, run.ID, in.Reason, "resume"); err != nil {
 			return transitionOutcome{}, err
 		}
 	}

@@ -67,6 +67,9 @@ const (
 	ctxMaxURL            = 200
 	ctxMaxSHA            = 64
 	ctxMaxID             = 64
+	// 时间戳也是用户可写字段：at/asked_at/answered_at 不封顶的话，前面的条数与长度
+	// 配平全部白做（一条 300KB 的 at 就能顶穿整份 state 预算）。
+	ctxMaxAt = 64
 )
 
 // IssueContextState 是 issue_context.state 的结构化形态。字段即 allowlist：
@@ -101,10 +104,11 @@ type ContextAcceptance struct {
 // ContextRework 是一次返工要求：来源可能是评审打回，也可能是证据核验失败。
 type ContextRework struct {
 	RunID string `json:"run_id,omitempty"`
-	// Attempt 是"这次返工针对的下一次尝试"序号，只用于摘要里的 [第N次] 标签：
-	// review 打回在同事务里 attempt+1，所以它就是库里的新 attempt；证据核验失败落
-	// blocked，attempt 要等人答复续跑才涨，这里记的是同一次的目标序号。两者口径一致，
-	// 但都不能当"已发生的尝试数"读——那个数权威值在 run.attempt 列与事件脊柱里。
+	// Attempt 是"这条返工要求要在哪一次尝试里被修掉"，只用于摘要里的 [第N次] 标签。
+	// 两个写入方算得不一样，因为它们的续跑边不一样（run.go 只在 failed|review -> queued
+	// 时 attempt+1）：评审打回走 review -> queued，同事务就 +1，故记 run.Attempt+1；
+	// 证据核验失败落 blocked，续跑走 blocked -> queued 不加 attempt，故记 run.Attempt——
+	// 那才是下一轮实际执行的序号。权威尝试数在 run.attempt 列与事件脊柱里，这个字段只作提示。
 	Attempt      int      `json:"attempt,omitempty"`
 	Source       string   `json:"source"` // review | evidence | manual
 	Reason       string   `json:"reason"`
@@ -135,13 +139,18 @@ type ContextRejectedOpt struct {
 
 // ContextQuestion 是 inquire 抛出、等人类确认的项。
 type ContextQuestion struct {
-	ID         string `json:"id"`
-	Question   string `json:"question"`
-	RunID      string `json:"run_id,omitempty"`
-	Status     string `json:"status"` // open | answered
-	Answer     string `json:"answer,omitempty"`
-	AskedAt    string `json:"asked_at,omitempty"`
-	AnsweredAt string `json:"answered_at,omitempty"`
+	ID       string `json:"id"`
+	Question string `json:"question"`
+	RunID    string `json:"run_id,omitempty"`
+	Status   string `json:"status"` // open | answered
+	Answer   string `json:"answer,omitempty"`
+	// AnswerSource 记这条答复是怎么来的：resume=人续跑时给的理由，comment=把人的另一条
+	// 普通评论收成答复（启发式，只有一条待确认项时才会发生），manual=人自己 PATCH 的。
+	// 摘要里要区分得出来——"人就这个问题答过"与"人就当时最像的那条评论被当成了答复"
+	// 对下一轮的权威程度不一样。
+	AnswerSource string `json:"answer_source,omitempty"`
+	AskedAt      string `json:"asked_at,omitempty"`
+	AnsweredAt   string `json:"answered_at,omitempty"`
 }
 
 func newContextState() IssueContextState {
@@ -160,6 +169,7 @@ var (
 	ctxArtifactKinds   = map[string]bool{"pr": true, "commit": true}
 	ctxArtifactStates  = map[string]bool{"open": true, "updated": true, "merged": true}
 	ctxQuestionStatus  = map[string]bool{"open": true, "answered": true}
+	ctxAnswerSources   = map[string]bool{"resume": true, "comment": true, "manual": true, "": true}
 )
 
 // ------------------------------------------------------------- 解析与校验
@@ -202,37 +212,55 @@ func decodeContextKeys(want map[string]json.RawMessage) (IssueContextState, []st
 		case "decisions":
 			var v []ContextDecision
 			if err := decodeStrictJSON(val, &v); err != nil {
-				return out, nil, ctxBadField(key, err.Error())
+				// 不把 Go 的解码错误原文回给客户端：里面会带上客户端自己写的键名
+				// （"json: unknown field "ContextDecision.text""），顶层未知键已经统一
+				// 过 sanitizeCtxKey，嵌套这一路要同一口径。
+				return out, nil, ctxBadField(key, ctxDecodeHint(err))
 			}
 			out.Decisions = v
 		case "acceptance":
 			var v []ContextAcceptance
 			if err := decodeStrictJSON(val, &v); err != nil {
-				return out, nil, ctxBadField(key, err.Error())
+				// 不把 Go 的解码错误原文回给客户端：里面会带上客户端自己写的键名
+				// （"json: unknown field "ContextDecision.text""），顶层未知键已经统一
+				// 过 sanitizeCtxKey，嵌套这一路要同一口径。
+				return out, nil, ctxBadField(key, ctxDecodeHint(err))
 			}
 			out.Acceptance = v
 		case "rework":
 			var v []ContextRework
 			if err := decodeStrictJSON(val, &v); err != nil {
-				return out, nil, ctxBadField(key, err.Error())
+				// 不把 Go 的解码错误原文回给客户端：里面会带上客户端自己写的键名
+				// （"json: unknown field "ContextDecision.text""），顶层未知键已经统一
+				// 过 sanitizeCtxKey，嵌套这一路要同一口径。
+				return out, nil, ctxBadField(key, ctxDecodeHint(err))
 			}
 			out.Rework = v
 		case "artifacts":
 			var v []ContextArtifact
 			if err := decodeStrictJSON(val, &v); err != nil {
-				return out, nil, ctxBadField(key, err.Error())
+				// 不把 Go 的解码错误原文回给客户端：里面会带上客户端自己写的键名
+				// （"json: unknown field "ContextDecision.text""），顶层未知键已经统一
+				// 过 sanitizeCtxKey，嵌套这一路要同一口径。
+				return out, nil, ctxBadField(key, ctxDecodeHint(err))
 			}
 			out.Artifacts = v
 		case "rejected_options":
 			var v []ContextRejectedOpt
 			if err := decodeStrictJSON(val, &v); err != nil {
-				return out, nil, ctxBadField(key, err.Error())
+				// 不把 Go 的解码错误原文回给客户端：里面会带上客户端自己写的键名
+				// （"json: unknown field "ContextDecision.text""），顶层未知键已经统一
+				// 过 sanitizeCtxKey，嵌套这一路要同一口径。
+				return out, nil, ctxBadField(key, ctxDecodeHint(err))
 			}
 			out.RejectedOptions = v
 		case "open_questions":
 			var v []ContextQuestion
 			if err := decodeStrictJSON(val, &v); err != nil {
-				return out, nil, ctxBadField(key, err.Error())
+				// 不把 Go 的解码错误原文回给客户端：里面会带上客户端自己写的键名
+				// （"json: unknown field "ContextDecision.text""），顶层未知键已经统一
+				// 过 sanitizeCtxKey，嵌套这一路要同一口径。
+				return out, nil, ctxBadField(key, ctxDecodeHint(err))
 			}
 			out.OpenQuestions = v
 		}
@@ -335,6 +363,9 @@ func validateContextState(st *IssueContextState) error {
 		if !ctxDecisionSources[d.Source] {
 			return ctxBadField("decisions", fmt.Sprintf("第 %d 项 source 只能是 manual|override|merge", i+1))
 		}
+		if err := ctxCheckAt("decisions", d.At); err != nil {
+			return err
+		}
 		if err := ctxCheckIDs(d.UserID, d.RunID); err != nil {
 			return err
 		}
@@ -383,6 +414,9 @@ func validateContextState(st *IssueContextState) error {
 		if overRunes(rw.HeadSHA, ctxMaxSHA) {
 			return ctxTooLong("rework.head_sha", ctxMaxSHA)
 		}
+		if err := ctxCheckAt("rework", rw.At); err != nil {
+			return err
+		}
 		if err := ctxCheckIDs(rw.RunID, rw.ReasonCode); err != nil {
 			return err
 		}
@@ -409,6 +443,9 @@ func validateContextState(st *IssueContextState) error {
 		if ar.URL == "" && ar.HeadSHA == "" {
 			return ctxBadField("artifacts", fmt.Sprintf("第 %d 项至少要给 url 或 head_sha", i+1))
 		}
+		if err := ctxCheckAt("artifacts", ar.At); err != nil {
+			return err
+		}
 		if err := ctxCheckIDs(ar.RunID); err != nil {
 			return err
 		}
@@ -427,6 +464,9 @@ func validateContextState(st *IssueContextState) error {
 		if overRunes(ro.Reason, ctxMaxRejectedReason) {
 			return ctxTooLong("rejected_options.reason", ctxMaxRejectedReason)
 		}
+		if err := ctxCheckAt("rejected_options", ro.At); err != nil {
+			return err
+		}
 	}
 	if len(st.OpenQuestions) > ctxMaxQuestions {
 		return ctxTooMany("open_questions", ctxMaxQuestions)
@@ -442,30 +482,50 @@ func validateContextState(st *IssueContextState) error {
 		if overRunes(q.Answer, ctxMaxAnswer) {
 			return ctxTooLong("open_questions.answer", ctxMaxAnswer)
 		}
+		if !ctxAnswerSources[q.AnswerSource] {
+			return ctxBadField("open_questions", fmt.Sprintf("第 %d 项 answer_source 只能是 resume|comment|manual", i+1))
+		}
+		if err := ctxCheckAt("open_questions.asked_at", q.AskedAt); err != nil {
+			return err
+		}
+		if err := ctxCheckAt("open_questions.answered_at", q.AnsweredAt); err != nil {
+			return err
+		}
 		if !ctxQuestionStatus[q.Status] {
 			return ctxBadField("open_questions", fmt.Sprintf("第 %d 项 status 只能是 open|answered", i+1))
 		}
 		if q.Status == "answered" && strings.TrimSpace(q.Answer) == "" {
 			return ctxBadField("open_questions", fmt.Sprintf("第 %d 项 status=answered 时要给 answer", i+1))
 		}
-		if strings.TrimSpace(q.ID) == "" {
+		st.OpenQuestions[i].ID = strings.TrimSpace(q.ID)
+		if st.OpenQuestions[i].ID == "" {
 			return ctxBadField("open_questions", fmt.Sprintf("第 %d 项 id 不能为空", i+1))
 		}
-		if overRunes(q.ID, ctxMaxID) {
+		if overRunes(st.OpenQuestions[i].ID, ctxMaxID) {
 			return ctxTooLong("open_questions.id", ctxMaxID)
 		}
 		// id 是客户端对账"这条已答复"的句柄（服务端自己生成时带 ids.New()，天然唯一）。
 		// 重复 id 让 PATCH 的"答哪一条"无从判断，也让同一条被答复两次，故显式拒绝。
+		// 比对用去空格后的值：否则 "q1" 与 "q1 " 会被当成两个句柄，而它们落库后指向同一条。
 		if seenIDs == nil {
 			seenIDs = make(map[string]bool, len(st.OpenQuestions))
 		}
-		if seenIDs[q.ID] {
-			return ctxBadField("open_questions", fmt.Sprintf("第 %d 项 id %q 与前面重复", i+1, q.ID))
+		if seenIDs[st.OpenQuestions[i].ID] {
+			return ctxBadField("open_questions", fmt.Sprintf("第 %d 项 id %q 与前面重复", i+1, st.OpenQuestions[i].ID))
 		}
-		seenIDs[q.ID] = true
+		seenIDs[st.OpenQuestions[i].ID] = true
 		if err := ctxCheckIDs(q.RunID); err != nil {
 			return err
 		}
+	}
+	return nil
+}
+
+// ctxCheckAt 给时间戳封顶。这些字段服务端写的是 RFC3339（不超过 30 字符），但 PATCH
+// 允许客户端自填，不封长度就等于给整份 state 留了一个不计数的注入口。
+func ctxCheckAt(field, v string) error {
+	if overRunes(v, ctxMaxAt) {
+		return ctxTooLong(field+".at", ctxMaxAt)
 	}
 	return nil
 }
@@ -477,6 +537,19 @@ func ctxCheckIDs(vals ...string) error {
 		}
 	}
 	return nil
+}
+
+// ctxDecodeHint 把 encoding/json 的报错归成有限几种说法，不带原始键名与结构体路径。
+func ctxDecodeHint(err error) string {
+	msg := err.Error()
+	switch {
+	case strings.Contains(msg, "cannot unmarshal"):
+		return "字段类型不对（数组/对象/标量对不上）"
+	case strings.Contains(msg, "unknown field"):
+		return "含未定义的字段"
+	default:
+		return "不是合法的 JSON 结构"
+	}
 }
 
 func ctxBadField(field, why string) *Error {
@@ -642,15 +715,16 @@ func (st IssueContextState) Summary(limit int) (string, bool) {
 		limit = ContextSummaryMaxRunes
 	}
 	blocks := st.summaryBlocks()
-	// 标记行自己也在摘要里，先按最坏位数给它留位：否则声明的上限会被标记顶穿，
+	// 标记行自己也在摘要里，先按最坏措辞与最坏位数给它留位：否则声明的上限会被标记顶穿，
 	// 注入方拿到的 prompt 比预算更长（预留多算几位十进制，代价是几个字符）。
-	reserve := utf8.RuneCountInString(fmt.Sprintf(ctxTruncMarkerFmt, ctxTruncMark, limit, 1<<31)) + 1
+	reserve := utf8.RuneCountInString(fmt.Sprintf(ctxTruncBothFmt, ctxTruncMark, limit, 1<<31)) + 1
 	budget := limit - reserve
 	if budget < 1 {
 		budget = 1
 	}
 	var kept []string
 	omitted := 0
+	partial := false
 	used := 0
 	for i, b := range blocks {
 		if len(b.lines) == 0 {
@@ -682,11 +756,13 @@ func (st IssueContextState) Summary(limit int) (string, bool) {
 						continue
 					}
 					// 一条完整的都放不下：截第一条的开头交出去（残文比空白有用），
-					// 这条记为"部分留下"，不计入省略。
+					// 这条记为"部分留下"、不计入省略，但必须算截断——否则内容被腰斩
+					// 而 truncated=false，就是静默丢。
 					if fitted == 0 && avail > 0 {
-						if head, _ := cutRunes(l, avail); strings.TrimSpace(head) != "" {
+						if head, cut := cutRunes(l, avail); cut && strings.TrimSpace(head) != "" {
 							kept = append(kept, head)
 							fitted++
+							partial = true
 						}
 					}
 					break
@@ -706,20 +782,44 @@ func (st IssueContextState) Summary(limit int) (string, bool) {
 		used += cost
 	}
 	if len(kept) == 0 {
+		if omitted > 0 || partial {
+			// 有内容但预算太小：不能返回空串——那与"这个 issue 没有上下文"在 prompt 里
+			// 长得一模一样，正是 Must#13 禁止的静默丢。退化成只带标记的最小输出。
+			stub := strings.TrimSpace(st.ctxTruncMarker(limit, omitted, partial))
+			if len([]rune(stub)) > limit {
+				stub, _ = cutRunes(stub, limit)
+			}
+			return stub, true
+		}
 		return "", false
 	}
 	out := strings.Join(kept, "\n")
-	truncated := false
-	if omitted > 0 {
-		truncated = true
-		out += fmt.Sprintf(ctxTruncMarkerFmt, ctxTruncMark, limit, omitted)
+	truncated := omitted > 0 || partial
+	if truncated {
+		out += st.ctxTruncMarker(limit, omitted, partial)
 	}
 	return out, truncated
 }
 
 // ctxTruncMarkerFmt 里被省掉的条目可能落在最高优先级节内（该节自身超限时按条截断），
 // 所以不写"低优先级"，只报条数——报不准的限定词比没有限定词更误导。
-const ctxTruncMarkerFmt = "\n- %s: 摘要超过 %d 字符上限，省略了 %d 条条目"
+const (
+	ctxTruncMarkerFmt  = "\n- %s: 摘要超过 %d 字符上限，省略了 %d 条条目"
+	ctxTruncPartialFmt = "\n- %s: 摘要超过 %d 字符上限，内容被截断"
+	ctxTruncBothFmt    = "\n- %s: 摘要超过 %d 字符上限，省略了 %d 条条目且末条被截断"
+)
+
+// ctxTruncMarker 按"省了整条 / 只腰斩了内容 / 两者都有"给出准确措辞。
+func (st IssueContextState) ctxTruncMarker(limit, omitted int, partial bool) string {
+	switch {
+	case omitted > 0 && partial:
+		return fmt.Sprintf(ctxTruncBothFmt, ctxTruncMark, limit, omitted)
+	case omitted > 0:
+		return fmt.Sprintf(ctxTruncMarkerFmt, ctxTruncMark, limit, omitted)
+	default:
+		return fmt.Sprintf(ctxTruncPartialFmt, ctxTruncMark, limit)
+	}
+}
 
 func (st IssueContextState) summaryBlocks() []ctxBlock {
 	return []ctxBlock{
@@ -765,7 +865,11 @@ func ctxQuestionLines(items []ContextQuestion) []string {
 		q := items[i]
 		line := fmt.Sprintf("  1. [%s] %s", q.Status, q.Question)
 		if q.Answer != "" {
-			line += " -> 人已答复: " + q.Answer
+			tag := "人已答复"
+			if q.AnswerSource == "comment" {
+				tag = "人已答复（按评论收录，未必逐条对过问题）"
+			}
+			line += " -> " + tag + ": " + q.Answer
 		}
 		out = append(out, line)
 	}
@@ -850,18 +954,31 @@ func canonicalContext(st *IssueContextState) {
 	if len(st.OpenQuestions) == 0 {
 		st.OpenQuestions = nil
 	}
-	for i := range st.Rework {
-		if len(st.Rework[i].Requirements) == 0 {
-			st.Rework[i].Requirements = nil
+	// 嵌套的 requirements 也要归一，但 st 是调用方传进来的值拷贝、底层数组是共享的：
+	// 直接 st.Rework[i].Requirements = nil 会写穿调用方的切片（sameContext 之后还要把
+	// 这份 state 当结果返回）。先按值复制一层 Rework 再改。
+	if len(st.Rework) > 0 {
+		rw := make([]ContextRework, len(st.Rework))
+		copy(rw, st.Rework)
+		for i := range rw {
+			if len(rw[i].Requirements) == 0 {
+				rw[i].Requirements = nil
+			}
 		}
+		st.Rework = rw
 	}
+}
+
+// marshalContext 只做归一与序列化，不判上限——给调用方留一个"先看多大"的入口。
+func marshalContext(st IssueContextState) ([]byte, error) {
+	st.SchemaVersion = ContextSchemaVersion
+	canonicalContext(&st)
+	return json.Marshal(st)
 }
 
 // stateJSON 序列化状态（键序由 encoding/json 按结构体字段顺序给出，稳定可断言）。
 func stateJSON(st IssueContextState) ([]byte, error) {
-	st.SchemaVersion = ContextSchemaVersion
-	canonicalContext(&st)
-	raw, err := json.Marshal(st)
+	raw, err := marshalContext(st)
 	if err != nil {
 		return nil, err
 	}
@@ -882,4 +999,51 @@ func sameContext(a, b IssueContextState) bool {
 		return false
 	}
 	return bytes.Equal(ja, jb)
+}
+
+// ctxServerOnlySources 是只有服务端流程能打的来源标签：decision 的 override/merge 表示
+// "这是人工旁路/合入流程记下的事实"，rework 的 review/evidence 表示"这是评审打回或证据
+// 核验失败产生的返工"。成员当然可以自己写一条决策，但把自己的文字标成服务端来源，就会在
+// 摘要里被渲染成 [override]/[review] 这类服务端标签，下一轮 harness 按权威事实遵守。
+var ctxServerOnlySources = map[string]bool{
+	"override": true, "merge": true, "review": true, "evidence": true,
+}
+
+// validatePatchProvenance 只在 user PATCH 路径上跑：新出现的"服务端来源"条目一律拒绝，
+// 但允许原样保留（echo）存量里已有的那几条——GET 回来再 PATCH 回去是正常用法，
+// 不能因为条目带 review 就把整个请求打回去。
+func validatePatchProvenance(cur, next IssueContextState) error {
+	for _, d := range next.Decisions {
+		if !ctxServerOnlySources[d.Source] {
+			continue
+		}
+		found := false
+		for _, old := range cur.Decisions {
+			if old.Source == d.Source && old.Text == d.Text {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return errInvalid("server_controlled_source",
+				fmt.Sprintf("decisions 里 source=%s 只能由服务端流程写入，请改用 manual", d.Source))
+		}
+	}
+	for _, rw := range next.Rework {
+		if !ctxServerOnlySources[rw.Source] {
+			continue
+		}
+		found := false
+		for _, old := range cur.Rework {
+			if old.Source == rw.Source && old.Reason == rw.Reason && old.RunID == rw.RunID {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return errInvalid("server_controlled_source",
+				fmt.Sprintf("rework 里 source=%s 只能由服务端流程写入，请改用 manual", rw.Source))
+		}
+	}
+	return nil
 }

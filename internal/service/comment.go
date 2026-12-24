@@ -115,7 +115,7 @@ func (s *Service) CreateComment(ctx context.Context, sub authz.Subject, in Creat
 		// MISON-22：人回一条不是 inquire 的评论，就当作对上一条待确认项的答复
 		// （inquire 之后人的回复通常就是普通评论）。没有待确认项时不写不审计。
 		if sub.ActorType == string(domain.ActorUser) && intent != string(domain.IntentInquire) {
-			if err := s.answerOpenQuestionTx(ctx, tx, q, wsID, sub, cm.IssueID, "", cm.Content); err != nil {
+			if err := s.answerOpenQuestionTx(ctx, tx, q, wsID, sub, cm.IssueID, "", cm.Content, "comment"); err != nil {
 				return err
 			}
 		}

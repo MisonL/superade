@@ -6,6 +6,10 @@
 --   - state 只接受服务层 allowlist 的结构化字段；库侧钉住"必须是 JSON 对象"，
 --     防止绕过服务层塞进整段自由文本。
 -- 编号按 MISON-5 分工表预留（0007 归 MISON-18），此处不顺延。
+-- 存量：0001 之后没有任何代码写过这张表（db/queries 里无引用），所以这些约束不会在既有
+-- 数据上校验失败，本迁移不带回填。open_questions.id 唯一性等服务层新加的口径同样不回填：
+-- 收紧前没有已发布版本产生过违反它的数据（本迁移与该校验同批落地），若将来在已发布
+-- 分支上再收紧，必须另带回滚安全的去重步骤。
 
 ALTER TABLE issue_context ADD COLUMN updated_by_type TEXT;
 ALTER TABLE issue_context ADD COLUMN updated_by TEXT;

@@ -110,3 +110,18 @@ func TestWorkspaceCreateForAnyUser(t *testing.T) {
 	mustAllow(t, g, s, Action{Verb: VerbWorkspaceCreate, ObjectType: "workspace"})
 	mustDeny(t, g, agentSub(), Action{Verb: VerbWorkspaceCreate, ObjectType: "workspace", WorkspaceID: "ws1"})
 }
+
+// MISON-22（Must#13）：上下文写入只放人类 actor，且 readonly 不可写。
+// 这条必须在 Gate 层被单测钉住——服务层也有一道 actor 断言且返回同样的 403，
+// 只测服务层的话，删掉这里的 actorsFor 条目不会有任何测试变红。
+func TestContextWriteGate(t *testing.T) {
+	g := RBAC{}
+	for _, role := range []string{"owner", "admin", "member"} {
+		mustAllow(t, g, userSub(role), act(VerbContextWrite))
+	}
+	mustDeny(t, g, userSub("readonly"), act(VerbContextWrite))
+	// agent token 一律不可写，哪怕它角色与成员相同。
+	mustDeny(t, g, agentSub(), act(VerbContextWrite))
+	// 读仍然随 issue 可读性走（用 VerbRead，不新增只读 verb）。
+	mustAllow(t, g, agentSub(), act(VerbRead))
+}

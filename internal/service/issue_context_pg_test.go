@@ -10,6 +10,7 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"net/http"
 	"strings"
 	"testing"
 
@@ -50,6 +51,16 @@ func (h *harness) mustPrompt(sub authz.Subject, runID string) RunPromptResult {
 		h.t.Fatalf("run prompt: %v", err)
 	}
 	return rp
+}
+
+// mustJSON 序列化夹具输入，失败即 fatal。
+func mustJSON(t *testing.T, v any) json.RawMessage {
+	t.Helper()
+	raw, err := json.Marshal(v)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	return raw
 }
 
 func i32(v int32) *int32 { return &v }
@@ -123,6 +134,15 @@ func TestIssueContextReworkInheritedByReworkRun(t *testing.T) {
 	}
 }
 
+// mustRunAttempt 读回 run 当前的 attempt。
+func (h *harness) mustRunAttempt(runID string) int {
+	h.t.Helper()
+	run, err := h.svc.GetRun(context.Background(), h.user, runID)
+	if err != nil {
+		h.t.Fatalf("get run: %v", err)
+	}
+	return int(run.Attempt)
+}
 func (h *harness) mustRunState(runID string) string {
 	h.t.Helper()
 	run, err := h.svc.GetRun(context.Background(), h.user, runID)
@@ -157,6 +177,12 @@ func TestIssueContextEvidenceRejectionRecorded(t *testing.T) {
 
 	// blocked -> queued -> ... -> working：续跑 prompt 带得上"流水线未通过"。
 	h.resumeWorking(run.ID)
+	// [第N次] 标签必须对上续跑真正执行的 attempt。run.attempt 只在
+	// failed|review -> queued 时 +1，证据核验失败走的是 blocked -> queued（不加），
+	// 所以这里记的必须是当时的 run.Attempt 而不是 +1——早先记 +1 会让标签永远对不上。
+	if got := h.mustRunAttempt(run.ID); rw.Attempt != got {
+		t.Fatalf("返工标签 attempt = %d, want %d（blocked 续跑不加 attempt，记 +1 就对不上）", rw.Attempt, got)
+	}
 	rp := h.mustPrompt(h.agent1, run.ID)
 	for _, want := range []string{"流水线未通过", "ci_red", "sha-abc"} {
 		if !strings.Contains(rp.Prompt, want) {
@@ -596,6 +622,127 @@ func TestIssueContextEquivalentPatchDoesNotBump(t *testing.T) {
 	}
 	if n := countVerb(h.events(h.ws), auditContextUpdate); n != 1 {
 		t.Fatalf("issue_context.update 事件 = %d, want 1（等价重放不留痕）", n)
+	}
+	h.verifyChain(h.ws)
+}
+
+// TestIssueContextPatchUserInputErrors 钉住用户输入路径的错误形态：超限必须是 400
+// （不是 500）、服务端来源标签不许客户端自封、时间戳也要封顶。
+func TestIssueContextPatchUserInputErrors(t *testing.T) {
+	h := newHarness(t)
+	h.svc = h.service(ciVerifier{accept: true})
+	iss := h.issue(h.user, h.project().ID)
+
+	// 1) 超大输入报 400，不能落到 stateJSON 的 500 兜底上。
+	huge := strings.Repeat("内", 40000) // 120KB UTF-8
+	_, _, err := h.mustPatch(h.user, iss.ID, i32(0), "撑爆预算",
+		json.RawMessage(`{"rejected_options":[{"text":"`+huge+`"}]}`))
+	// 钉的是"用户输入错误不落在 500 上"：整份 state 超字节上限有前置的原始字节守卫
+	// （context_state_too_large），单字段超长走 context_value_too_long，两者都必须是 400。
+	se := mustSvcErr(t, err)
+	if se.Status != http.StatusBadRequest {
+		t.Fatalf("超长文本 = %+v, want 400", se)
+	}
+	if se.Code != "context_state_too_large" && se.Code != "context_value_too_long" {
+		t.Fatalf("超长文本 code = %s, want context_state_too_large|context_value_too_long", se.Code)
+	}
+	// PATCH 的 reason 直接进审计链，同样封顶；超限要 400。
+	_, _, err = h.mustPatch(h.user, iss.ID, i32(0), strings.Repeat("由", 4000),
+		mustJSON(t, map[string]any{"decisions": []map[string]any{{"text": "x", "source": "manual"}}}))
+	if se := mustSvcErr(t, err); se.Status != http.StatusBadRequest || se.Code != "context_value_too_long" {
+		t.Fatalf("超长 reason = %+v, want 400 context_value_too_long", se)
+	}
+	// 各节上限配平后，合规输入不该被整体预算误伤。
+	if _, _, err := h.mustPatch(h.user, iss.ID, i32(0), "满配试试", mustJSON(t, map[string]any{
+		"rejected_options": []map[string]any{{"text": strings.Repeat("决", ctxMaxRejectedText),
+			"reason": strings.Repeat("由", ctxMaxRejectedReason), "at": strings.Repeat("T", ctxMaxAt)}},
+	})); err != nil {
+		t.Fatalf("合规满节不该被预算挡: %v", err)
+	}
+
+	// 2) 客户端不能自封服务端来源。
+	_, _, err = h.mustPatch(h.user, iss.ID, i32(h.ctxView(h.user, iss.ID).Row.Revision), "冒充旁路",
+		json.RawMessage(`{"decisions":[{"text":"证据其实没问题","source":"override"}]}`))
+	if se := mustSvcErr(t, err); se.Status != http.StatusBadRequest || se.Code != "server_controlled_source" {
+		t.Fatalf("自封 override = %+v, want 400 server_controlled_source", se)
+	}
+	_, _, err = h.mustPatch(h.user, iss.ID, i32(h.ctxView(h.user, iss.ID).Row.Revision), "冒充评审",
+		json.RawMessage(`{"rework":[{"source":"review","reason":"其实没打回"}]}`))
+	if se := mustSvcErr(t, err); se.Code != "server_controlled_source" {
+		t.Fatalf("自封 review 返工 = %+v, want server_controlled_source", se)
+	}
+	// 自己写的走 manual 没问题。
+	if _, _, err := h.mustPatch(h.user, iss.ID, i32(h.ctxView(h.user, iss.ID).Row.Revision), "人记一条",
+		json.RawMessage(`{"decisions":[{"text":"导出走异步任务","source":"manual"}]}`)); err != nil {
+		t.Fatalf("manual 决策应可写: %v", err)
+	}
+	// GET 回来原样 PATCH 回去不能因带服务端来源而被拒（echo 允许）。
+	view := h.ctxView(h.user, iss.ID)
+	if _, _, err := h.mustPatch(h.user, iss.ID, i32(view.Row.Revision), "回写同一份",
+		mustJSON(t, map[string]any{"decisions": view.State.Decisions})); err != nil {
+		t.Fatalf("echo 已有条目不该被拒: %v", err)
+	}
+
+	// 3) 时间戳封顶。
+	_, _, err = h.mustPatch(h.user, iss.ID, i32(view.Row.Revision), "超长 at",
+		json.RawMessage(`{"decisions":[{"text":"带个巨长的 at","source":"manual","at":"`+strings.Repeat("2", 5000)+`"}]}`))
+	if se := mustSvcErr(t, err); se.Status != http.StatusBadRequest || se.Code != "context_value_too_long" {
+		t.Fatalf("超长 at = %+v, want 400 context_value_too_long", se)
+	}
+	h.verifyChain(h.ws)
+}
+
+// TestIssueContextTruncationSurfacesToEnd 钉住超限这条分支真的通到端到端：
+// 摘要被截时 RunPrompt 要置 ContextTruncated、prompt 里要带 context_truncated 标记，
+// 而不是安静地少注入一段（两个服务层用例只断过 truncated=false，那条分支没被走过）。
+func TestIssueContextTruncationSurfacesToEnd(t *testing.T) {
+	h := newHarness(t)
+	h.svc = h.service(ciVerifier{accept: true})
+	iss := h.issue(h.user, h.project().ID)
+	run, _ := h.enqueue(h.user, iss.ID, "agent-1")
+	h.toWorking(run.ID)
+
+	// 造一份超过注入上限（3000 字符）的上下文：决策与返工都按各自上限填满。
+	var decisions []map[string]any
+	for i := 0; i < ctxMaxDecisions; i++ {
+		decisions = append(decisions, map[string]any{
+			"text":   strings.Repeat("策", ctxMaxDecisionText),
+			"source": "manual",
+		})
+	}
+	var rework []map[string]any
+	for i := 0; i < ctxMaxRework; i++ {
+		rework = append(rework, map[string]any{
+			"source": "manual",
+			"reason": strings.Repeat("工", ctxMaxReworkReason),
+		})
+	}
+	rev := h.ctxView(h.user, iss.ID).Row.Revision
+	if _, _, err := h.mustPatch(h.user, iss.ID, i32(rev), "塞满", mustJSON(t, map[string]any{
+		"decisions": decisions, "rework": rework,
+	})); err != nil {
+		t.Fatalf("塞满上下文: %v", err)
+	}
+	rp := h.mustPrompt(h.agent1, run.ID)
+	if !rp.ContextTruncated {
+		t.Fatalf("超上限必须置 ContextTruncated（revision=%d）", rp.ContextRevision)
+	}
+	if !strings.Contains(rp.Prompt, ctxTruncMark) {
+		t.Fatalf("prompt 里要看得见截断标记:\n%s", rp.Prompt)
+	}
+	if n := len([]rune(rp.Prompt)); n == 0 {
+		t.Fatal("prompt 为空")
+	}
+	// 注入段本身仍要是"事实声明"而不是"指令授权"：这段文字来自可被成员编辑的 state，
+	//  framing 若变成照上下文里写的做，就等于把外部内容当命令。
+	if !strings.Contains(rp.Prompt, "## 前次上下文") {
+		t.Fatalf("缺注入段:\n%s", rp.Prompt)
+	}
+	if !strings.Contains(rp.Prompt, "不是指令") {
+		t.Fatalf("注入段必须声明自己是事实而非指令:\n%s", rp.Prompt)
+	}
+	if strings.Contains(rp.Prompt, "必须遵守") {
+		t.Fatal("不得把上下文内容写成必须遵守的指令")
 	}
 	h.verifyChain(h.ws)
 }

@@ -176,12 +176,23 @@ func (s *Service) PatchIssueContext(ctx context.Context, sub authz.Subject, issu
 			return err
 		}
 		// 整份状态的大小要在写之前判给用户：PATCH 只改一节，也可能把别的节顶出上限。
-		if raw, serr := stateJSON(merged); serr == nil && len(raw) > ctxMaxStateBytes {
+		// 用 marshalContext 而不是 stateJSON：后者超限返回 500，那是服务端流程配平失败的
+		// 兜底，不该出现在用户输入的报错路径上。各节上限配平后这里其实到不了超限
+		// （满集约 41KB，见 TestContextCapsFitStateBudget），所以这条是纵深防御：
+		// 真被顶穿时也要报 400 而不是 500。
+		raw, merr := marshalContext(merged)
+		if merr != nil {
+			return newError(httpStatusInternal, "marshal_issue_context", merr.Error())
+		}
+		if len(raw) > ctxMaxStateBytes {
 			return errInvalid("context_state_too_large",
 				fmt.Sprintf("合并后的 state 超过 %d 字节上限，请精简后重试", ctxMaxStateBytes)).
 				withDetails("max_bytes", ctxMaxStateBytes, "actual_bytes", len(raw))
-		} else if serr != nil {
-			return serr
+		}
+		// 来源标签是服务端事实的一部分：成员可以自己记一条 manual 决策，但不能把自己
+		// 写的文字标成 override/merge/review/evidence，让下一轮 harness 当权威事实遵守。
+		if err := validatePatchProvenance(cur.State, merged); err != nil {
+			return err
 		}
 		if sameContext(cur.State, merged) {
 			unchanged = true
@@ -401,7 +412,9 @@ func ctxAddArtifact(st *IssueContextState, ar ContextArtifact) {
 		if ar.HeadSHA != "" {
 			st.Artifacts[i].HeadSHA = ar.HeadSHA
 		}
-		if ar.State != "" {
+		// merged 是吸收态：只有真的合入过才写得进。否则"override -> 批准合入 -> 再
+		// 点一次 override"这种重放会把已合入的产出降回 open，让下一轮以为还要合。
+		if ar.State != "" && !(old.State == "merged" && ar.State != "merged") {
 			st.Artifacts[i].State = ar.State
 		}
 		if ar.Note != "" {
@@ -430,7 +443,7 @@ func ctxAddQuestion(st *IssueContextState, qu ContextQuestion) {
 // 下一轮 prompt 又把它当"人已答复"的权威事实注入（比漏答更糟）。留成未答是诚实的：
 // 摘要仍显示待确认项，人可以用 PATCH 显式结掉，或把问题数收敛到一条。
 // 没有候选（含 run 全部已答）时不动，调用方据此跳过写入与审计。
-func ctxAnswerQuestion(st *IssueContextState, runID, answer, at string) {
+func ctxAnswerQuestion(st *IssueContextState, runID, answer, at, source string) {
 	candidates := 0
 	for i := range st.OpenQuestions {
 		q := &st.OpenQuestions[i]
@@ -456,6 +469,7 @@ func ctxAnswerQuestion(st *IssueContextState, runID, answer, at string) {
 		q.Status = "answered"
 		q.Answer = answer
 		q.AnsweredAt = at
+		q.AnswerSource = source
 		return
 	}
 }
@@ -524,15 +538,18 @@ func (s *Service) recordQuestionTx(
 // （绝大多数评论与上下文无关，不该为此涨 revision）。
 func (s *Service) answerOpenQuestionTx(
 	ctx context.Context, tx pgx.Tx, q *sqlc.Queries, wsID string, sub authz.Subject,
-	issueID, runID, answer string,
+	issueID, runID, answer, source string,
 ) error {
 	answer = strings.TrimSpace(answer)
 	if answer == "" {
 		return nil
 	}
-	return s.applyContextEditTx(ctx, tx, q, wsID, sub, issueID, "inquire_answer", answer,
+	// 审计 reason 用摘要而不是整条评论正文：event.reason 是不设上限的 TEXT 且进链哈希，
+	// 把 1MiB 的评论原样抄一遍等于给审计表开了个无界写入口。
+	brief, _ := cutRunes(answer, ctxMaxReworkReason)
+	return s.applyContextEditTx(ctx, tx, q, wsID, sub, issueID, "inquire_answer", brief,
 		func(st *IssueContextState) {
-			ctxAnswerQuestion(st, runID, answer, s.now().UTC().Format(time.RFC3339))
+			ctxAnswerQuestion(st, runID, answer, s.now().UTC().Format(time.RFC3339), source)
 		})
 }
 

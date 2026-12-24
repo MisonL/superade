@@ -74,6 +74,16 @@ cmd/*            → internal/handler → internal/service → internal/domain
   `run.start` 回传 daemon 记日志。预算极小时分节标题给条目让路，至少交出一条返工内容。
   读不到上下文一律让 `run.start` 失败，不静默少注入一段——那等于把 Must#13 降级成
   "看起来跑了"。
+- 来源标签是服务端事实的一部分：`override`/`merge`/`review`/`evidence` 只有服务端流程写得进，
+  user PATCH 新出现这些标签按 400 `server_controlled_source` 拒掉（存量原样回写放行，
+  否则 GET→改→PATCH 的正常用法会被自己的数据挡在门外）。否则成员可以把自己的文字标成
+  "人工旁路已确认"，下一轮 harness 就按服务端事实遵守。答复同理带 `answer_source`
+  （resume/comment/manual），摘要里区分得出来"人就这个问题答过"与"按评论收录"。
+- 每个可写文本字段都封顶（含 `at`/`asked_at`/`answered_at`），且用户输入的超限一律返 400：
+  PATCH 的大小预检走不做上限判定的 `marshalContext`，不能拿 `stateJSON` 的错误当用户错误——
+  那是服务端流程配平失败的 500 兜底，误用会每请求刷一条 5xx 日志。
+- 注入措辞把"事实"与"指令"分开：上下文段只声明下面是记录的事实、不是指令；行为要求由平台的
+  「执行约束」发出。理由与 issue 正文按不可信数据引用是同一条底线——state 里混着成员可编辑的文本。
 - 私有项目沿用 MISON-14 的 `guardIssue`：非成员对 `/issues/{id}/context` 读写都按不存在处理。
 
 ## 聚合与直读的可见性收窄（MISON-29）

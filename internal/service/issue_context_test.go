@@ -131,9 +131,12 @@ func TestContextPureMutatorsIdempotent(t *testing.T) {
 	if len(st.OpenQuestions) != 1 {
 		t.Fatalf("重复问题应幂等: %+v", st.OpenQuestions)
 	}
-	ctxAnswerQuestion(&st, "", "按分位", "2026-12-24T00:00:00Z")
+	ctxAnswerQuestion(&st, "", "按分位", "2026-12-24T00:00:00Z", "comment")
 	if st.OpenQuestions[0].Status != "answered" || st.OpenQuestions[0].Answer != "按分位" {
 		t.Fatalf("答复没落: %+v", st.OpenQuestions)
+	}
+	if st.OpenQuestions[0].AnswerSource != "comment" {
+		t.Fatalf("答复来源没记下: %+v", st.OpenQuestions[0])
 	}
 	ctxAddDecision(&st, ContextDecision{Text: "已确认", Source: "manual"})
 	ctxAddDecision(&st, ContextDecision{Text: "已确认", Source: "manual"})
@@ -242,13 +245,16 @@ func TestContextCanonicalizesEmptySections(t *testing.T) {
 // 同一件产出再记一次（只有时间戳不同）不得改动 state，否则等价重放会涨 revision。
 func TestContextArtifactReplayKeepsFirstTimestamp(t *testing.T) {
 	var st IssueContextState
-	base := ContextArtifact{Kind: "commit", HeadSHA: "sha-1", State: "verified", RunID: "run-1", At: "2026-12-24T00:00:00Z"}
+	base := ContextArtifact{Kind: "commit", HeadSHA: "sha-1", State: "updated", RunID: "run-1", At: "2026-12-24T00:00:00Z"}
 	ctxAddArtifact(&st, base)
+	if err := validateContextState(&st); err != nil {
+		t.Fatalf("夹具必须过生产校验（枚举/上限）: %v", err)
+	}
 	before, err := stateJSON(st)
 	if err != nil {
 		t.Fatal(err)
 	}
-	ctxAddArtifact(&st, ContextArtifact{Kind: "commit", HeadSHA: "sha-1", State: "verified", RunID: "run-1", At: "2026-12-25T09:00:00Z"})
+	ctxAddArtifact(&st, ContextArtifact{Kind: "commit", HeadSHA: "sha-1", State: "updated", RunID: "run-1", At: "2026-12-25T09:00:00Z"})
 	after, err := stateJSON(st)
 	if err != nil {
 		t.Fatal(err)
@@ -275,7 +281,7 @@ func TestContextAnswerRequiresSoleOpenQuestion(t *testing.T) {
 	st := newContextState()
 	ctxAddQuestion(&st, ContextQuestion{ID: "q1", Question: "按元还是分？", RunID: "run-1", Status: "open"})
 	ctxAddQuestion(&st, ContextQuestion{ID: "q2", Question: "要不要跨年？", RunID: "run-1", Status: "open"})
-	ctxAnswerQuestion(&st, "run-1", "按分位", "2026-12-24T00:00:00Z")
+	ctxAnswerQuestion(&st, "run-1", "按分位", "2026-12-24T00:00:00Z", "comment")
 	for _, q := range st.OpenQuestions {
 		if q.Status != "open" {
 			t.Fatalf("两条待确认时不许猜答复对象: %+v", st.OpenQuestions)
@@ -284,13 +290,13 @@ func TestContextAnswerRequiresSoleOpenQuestion(t *testing.T) {
 	// 收敛到一条后才落答案。
 	st.OpenQuestions[1].Status = "answered"
 	st.OpenQuestions[1].Answer = "不要"
-	ctxAnswerQuestion(&st, "run-1", "按分位", "2026-12-24T00:01:00Z")
+	ctxAnswerQuestion(&st, "run-1", "按分位", "2026-12-24T00:01:00Z", "comment")
 	if st.OpenQuestions[0].Status != "answered" || st.OpenQuestions[0].Answer != "按分位" {
 		t.Fatalf("只剩一条时应落答案: %+v", st.OpenQuestions)
 	}
 	// 全已答时不动（调用方据此跳过写入与审计）。
 	before := st
-	ctxAnswerQuestion(&st, "run-1", "再说一遍", "2026-12-24T00:02:00Z")
+	ctxAnswerQuestion(&st, "run-1", "再说一遍", "2026-12-24T00:02:00Z", "comment")
 	if !sameContext(before, st) {
 		t.Fatal("没有待确认项时不该改动状态")
 	}
@@ -351,5 +357,114 @@ func TestContextSummaryRespectsLimit(t *testing.T) {
 	if !strings.Contains(out, fmt.Sprintf("省略了 %d 条", ctxMaxDecisions)) &&
 		!strings.Contains(out, fmt.Sprintf("省略了 %d 条", ctxMaxDecisions-1)) {
 		t.Fatalf("省略条数不对（应接近 %d）:\n%s", ctxMaxDecisions, out)
+	}
+}
+
+// TestContextCanonicalizeDoesNotMutateCaller 钉住归一化的纯度：stateJSON 收的是值拷贝，
+// 但底层数组与调用方共享，归一嵌套 requirements 时若就地写，会把调用方还在用的 state
+// 改掉（PATCH 无变化分支正是把这份 state 原样返回给客户端的）。
+func TestContextCanonicalizeDoesNotMutateCaller(t *testing.T) {
+	empty := []string{}
+	st := IssueContextState{Rework: []ContextRework{{Source: "review", Reason: "r", Requirements: empty}}}
+	if _, err := stateJSON(st); err != nil {
+		t.Fatal(err)
+	}
+	if st.Rework[0].Requirements == nil {
+		t.Fatal("stateJSON 不该写穿调用方的 state")
+	}
+	if len(st.Rework[0].Requirements) != 0 {
+		t.Fatalf("原值不该被改: %+v", st.Rework[0].Requirements)
+	}
+	// 归一化本身要生效：空 requirements 与不带 requirements 序列化一致。
+	other := IssueContextState{Rework: []ContextRework{{Source: "review", Reason: "r"}}}
+	if !sameContext(st, other) {
+		t.Fatal("空 requirements 与缺省必须等价")
+	}
+}
+
+// TestContextSummaryTinyLimitStillAnnounces 钉住"绝不静默丢"：预算小到连一条内容都放不下时，
+// 返回的不能是空串——那与"这个 issue 没有上下文"在 prompt 里长得一样。
+func TestContextSummaryTinyLimitStillAnnounces(t *testing.T) {
+	var st IssueContextState
+	ctxAddRework(&st, ContextRework{Source: "review", Reason: "口径不对，金额没对平", RunID: "run-1"})
+	for _, limit := range []int{1, 3, 8, 20, 40} {
+		out, truncated := st.Summary(limit)
+		if out == "" {
+			t.Fatalf("limit=%d 时不该返回空摘要（与无上下文不可分）", limit)
+		}
+		if !truncated {
+			t.Fatalf("limit=%d 必须报截断:\n%s", limit, out)
+		}
+		if n := len([]rune(out)); n > limit {
+			t.Fatalf("limit=%d 超上限: %d", limit, n)
+		}
+		// 注入侧靠 digest != "" 与 truncated 决定"带上下文段 + 打标记 + 通知 daemon"，
+		// 所以这两个成立就够；标记文本本身长 17 字符以上，limit=1 时不可能塞得下。
+	}
+	// 预算够放标记时，退化输出必须带 context_truncated 字样。
+	out, truncated := st.Summary(60)
+	if !truncated || !strings.Contains(out, ctxTruncMark) {
+		t.Fatalf("limit=60 应带标记:\n%s", out)
+	}
+	// 真空状态仍然返回空且不算截断（注入方据此不写上下文段）。
+	if out, truncated := (IssueContextState{}).Summary(20); out != "" || truncated {
+		t.Fatalf("无上下文应返回空: %q truncated=%v", out, truncated)
+	}
+}
+
+// TestContextMergedArtifactIsAbsorbing 钉住 merged 是吸收态：重放旁路写入不该把已合入的
+// 产出降回 open（那会让下一轮以为还要再合一次）。
+func TestContextMergedArtifactIsAbsorbing(t *testing.T) {
+	var st IssueContextState
+	ctxAddArtifact(&st, ContextArtifact{Kind: "commit", HeadSHA: "sha-1", State: "merged", RunID: "run-1", At: "2026-12-24T00:00:00Z"})
+	before, err := stateJSON(st)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctxAddArtifact(&st, ContextArtifact{Kind: "commit", HeadSHA: "sha-1", State: "open", RunID: "run-1", At: "2026-12-25T00:00:00Z"})
+	after, err := stateJSON(st)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(before) != string(after) || st.Artifacts[0].State != "merged" {
+		t.Fatalf("merged 不该被降级: %+v", st.Artifacts)
+	}
+	// 真变成 merged 仍要写进去。
+	ctxAddArtifact(&st, ContextArtifact{Kind: "pr", Number: 3, HeadSHA: "sha-1", State: "open", RunID: "run-1"})
+	ctxAddArtifact(&st, ContextArtifact{Kind: "pr", Number: 3, HeadSHA: "sha-1", State: "merged", RunID: "run-1"})
+	if st.Artifacts[1].State != "merged" {
+		t.Fatalf("open -> merged 必须生效: %+v", st.Artifacts[1])
+	}
+}
+
+// TestContextQuestionIDTrimmedCollision 钉住 "q1" 与 "q1 " 是同一个句柄。
+func TestContextQuestionIDTrimmedCollision(t *testing.T) {
+	st := newContextState()
+	st.OpenQuestions = []ContextQuestion{
+		{ID: "q1", Question: "A?", Status: "open"},
+		{ID: " q1 ", Question: "B?", Status: "open"},
+	}
+	if err := validateContextState(&st); err == nil {
+		t.Fatal("去空格后同名的 id 必须判重复")
+	} else if !strings.Contains(err.Error(), "重复") {
+		t.Fatalf("报错口径不对: %v", err)
+	}
+	// 顺带钉住 id 会被就地 trim（与其他文本字段同一口径）。
+	st2 := newContextState()
+	// answer_source 也在必定枚举之内（摘要靠它区分"人答的"与"按评论收录的"）。
+	stBad := newContextState()
+	stBad.OpenQuestions = []ContextQuestion{{ID: "q1", Question: "A?", Status: "answered",
+		Answer: "B", AnswerSource: "whichever"}}
+	if err := validateContextState(&stBad); err == nil {
+		t.Fatal("坏 answer_source 必须 400")
+	} else if !strings.Contains(err.Error(), "answer_source") {
+		t.Fatalf("报错口径不对: %v", err)
+	}
+	st2.OpenQuestions = []ContextQuestion{{ID: " q9 ", Question: "A?", Status: "open"}}
+	if err := validateContextState(&st2); err != nil {
+		t.Fatalf("合法输入不该报错: %v", err)
+	}
+	if st2.OpenQuestions[0].ID != "q9" {
+		t.Fatalf("id 未归一: %q", st2.OpenQuestions[0].ID)
 	}
 }

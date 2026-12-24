@@ -11,7 +11,11 @@
 - **issue_context 结构化状态与 run 注入摘要**（MISON-22，P1a Must#13 回填）：
   `GET|PATCH /api/v1/issues/{id}/context` 首次接线 0001 建好但零引用的 `issue_context` 表。
   `state` 是版本化 schema（`v=1`）加字段 allowlist——已确认决策 / 验收标准判定 / 被打回原因与要求 /
-  已产出（PR 与 head_sha）/ 被否决方案 / 待确认项，未知字段与整段自由文本一律 400。
+  已产出（PR 与 head_sha）/ 被否决方案 / 待确认项（带 `answer_source` 记答复是续跑给的、
+  评论收录的还是人自己写的），未知字段与整段自由文本一律 400。每个可写文本字段都封顶
+  （含 `at`/`asked_at`/`answered_at`），用户输入造成的超限一律 400，不落 500。
+  `override`/`merge`/`review`/`evidence` 这些来源标签只有服务端流程写得进，成员 PATCH 用自己的话
+  记决策时必须是 `manual`（存量的原样回写不受限）。
   PATCH 必带 `expected_revision`（乐观并发，冲突 `409 revision_conflict` 并回当前 revision）
   与 `reason`；`revision` 单调递增，等价重放不涨版本、不留痕（空节与未传按同一份内容归一）。
   写入方只有 user 与服务端流程：评审打回、证据核验失败（`missing_evidence`/`evidence_unverified`）、

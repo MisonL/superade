@@ -114,6 +114,15 @@ func TestMison22IssueContextHTTP(t *testing.T) {
 		"state": map[string]any{"decisions": []map[string]any{{"text": "agent 写的决策"}}},
 	})
 	f.mustStatus(r, http.StatusForbidden)
+	// 断到具体 code 才钉得住是哪一层挡的。HTTP 上先撞的是 Gate 的
+	// authz.VerbContextWrite（actorsFor 只放 user），所以 code 是 forbidden 且原因串里
+	// 带 issue_context.write；若那条 actorsFor 被删，actorsForDefault 会退回放行 agent，
+	// 这请求就会走到服务层、拿到 actor_not_allowed —— 两条 code 不一样，本断言会红。
+	// 服务层那道的正身由 internal/service 的用例钉（直接调服务，绕过中间件）。
+	if r.Err == nil || r.Err.Code != "forbidden" ||
+		!strings.Contains(r.Err.Message, "issue_context.write") {
+		t.Fatalf("agent 写上下文应被 Gate 的 VerbContextWrite 挡下，得到 %+v", r.Err)
+	}
 
 	// 跨 workspace：Require 把不属于本空间的 token 挡在门外（403），
 	// 服务层再用作用域过滤把跨空间读与写都按不存在处理（见服务层用例）。
@@ -233,27 +242,31 @@ func TestMison22ReworkPromptAcrossRealDaemon(t *testing.T) {
 	defer cancel()
 	go func() { _ = client.Run(ctx) }()
 
-	// pollRunState 轮询到某 run 进入期望状态（顺带记录状态轨迹，失败时可定位）。
-	var seen []string
-	pollRunState := func(runID, want string) sqlc.Run {
+	// waitRunStates 轮询到某 run 进入 wants 里的任一状态。
+	// 两点是踩过的：一是轨迹必须按 run 分开记，共用一份会把两个 run 的历史串成一条
+	// （排查时看着像同一个 run 反复返工）；二是只能等稳定态——claimed/preparing 这类
+	// 中间态在 CI runner 上能在两次 50ms 采样之间就走完，等它会把时序抖动变成假失败。
+	traces := map[string][]string{}
+	waitRunStates := func(runID string, wants ...string) sqlc.Run {
 		t.Helper()
-		deadline := time.Now().Add(40 * time.Second)
-		var row sqlc.Run
+		deadline := time.Now().Add(60 * time.Second)
 		for time.Now().Before(deadline) {
 			got, err := f.q.GetRun(context.Background(), sqlcGetRunParams(wsID, runID))
 			if err == nil {
-				mark := got.State
-				if len(seen) == 0 || seen[len(seen)-1] != mark {
-					seen = append(seen, mark)
+				tr := traces[runID]
+				if len(tr) == 0 || tr[len(tr)-1] != got.State {
+					traces[runID] = append(tr, got.State)
 				}
-				if mark == want {
-					return got
+				for _, w := range wants {
+					if got.State == w {
+						return got
+					}
 				}
 			}
-			time.Sleep(50 * time.Millisecond)
+			time.Sleep(20 * time.Millisecond)
 		}
-		row, _ = f.q.GetRun(context.Background(), sqlcGetRunParams(wsID, runID))
-		t.Fatalf("run %s 未到 %s：实际 %q attempt=%d 轨迹=%v", runID, want, row.State, row.Attempt, seen)
+		row, _ := f.q.GetRun(context.Background(), sqlcGetRunParams(wsID, runID))
+		t.Fatalf("run %s 未到 %v：实际 %q attempt=%d 轨迹=%v", runID, wants, row.State, row.Attempt, traces[runID])
 		return row
 	}
 
@@ -265,7 +278,7 @@ func TestMison22ReworkPromptAcrossRealDaemon(t *testing.T) {
 	}
 
 	run1 := mkRun()
-	first := pollRunState(run1, "review")
+	first := waitRunStates(run1, "review")
 	headSHA := deref(first.HeadSha)
 	if headSHA == "" {
 		t.Fatal("首轮应带回 head_sha")
@@ -287,8 +300,9 @@ func TestMison22ReworkPromptAcrossRealDaemon(t *testing.T) {
 	f.mustStatus(r, http.StatusOK)
 
 	run2 := mkRun()
-	pollRunState(run2, "claimed")
-	rounds := waitPromptRounds(t, promptLog, 2, 40*time.Second)
+	// 等第二轮 prompt 落盘——这才是"新 run 起了并且带上了上下文"的信号。
+	// 早先这里等 claimed，那个中间态可能在两次采样之间就走完，会把时序抖动变成假失败。
+	rounds := waitPromptRounds(t, promptLog, 2, 60*time.Second)
 	second := rounds[1]
 	for _, want := range []string{"## 前次上下文", reason, headSHA, "补一条跨店汇总用例"} {
 		if !strings.Contains(second, want) {
@@ -298,6 +312,11 @@ func TestMison22ReworkPromptAcrossRealDaemon(t *testing.T) {
 	// 上下文版本也一起带上（人复盘时能看出继承自哪一版）。
 	if !strings.Contains(second, "revision 1") {
 		t.Fatalf("二次 prompt 未标 issue_context revision:\n%s", second)
+	}
+	// 二次 run 自己也要能走完（说明继承的是事实、没把 harness 卡住）。
+	secondRun := waitRunStates(run2, "review")
+	if deref(secondRun.HeadSha) == "" {
+		t.Fatalf("二次 run 应带回自己的 head_sha: %+v", secondRun)
 	}
 }
 
