@@ -94,7 +94,7 @@ SELECT a.id, a.name,
        COALESCE(SUM(ru.in_tok), 0)::bigint AS in_tok,
        COALESCE(SUM(ru.out_tok), 0)::bigint AS out_tok,
        COALESCE(SUM(ru.cost_microusd), 0)::bigint AS cost_microusd,
-       bool_or(ru.unknown_cost) AS has_unknown_cost
+       CAST(COALESCE(bool_or(ru.unknown_cost), false) AS BOOLEAN) AS has_unknown_cost
 FROM run r
 JOIN agent a ON a.workspace_id = r.workspace_id AND a.id = r.agent_id
 LEFT JOIN run_usage ru ON ru.run_id = r.id
@@ -151,7 +151,7 @@ SELECT i.id, i.number, i.title,
        COALESCE(SUM(ru.in_tok), 0)::bigint AS in_tok,
        COALESCE(SUM(ru.out_tok), 0)::bigint AS out_tok,
        COALESCE(SUM(ru.cost_microusd), 0)::bigint AS cost_microusd,
-       bool_or(ru.unknown_cost) AS has_unknown_cost
+       CAST(COALESCE(bool_or(ru.unknown_cost), false) AS BOOLEAN) AS has_unknown_cost
 FROM run r
 JOIN issue i ON i.workspace_id = r.workspace_id AND i.id = r.issue_id AND i.deleted_at IS NULL
 LEFT JOIN run_usage ru ON ru.run_id = r.id
@@ -210,7 +210,7 @@ SELECT p.id, p.name,
        COALESCE(SUM(ru.in_tok), 0)::bigint AS in_tok,
        COALESCE(SUM(ru.out_tok), 0)::bigint AS out_tok,
        COALESCE(SUM(ru.cost_microusd), 0)::bigint AS cost_microusd,
-       bool_or(ru.unknown_cost) AS has_unknown_cost
+       CAST(COALESCE(bool_or(ru.unknown_cost), false) AS BOOLEAN) AS has_unknown_cost
 FROM run r
 JOIN issue i ON i.workspace_id = r.workspace_id AND i.id = r.issue_id AND i.deleted_at IS NULL
 JOIN project p ON p.workspace_id = i.workspace_id AND p.id = i.project_id AND p.deleted_at IS NULL

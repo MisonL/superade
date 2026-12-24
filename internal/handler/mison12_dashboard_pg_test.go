@@ -81,6 +81,13 @@ func TestDashboardAndUsage(t *testing.T) {
 	if len(items) != 1 || jsonNum(items[0]["cost_microusd"]) != 10000 {
 		t.Fatalf("usage project = %v", items)
 	}
+	// issue 归因含"零用量"行（LEFT JOIN 全 NULL 组）：不得报 NULL scan 错。
+	r = f.call("GET", "/api/v1/usage?group=issue", owner, wsID, nil)
+	f.mustStatus(r, http.StatusOK)
+	mustDecode(r.Data["items"], &items)
+	if len(items) != 2 {
+		t.Fatalf("usage issue rows = %v", items)
+	}
 	r = f.call("GET", "/api/v1/usage?group=bogus", owner, wsID, nil)
 	if r.Status != http.StatusBadRequest {
 		t.Fatalf("bad group status = %d", r.Status)
