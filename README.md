@@ -15,9 +15,30 @@ SuperADE 把「人、AI 数字员工、代码库」放进同一个协作域：is
 agent 在租约（lease）保护下执行 run，状态机、证据核验、审计链全部由服务端强制，人的
 `review` / `merge` / `done` 动作只有 human 能做。
 
-当前状态：Phase 1 进行中。已落地 —— 46 张表的持久层（PostgreSQL 17 + sqlc）、身份与 RBAC、
-`/api/v1` 的 workspace / project / issue / comment / run 领域 API、14 态 run 状态机落库与
-租约 fencing、HMAC 审计事件脊柱、评论触发映射、keystore 三把密钥、首启 CLI 漏斗。
+当前状态：Phase 1 进行中，P1a 垂直闭环与 P1b 团队化差异均已交付（特性矩阵见下节）。已落地 ——
+46 张表的持久层（PostgreSQL 17 + sqlc）、身份与 RBAC、`/api/v1` 的 workspace / project / issue /
+comment / run 领域 API、14 态 run 状态机落库与租约 fencing、HMAC 审计事件脊柱、评论触发映射、
+keystore 三把密钥、首启 CLI 漏斗；P1b：Gitee 托管适配、第二 harness（Qwen Code）、飞书入站
+（出站长连接）与回推、外部身份认领队列、Skills 最简集、MyGo 桌面开箱。
+
+### 特性矩阵（P1a / P1b）
+
+P1b（M3）各项均已交付，入口如下；端到端联合验收见
+`internal/handler/mison37_m3exit_pg_test.go`（一条链：飞书群消息 → 建 issue → 认领 →
+国产 harness 执行 → Gitee PR → CI 回读 → 人审 → 群回推）。
+
+| 能力 | 状态 | 入口 |
+| --- | --- | --- |
+| 需求→run→证据→人审闭环（P1a） | 已交付 | Web 闭环 UI、`superade issue/run/review`、`internal/handler/e2e_pg_test.go` |
+| 治理地基：事件脊柱 / RBAC / 多租户 / 回调三要件（P1a） | 已交付 | `internal/audit`、`internal/authz`、`docs/observability.md` |
+| 隔离执行与出网 allowlist（P1a） | 已交付 | `internal/daemon/isolation`、`internal/daemon` 单元目录 |
+| 小团队 M2：看板 / 成本归因 / 通知收件箱（P1a 收尾） | 已交付 | `/dashboard/progress`、`/usage`、`/notifications`、`docs/architecture.md`（MISON-26/29 段） |
+| Gitee 代码托管适配（P1b） | 已交付 | `internal/vcs/gitee*.go`、`POST /repos/{id}/verify`（host_kind=gitee）、契约测试 `internal/vcs/gitee_test.go`、`internal/handler/mison30_gitee_inbound_pg_test.go` |
+| 第二 harness：Qwen Code（国产 CLI，P1b） | 已交付 | `internal/harness/qwencode.go`、`superade daemon start --harness auto|qwen-code|claude-code`、`superade doctor` 枚举本机 harness |
+| 飞书入站：出站长连接事件 → 身份映射 → 建 issue（P1b） | 已交付 | `internal/integration/feishu`、`PUT/GET /integrations/feishu` + `/verify`、认领队列 `superade claim list|bind|dismiss` |
+| 飞书回推（channel_binding 出站，P1b） | 已交付 | 关键节点自动回原 chat/话题（`internal/service/feishu_outbound.go`）、通知偏好页、`POST /integrations/feishu/test-message` |
+| Skills 最简集（P1b Should） | 已交付 | `superade skill list|get|create|bind`、`/skills` 与 `/agents/{id}/skills`、run 注入（`internal/service/skills.go`） |
+| MyGo 桌面开箱（内置 daemon / WebView 降级，P1b） | 已交付 | `make desktop`、`superade-desktop run|doctor`、`internal/desktop`、README 桌面小节 |
 
 真实构建输出（示例为打 tag 后的发布构建；本地裸构建会显示 commit 与 `-dirty`）：
 
@@ -91,8 +112,10 @@ superade issue create|list|show        # 多行描述走 --description-file，�
 superade sample                        # 一键建示例项目：项目 + 3 条带 DoR 验收与意图示例的需求
 superade run list|show|log             # log = 转录回放（--tail 只看最后一段）
 superade review list|approve|reject    # reject 必须 --reason；评审门由服务端强制仅 user 可决策
-superade daemon start                  # 封装 daemon 客户端；agent token 走 SUPERADE_AGENT_TOKEN
-superade doctor                        # 三查：server 可达、凭据有效、runtime 在线
+superade claim list|bind|dismiss       # 外部身份待认领队列（飞书/Gitee 来件挂起后绑到成员）
+superade skill list|get|create|bind    # 技能最简集：建技能、整组绑定 agent（run 注入正文）
+superade daemon start                  # --harness auto|claude-code|qwen-code；agent token 走 SUPERADE_AGENT_TOKEN
+superade doctor                        # 四查：server 可达、凭据有效、runtime 在线、本机 harness 枚举
 ```
 
 输出契约全部机器可读：`--output json`（默认）成功为 `{"ok":true,"data":…}`，失败为
@@ -187,6 +210,10 @@ make clean        # 清掉 bin/ dist/
 | `internal/desktop` | 本机进程监管、单实例锁、WebView 检测/降级决策（依赖按 build tag 隔离） |
 | `web/` | Web 端（Next.js + TypeScript + React）：闭环 UI、看板、路由预览、评审 |
 | `internal/daemon` | daemon 客户端与 OS 级最小隔离（单元目录/env 洗除/出网 allowlist） |
+| `internal/harness` | 执行 harness 适配（Claude Code / Qwen Code）与 registry 选型（`--harness auto`） |
+| `internal/vcs` | 代码托管适配：GitLab / Gitee 客户端、webhook 验签与 provider 路由 |
+| `internal/integration` | 外部生态协议：飞书出站长连接、事件规范化与自检（`feishu/`） |
+| `internal/observability` | Prometheus 指标、结构化日志与脱敏（`/metrics`，详见 `docs/observability.md`） |
 | `internal/domain` | 纯领域规则：run 状态机（14 态 + 守卫）、触发意图映射，不依赖 DB/HTTP |
 | `internal/service` | 用例编排：同事务落业务写 + 审计事件 + 租约 |
 | `internal/audit` | 审计事件脊柱：`HMAC-SHA256(chain_key, prev_hash ‖ 事件)` 链 |

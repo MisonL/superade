@@ -8,6 +8,37 @@
 
 ### Added
 
+- **M3 exit 联合验收与 P1b 文档收口**（MISON-37，M3 / SPEC-P1-01 §7）：
+  - 全链路联合 e2e（`internal/handler/mison37_m3exit_pg_test.go`，PG17，全部 fake/httptest、
+    无真实外部凭据）：飞书群 @机器人消息（假长连接出口形状）→ 未绑定挂起 → 认领闭环 →
+    建 issue(source=im)+channel_binding(in) → 真实 daemon WS 走国产 qwen-code harness
+    （假 CLI fixture）→ run 注入技能正文断言 → agent 登记 Gitee PR → 服务端 CI 回读核验
+    head_sha 进 Review → agent 评审 403 / 人 approve 过合并门（回读 tip + PUT merge）→
+    merged 回推原 chat 原话题与私聊卡片。同链钉死：伪造 HTTP 事件 401 入事件脊柱、
+    重复消息不重复建 issue、未绑定身份不起 run、VCS 回读失败的产出 Blocked 不进 Review
+    （假 done 防线）。
+  - 观测补齐（进现有 Prometheus 面）：`superade_run_dispatch_total{harness}`（国产 harness
+    运行占比，注册表外名折叠 other）与 `superade_vcs_readback_total{provider,op,outcome}`
+    （Gitee 回读失败率），标签全为服务端有限枚举。
+  - 桌面 headless 降级链组件级串门（`internal/desktop/mison37_headless_e2e_test.go`）：
+    真实 Resolve→编排监管→WebView 检测失败→浏览器降级决策与提示语→系统浏览器拉起命令
+    捕获→优雅收尾；GUI 人眼项按 README 桌面小节手工清单验收。
+  - 文档收口：README 新增 P1a/P1b 特性矩阵（Gitee、第二 harness、飞书接入回推、桌面开箱、
+    Skills 最简标为已交付并给入口）与 CLI claim/skill 补全；`docs/architecture.md` 补
+    `internal/vcs`/`internal/desktop`/`cmd/desktop` 目录职责、飞书回推与桌面降级两节信任
+    边界、迁移编号表更新；`docs/observability.md` 补两指标目录、Gitee 回读失败告警与
+    飞书断线（5.6）/推送失败定位（5.7）runbook。
+
+### Fixed
+
+- **ci_mode=ci 的 daemon run.done 无法进 Review**（MISON-37 联合验收发现）：`RunDone`
+  此前在调用方未自称核验来源时缺省盖 `claimed_verified_by=daemon`，而核验器在 ci 模式把
+  自报 daemon 结论一律拒绝（`daemon_self_attested`），导致真实 daemon 上报的完成永远在
+  到达 VCS CI 回读之前就被挡成 Blocked——生产主链路（SPEC-P1-03 §3 Working→Review）走不通。
+  WS run.done 的缺省改为不声称任何核验来源：ci 以 VCS 回读判定、none 仍按隔离执行降级
+  （verdict 记 daemon）；HTTP transitions 里显式自称 `verified_by=daemon` 仍按自报拒绝
+  （假 done 防线不变）。回归由联合 e2e 的 review 路径与 `mison37` 用例钉死。
+
 - **飞书回推：通知多渠道启用 + channel_binding 出站**（MISON-36，M3 / SPEC-P1-01 §4 P1b
   Must「飞书接入最小版（channel_binding 回推）」+ SPEC-P1-02 §15 P1b「user_notify_pref
   增强」+ ADR-013 §1「IM 即工作入口」闭环半边）：

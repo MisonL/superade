@@ -127,7 +127,8 @@ func New(pool *pgxpool.Pool, chain *audit.Appender, opts Options) (*Service, err
 	}
 	if s.verify == nil {
 		// 默认 verifier 用装配好的 VCS 客户端做真实 CI 回读（未装配时显式拒绝）。
-		s.verify = DefaultVerifier{VCS: s.vcs, Tokens: s.vcsTokens}
+		// MISON-37：回读结算同时打 vcs_readback 指标（Gitee 回读失败告警面）。
+		s.verify = DefaultVerifier{VCS: s.vcs, Tokens: s.vcsTokens, Metrics: s.metrics}
 	}
 	if s.leaseTTL <= 0 {
 		s.leaseTTL = defaultLeaseTTL

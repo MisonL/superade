@@ -45,6 +45,8 @@ type Metrics struct {
 	wsReconnects     *prometheus.CounterVec
 	feishuOutbound   *prometheus.CounterVec
 	feishuQueue      *prometheus.GaugeVec
+	runDispatch      *prometheus.CounterVec
+	vcsReadback      *prometheus.CounterVec
 	auditAppendDur   prometheus.Histogram
 }
 
@@ -97,6 +99,14 @@ func NewMetrics() *Metrics {
 			Name: "superade_feishu_outbound_queue",
 			Help: "飞书出站队列水位（每轮投递循环取数）：state=pending|inflight|failed 的行数。failed 增长说明出站持续故障。",
 		}, []string{"state"}),
+		runDispatch: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "superade_run_dispatch_total",
+			Help: "run.prepare 下发的 harness 点名计数（MISON-31 选型链路的服务端出口），按 harness 名。占比 = 各 harness / 总和；注册表外的名字折叠为 other，标签基数封顶。",
+		}, []string{"harness"}),
+		vcsReadback: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "superade_vcs_readback_total",
+			Help: "证据核验的 VCS 回读结算计数（MISON-37），按 provider（host_kind 枚举，越界折叠 other）、op（pr_tip|ci_pipeline）、outcome（ok|error）。Gitee 回读失败率 = provider=\"gitee\" 下 error/(ok+error)。",
+		}, []string{"provider", "op", "outcome"}),
 		auditAppendDur: prometheus.NewHistogram(prometheus.HistogramOpts{
 			Name:    "superade_audit_append_duration_seconds",
 			Help:    "审计链单条 append 耗时（含链头行锁等待），覆盖成功与失败路径。",
@@ -106,7 +116,8 @@ func NewMetrics() *Metrics {
 	for _, c := range []prometheus.Collector{
 		m.httpRequests, m.httpRequestDur, m.runTransitions, m.triggerOutcomes,
 		m.inboundCallbacks, m.leasesReclaimed, m.budgetAlerts,
-		m.wsConnected, m.wsReconnects, m.feishuOutbound, m.feishuQueue, m.auditAppendDur,
+		m.wsConnected, m.wsReconnects, m.feishuOutbound, m.feishuQueue,
+		m.runDispatch, m.vcsReadback, m.auditAppendDur,
 		collectors.NewGoCollector(), collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}),
 	} {
 		// 注册失败只可能是收集器重名等装配 bug，直接爆出来而不是悄悄少一路指标。
@@ -219,6 +230,41 @@ func (m *Metrics) SetFeishuOutboundQueue(state string, v float64) {
 		return
 	}
 	m.feishuQueue.WithLabelValues(state).Set(v)
+}
+
+// knownHarnesses 是 run_dispatch 的 harness 标签白名单（与 StandardRegistry
+// 注册名一致）。标签基数由服务端枚举封顶：daemon 自报的名字越界一律折叠为
+// other，绝不让外部输入直接进标签（本包「指标集刻意少而稳」的底线）。
+var knownHarnesses = map[string]bool{"claude-code": true, "qwen-code": true}
+
+// ObserveRunDispatch 记一次 run.prepare 的 harness 点名（MISON-31 选型链路
+// 服务端出口，MISON-37 收口指标）。name 为服务端下发的 harness 名。
+func (m *Metrics) ObserveRunDispatch(name string) {
+	if m == nil {
+		return
+	}
+	if !knownHarnesses[name] {
+		name = "other"
+	}
+	m.runDispatch.WithLabelValues(name).Inc()
+}
+
+// ObserveVCSReadback 记一次证据核验的 VCS 回读结算。op 取 pr_tip|ci_pipeline；
+// err 非空即 error。provider 越界（未预期 host_kind）折叠为 other，标签基数封顶。
+func (m *Metrics) ObserveVCSReadback(provider, op string, err error) {
+	if m == nil {
+		return
+	}
+	switch provider {
+	case "gitlab", "gitee":
+	default:
+		provider = "other"
+	}
+	outcome := "ok"
+	if err != nil {
+		outcome = "error"
+	}
+	m.vcsReadback.WithLabelValues(provider, op, outcome).Inc()
 }
 
 // Middleware 给 HTTP 路由记请求计数与时延直方图。

@@ -101,3 +101,25 @@ func TestDetectBrowserHeadlessLinux(t *testing.T) {
 		t.Errorf("有图形会话应可用: %+v", st2)
 	}
 }
+
+// TestOpenInSystemBrowserNilLookPathNoPanic 钉死 MISON-37 发现的缺陷：
+// cmd/desktop 生产路径以 (lookPath=nil, run=nil) 调用，修复前 browserCommand 会对
+// nil 函数求值 panic（降级路径必炸）。run 仍注入桩避免真开浏览器：行为只允许
+// "找到打开器并拉起" 或 "如实报未找到" 两种，绝不允许 panic。
+func TestOpenInSystemBrowserNilLookPathNoPanic(t *testing.T) {
+	called := false
+	err := OpenInSystemBrowser(context.Background(), "darwin", DefaultUIURL, nil,
+		func(_ context.Context, name string, _ ...string) error {
+			called = true
+			if name == "" {
+				t.Error("lookPath 缺省后应给出可执行路径")
+			}
+			return nil
+		})
+	if err != nil && !strings.Contains(err.Error(), "open") {
+		t.Fatalf("未找到打开器的错误应点名命令: %v", err)
+	}
+	if err == nil && !called {
+		t.Fatal("无错误时 run 必须被调用")
+	}
+}

@@ -14,6 +14,7 @@ import (
 	"github.com/superade/superade/internal/authz"
 	"github.com/superade/superade/internal/domain"
 	"github.com/superade/superade/internal/ids"
+	"github.com/superade/superade/internal/observability"
 	"github.com/superade/superade/internal/store/sqlc"
 	"github.com/superade/superade/internal/vcs"
 )
@@ -65,6 +66,9 @@ type EvidenceVerifier interface {
 type DefaultVerifier struct {
 	VCS    vcs.Client
 	Tokens RepoTokenSource
+	// Metrics 可选：VCS 回读结算打点（MISON-37「Gitee 回读失败」指标面）。
+	// nil 接收者安全，未装配时静默跳过。
+	Metrics *observability.Metrics
 }
 
 func (v DefaultVerifier) Verify(ctx context.Context, q *sqlc.Queries, run sqlc.Run, sub authz.Subject, ev EvidenceInput) (Verdict, error) {
@@ -129,6 +133,7 @@ func (v DefaultVerifier) verifyWithVCS(ctx context.Context, q *sqlc.Queries, run
 		return Verdict{}, err
 	}
 	mr, err := v.VCS.MergeRequestForIID(ctx, ref, pr.Number)
+	v.Metrics.ObserveVCSReadback(ref.HostKind, "pr_tip", err)
 	if err != nil {
 		return vcsFailureVerdict(err, "读取 PR tip 失败"), nil
 	}
@@ -137,6 +142,7 @@ func (v DefaultVerifier) verifyWithVCS(ctx context.Context, q *sqlc.Queries, run
 			Detail: "VCS 上 PR 的实际 tip 与证据 head_sha 不一致"}, nil
 	}
 	pl, err := v.VCS.PipelineForSHA(ctx, ref, ev.HeadSHA)
+	v.Metrics.ObserveVCSReadback(ref.HostKind, "ci_pipeline", err)
 	if err != nil {
 		return vcsFailureVerdict(err, "回读流水线失败"), nil
 	}
