@@ -8,6 +8,44 @@
 
 ### Added
 
+- **飞书回推：通知多渠道启用 + channel_binding 出站**（MISON-36，M3 / SPEC-P1-01 §4 P1b
+  Must「飞书接入最小版（channel_binding 回推）」+ SPEC-P1-02 §15 P1b「user_notify_pref
+  增强」+ ADR-013 §1「IM 即工作入口」闭环半边）：
+  - 出站发送面（`internal/integration/feishu` 同包扩展，复用 M3-E 的集成凭证模型）：
+    im/v1/messages 发文本与基础消息卡片（中文文案、无按钮——卡片交互式审批不做，
+    approve/merge 仍在 Web/CLI），im/v1/messages/{id}/reply 回原话题；
+    tenant_access_token 运行期内存态缓存（到期前 5 分钟提前刷新、鉴权类业务码自动作废，
+    secret 经 secret_ref 信封打开，不落盘、不进日志、不进 URL）。
+  - 回推触发集：对存在 `channel_binding(direction='in')` 绑定的 issue，在 run 进入待评审、
+    评审打回（含 reason）、run 阻塞（inquire 等待确认时附问题摘要，证据缺失按原因码人话化）、
+    合并完成与 issue 状态变更五个节点回原 chat/thread；同 issue 短时间多事件按合并窗口
+    （默认 15s）并成一条防刷屏。落点选在 MISON-17 既有通知挂点（`notifyRunTx` /
+    `SetIssueStatus` 事务内入队）：事件行与业务写同事务提交（不存在"状态变了却没人知道"），
+    外呼由 server 进程内投递循环在事务外执行（不回压主流程）。
+  - 投递留痕与有界重试：迁移 `0016_feishu_outbound` 新增 `feishu_outbound` 出站队列
+    （pending/inflight/sent/failed/suppressed 状态 + attempts + 退避位；30s 起指数退避、
+    封顶 2h、5 次上限后 failed 留 last_error；down 可执行）。多副本安全：认领走
+    FOR UPDATE SKIP LOCKED，崩溃遗留 inflight 由宽限回收。机器人自发消息在入站即终态丢弃
+    （M3-E 防自激），回推不会在群里滚出第二个 issue。
+  - 通知多渠道启用：投递判定按 `user_notify_pref` 支持 inapp+feishu 双渠道——飞书私聊
+    提醒默认关、逐类显式 opt-in，仅对有 `external_identity` 映射（union_id/open_id 按键
+    前缀判型）的成员投递，无映射静默回落站内；预算预警/超限同走该判定。
+    `SetNotifyPref` 守卫从"只接 inapp"改为按渠道接通状态真实判定：feishu 可写，
+    email 本期保持诚实报错（`channel_not_available`）——最小 SMTP 不做：自托管部署
+    没有现成可信发信域，裸 SMTP 凭据与可达性都无法代用户把关，宁缺毋滥；接入计划
+    归 P2「notification 多渠道」（SPEC-P1-02 §15）。
+  - Web/API：通知设置页新增「飞书私聊提醒」开关组（渠道接通与本人映射可用性可见，
+    `GET /api/v1/notifications/channels`）；新增集成页（飞书配置/连通性自检/
+    「发送测试消息」按钮，`POST /api/v1/integrations/feishu/test-message`，
+    仅 workspace admin，未激活/未绑定显式报错）。新路由挂 `register_feishu_out.go`。
+  - 观测：`superade_feishu_outbound_total{target,result}`（回推成功率）、
+    `superade_feishu_outbound_queue{state}`（队列水位）入 Prometheus。
+  - 测试：假开放平台契约测试（发送/回复封套、token 缓存与作废、错误不回显凭据）；
+    PG17 集成——触发矩阵（哪些节点发/不发）、合并窗口并条、失败退避至上限落 failed、
+    未绑定 issue 不受影响、pref 生效矩阵（feishu 开/关 × 有/无映射）、回推载荷不含
+    密钥/token 断言、test-message 端点 HTTP 语义。真实凭据不进 CI。
+  - 边界：不做企微/钉钉（枚举留位，P2）；不做卡片交互审批；不做 email SMTP。
+
 - **飞书入站：出站长连接事件 → 身份映射 → 建 issue**（MISON-35，M3 / SPEC-P1-04 §一
   「飞书事件走出站长连接，内网部署只需出站」+ SPEC-P1-01 §4 P1b Must「飞书接入最小版」入站半边）：
   新增 `internal/integration/feishu` 协议组件——飞书事件订阅长连接客户端（自研 WS protobuf
