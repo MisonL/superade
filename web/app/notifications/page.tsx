@@ -4,12 +4,15 @@
 // 每行直读服务端投递时冻结的 ref 快照（issue/run/reason），不再回查业务表——
 // 点标题跳需求，点 run 跳回放。静音开关写 user_notify_pref（kind 粒度 + '*' 通配），
 // 只影响后续投递，历史行不动。
+// MISON-36 增加「飞书私聊提醒」渠道：默认关、逐类 opt-in；渠道接通与本人身份
+// 映射状态来自 GET /notifications/channels（映射可用性可见），无映射时提醒静默
+// 回落站内（开关保留，绑定后自然恢复投递）。
 
 import Link from "next/link";
 import { useCallback, useEffect, useState } from "react";
 import Shell from "../../components/shell";
 import { get, post, put } from "../../lib/api";
-import type { NotificationItem, NotifyKind, NotifyPref } from "../../lib/types";
+import type { NotificationItem, NotifyChannel, NotifyKind, NotifyPref } from "../../lib/types";
 
 const KIND_LABEL: Record<NotifyKind, { text: string; tone: string }> = {
   review: { text: "待评审", tone: "warn" },
@@ -42,6 +45,7 @@ export default function InboxPage() {
   const [unread, setUnread] = useState(0);
   const [onlyUnread, setOnlyUnread] = useState(false);
   const [prefs, setPrefs] = useState<NotifyPref[]>([]);
+  const [channels, setChannels] = useState<NotifyChannel[]>([]);
   const [err, setErr] = useState("");
   const [note, setNote] = useState("");
 
@@ -61,6 +65,9 @@ export default function InboxPage() {
     get<{ prefs: NotifyPref[] }>("/notifications/prefs")
       .then((r) => setPrefs(r.prefs || []))
       .catch(() => setPrefs([]));
+    get<{ channels: NotifyChannel[] }>("/notifications/channels")
+      .then((r) => setChannels(r.channels || []))
+      .catch(() => setChannels([]));
   }, []);
 
   function enabledFor(kind: string): boolean {
@@ -72,6 +79,19 @@ export default function InboxPage() {
     }
     return true;
   }
+
+  // 飞书渠道默认关：精确行 → '*' 通配行 → false（与站内"默认开"相反，新渠道显式 opt-in）。
+  function feishuEnabledFor(kind: string): boolean {
+    const exact = prefs.find((p) => p.kind === kind && p.channel === "feishu");
+    if (exact) return exact.enabled;
+    if (kind !== "*") {
+      const wildcard = prefs.find((p) => p.kind === "*" && p.channel === "feishu");
+      if (wildcard) return wildcard.enabled;
+    }
+    return false;
+  }
+
+  const feishuChannel = channels.find((c) => c.channel === "feishu");
 
   async function markRead(n: NotificationItem) {
     try {
@@ -97,6 +117,16 @@ export default function InboxPage() {
   async function setMuted(kind: string, enabled: boolean) {
     try {
       const row = await put<NotifyPref>("/notifications/prefs", { kind, enabled });
+      setPrefs((ps) => [...ps.filter((p) => !(p.kind === row.kind && p.channel === row.channel)), row]);
+      setErr("");
+    } catch (e) {
+      setErr(String((e as Error)?.message || e));
+    }
+  }
+
+  async function setFeishu(kind: string, enabled: boolean) {
+    try {
+      const row = await put<NotifyPref>("/notifications/prefs", { channel: "feishu", kind, enabled });
       setPrefs((ps) => [...ps.filter((p) => !(p.kind === row.kind && p.channel === row.channel)), row]);
       setErr("");
     } catch (e) {
@@ -195,6 +225,38 @@ export default function InboxPage() {
                 onChange={(e) => setMuted(k.kind, e.target.checked)}
               />
               接收
+            </label>
+          </div>
+        ))}
+      </section>
+
+      <section className="card">
+        <h2>飞书私聊提醒</h2>
+        <p className="muted">
+          开启后同类事件同时发到你的飞书（私聊）；默认关闭。群里由飞书派活的需求，关键节点会回推到原群，与本开关无关。
+        </p>
+        {feishuChannel && !feishuChannel.connected && (
+          <div className="notice">
+            本空间尚未接通飞书（管理员需到<Link href="/integrations">集成页</Link>配置并通过连通性自检）。开关可先设置，接通后生效。
+          </div>
+        )}
+        {feishuChannel && feishuChannel.connected && !feishuChannel.mapped && (
+          <div className="notice">
+            你还未绑定飞书身份：开启后提醒会暂时留在站内，到<Link href="/claims">认领队列</Link>
+            认领（或在群里向机器人发消息后认领）即自动恢复飞书投递。
+          </div>
+        )}
+        {MUTE_KINDS.map((k) => (
+          <div className="pref-row" key={k.kind}>
+            <span>{k.kind === "*" ? "全部（总开关）" : k.label}</span>
+            <span className="spacer" />
+            <label style={{ display: "flex", alignItems: "center", gap: 6 }}>
+              <input
+                type="checkbox"
+                checked={feishuEnabledFor(k.kind)}
+                onChange={(e) => setFeishu(k.kind, e.target.checked)}
+              />
+              飞书接收
             </label>
           </div>
         ))}

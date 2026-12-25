@@ -172,6 +172,18 @@ export interface NotificationItem {
 }
 export interface NotifyPref { channel: string; kind: string; enabled: boolean }
 
+// MISON-36 通知渠道可用性视图（与 GET /api/v1/notifications/channels 对齐）：
+// connected=渠道是否接通，mapped=本人是否已绑定该渠道身份。email 本期 connected 恒 false。
+export interface NotifyChannel { channel: string; connected: boolean; mapped: boolean }
+
+// MISON-35/36 飞书集成脱敏回显（与 service.FeishuIntegrationView 对齐；永不含 app_secret）。
+export interface FeishuBindingView { chat_id: string; project_id?: string }
+export interface FeishuIntegrationView {
+  provider: string; status: string; verified_at?: string | null;
+  app_id: string; bot_name?: string; bot_open_id?: string;
+  secret_configured: boolean; chat_bindings: FeishuBindingView[]; event_kinds: string[];
+}
+
 // MISON-19 DoR 模板服务端化（与 internal/handler/register_m5f.go dorTemplateView 对齐）：
 // 建需求表单改从 GET /templates/dor 读取，替换 MISON-12 的前端硬编码。
 export interface DORTemplate {
