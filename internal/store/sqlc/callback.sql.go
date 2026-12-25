@@ -9,6 +9,60 @@ import (
 	"context"
 )
 
+const eventDedupExists = `-- name: EventDedupExists :one
+SELECT 1 AS found FROM external_event_dedup
+WHERE workspace_id = $1 AND provider = $2 AND external_event_id = $3
+`
+
+type EventDedupExistsParams struct {
+	WorkspaceID     string `json:"workspace_id"`
+	Provider        string `json:"provider"`
+	ExternalEventID string `json:"external_event_id"`
+}
+
+// 长连接 IM 路径先查后写：去重行的落库与建单事务原子（见 service/feishu_inbound.go
+// MISON-35 P0 修复），这里只做「是否已消费过」的前置判定。
+func (q *Queries) EventDedupExists(ctx context.Context, arg EventDedupExistsParams) (int32, error) {
+	row := q.db.QueryRow(ctx, eventDedupExists, arg.WorkspaceID, arg.Provider, arg.ExternalEventID)
+	var found int32
+	err := row.Scan(&found)
+	return found, err
+}
+
+const getChannelBindingByMessage = `-- name: GetChannelBindingByMessage :one
+SELECT id, workspace_id, provider, issue_id, chat_id, thread_id, direction, created_at FROM channel_binding
+WHERE workspace_id = $1 AND provider = $2 AND chat_id = $3 AND thread_id = $4 AND direction = 'in'
+`
+
+type GetChannelBindingByMessageParams struct {
+	WorkspaceID string  `json:"workspace_id"`
+	Provider    string  `json:"provider"`
+	ChatID      string  `json:"chat_id"`
+	ThreadID    *string `json:"thread_id"`
+}
+
+// 入站幂等终防线：thread_id 存飞书 message_id（0015 部分唯一索引同口径）。
+func (q *Queries) GetChannelBindingByMessage(ctx context.Context, arg GetChannelBindingByMessageParams) (ChannelBinding, error) {
+	row := q.db.QueryRow(ctx, getChannelBindingByMessage,
+		arg.WorkspaceID,
+		arg.Provider,
+		arg.ChatID,
+		arg.ThreadID,
+	)
+	var i ChannelBinding
+	err := row.Scan(
+		&i.ID,
+		&i.WorkspaceID,
+		&i.Provider,
+		&i.IssueID,
+		&i.ChatID,
+		&i.ThreadID,
+		&i.Direction,
+		&i.CreatedAt,
+	)
+	return i, err
+}
+
 const getExternalIdentity = `-- name: GetExternalIdentity :one
 SELECT id, workspace_id, provider, external_user_id, user_id, verified_at FROM external_identity
 WHERE workspace_id = $1 AND provider = $2 AND external_user_id = $3
@@ -30,6 +84,58 @@ func (q *Queries) GetExternalIdentity(ctx context.Context, arg GetExternalIdenti
 		&i.ExternalUserID,
 		&i.UserID,
 		&i.VerifiedAt,
+	)
+	return i, err
+}
+
+const getIntegrationByID = `-- name: GetIntegrationByID :one
+
+SELECT id, workspace_id, provider, config, secret_ref, sign_algo, header_name, status, verified_at, created_at FROM integration WHERE id = $1
+`
+
+// MISON-35（M3-E）飞书入站：integration 配置面与入站通道绑定。
+// WS 侧按连接归属的 integration id 复核（行可能在运行期被删/改）。
+func (q *Queries) GetIntegrationByID(ctx context.Context, id string) (Integration, error) {
+	row := q.db.QueryRow(ctx, getIntegrationByID, id)
+	var i Integration
+	err := row.Scan(
+		&i.ID,
+		&i.WorkspaceID,
+		&i.Provider,
+		&i.Config,
+		&i.SecretRef,
+		&i.SignAlgo,
+		&i.HeaderName,
+		&i.Status,
+		&i.VerifiedAt,
+		&i.CreatedAt,
+	)
+	return i, err
+}
+
+const getIntegrationByWorkspace = `-- name: GetIntegrationByWorkspace :one
+SELECT id, workspace_id, provider, config, secret_ref, sign_algo, header_name, status, verified_at, created_at FROM integration WHERE workspace_id = $1 AND provider = $2
+`
+
+type GetIntegrationByWorkspaceParams struct {
+	WorkspaceID string `json:"workspace_id"`
+	Provider    string `json:"provider"`
+}
+
+func (q *Queries) GetIntegrationByWorkspace(ctx context.Context, arg GetIntegrationByWorkspaceParams) (Integration, error) {
+	row := q.db.QueryRow(ctx, getIntegrationByWorkspace, arg.WorkspaceID, arg.Provider)
+	var i Integration
+	err := row.Scan(
+		&i.ID,
+		&i.WorkspaceID,
+		&i.Provider,
+		&i.Config,
+		&i.SecretRef,
+		&i.SignAlgo,
+		&i.HeaderName,
+		&i.Status,
+		&i.VerifiedAt,
+		&i.CreatedAt,
 	)
 	return i, err
 }
@@ -99,6 +205,46 @@ func (q *Queries) GetRepoWebhookByRepo(ctx context.Context, repoID string) (Repo
 		&i.HeaderName,
 		&i.DeliveryState,
 		&i.LastVerifiedAt,
+	)
+	return i, err
+}
+
+const insertChannelBinding = `-- name: InsertChannelBinding :one
+INSERT INTO channel_binding (id, workspace_id, provider, issue_id, chat_id, thread_id, direction)
+VALUES ($1, $2, $3, $4, $5, $7, $6)
+RETURNING id, workspace_id, provider, issue_id, chat_id, thread_id, direction, created_at
+`
+
+type InsertChannelBindingParams struct {
+	ID          string  `json:"id"`
+	WorkspaceID string  `json:"workspace_id"`
+	Provider    string  `json:"provider"`
+	IssueID     string  `json:"issue_id"`
+	ChatID      string  `json:"chat_id"`
+	Direction   string  `json:"direction"`
+	ThreadID    *string `json:"thread_id"`
+}
+
+func (q *Queries) InsertChannelBinding(ctx context.Context, arg InsertChannelBindingParams) (ChannelBinding, error) {
+	row := q.db.QueryRow(ctx, insertChannelBinding,
+		arg.ID,
+		arg.WorkspaceID,
+		arg.Provider,
+		arg.IssueID,
+		arg.ChatID,
+		arg.Direction,
+		arg.ThreadID,
+	)
+	var i ChannelBinding
+	err := row.Scan(
+		&i.ID,
+		&i.WorkspaceID,
+		&i.Provider,
+		&i.IssueID,
+		&i.ChatID,
+		&i.ThreadID,
+		&i.Direction,
+		&i.CreatedAt,
 	)
 	return i, err
 }
@@ -173,6 +319,43 @@ func (q *Queries) InsertPendingClaim(ctx context.Context, arg InsertPendingClaim
 	return i, err
 }
 
+const listActiveIntegrationsByProvider = `-- name: ListActiveIntegrationsByProvider :many
+SELECT id, workspace_id, provider, config, secret_ref, sign_algo, header_name, status, verified_at, created_at FROM integration WHERE provider = $1 AND status = 'active'
+ORDER BY workspace_id
+`
+
+// 出站长连接监督器轮询用：只取已验证（active）的配置行。
+func (q *Queries) ListActiveIntegrationsByProvider(ctx context.Context, provider string) ([]Integration, error) {
+	rows, err := q.db.Query(ctx, listActiveIntegrationsByProvider, provider)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []Integration{}
+	for rows.Next() {
+		var i Integration
+		if err := rows.Scan(
+			&i.ID,
+			&i.WorkspaceID,
+			&i.Provider,
+			&i.Config,
+			&i.SecretRef,
+			&i.SignAlgo,
+			&i.HeaderName,
+			&i.Status,
+			&i.VerifiedAt,
+			&i.CreatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listIntegrationsByProvider = `-- name: ListIntegrationsByProvider :many
 SELECT id, workspace_id, provider, config, secret_ref, sign_algo, header_name, status, verified_at, created_at FROM integration WHERE provider = $1
 `
@@ -221,6 +404,90 @@ type MarkIntegrationVerifiedParams struct {
 
 func (q *Queries) MarkIntegrationVerified(ctx context.Context, arg MarkIntegrationVerifiedParams) (Integration, error) {
 	row := q.db.QueryRow(ctx, markIntegrationVerified, arg.WorkspaceID, arg.Provider)
+	var i Integration
+	err := row.Scan(
+		&i.ID,
+		&i.WorkspaceID,
+		&i.Provider,
+		&i.Config,
+		&i.SecretRef,
+		&i.SignAlgo,
+		&i.HeaderName,
+		&i.Status,
+		&i.VerifiedAt,
+		&i.CreatedAt,
+	)
+	return i, err
+}
+
+const updateIntegrationConfigOnly = `-- name: UpdateIntegrationConfigOnly :one
+UPDATE integration SET config = $3
+WHERE workspace_id = $1 AND provider = $2
+RETURNING id, workspace_id, provider, config, secret_ref, sign_algo, header_name, status, verified_at, created_at
+`
+
+type UpdateIntegrationConfigOnlyParams struct {
+	WorkspaceID string `json:"workspace_id"`
+	Provider    string `json:"provider"`
+	Config      []byte `json:"config"`
+}
+
+func (q *Queries) UpdateIntegrationConfigOnly(ctx context.Context, arg UpdateIntegrationConfigOnlyParams) (Integration, error) {
+	row := q.db.QueryRow(ctx, updateIntegrationConfigOnly, arg.WorkspaceID, arg.Provider, arg.Config)
+	var i Integration
+	err := row.Scan(
+		&i.ID,
+		&i.WorkspaceID,
+		&i.Provider,
+		&i.Config,
+		&i.SecretRef,
+		&i.SignAlgo,
+		&i.HeaderName,
+		&i.Status,
+		&i.VerifiedAt,
+		&i.CreatedAt,
+	)
+	return i, err
+}
+
+const upsertIntegrationConfig = `-- name: UpsertIntegrationConfig :one
+INSERT INTO integration (id, workspace_id, provider, config, secret_ref, sign_algo, header_name, status)
+VALUES ($1, $2, $3, $4, $8, $5, $6, $7)
+ON CONFLICT (workspace_id, provider) DO UPDATE SET
+  config = EXCLUDED.config,
+  secret_ref = COALESCE(EXCLUDED.secret_ref, integration.secret_ref),
+  sign_algo = EXCLUDED.sign_algo,
+  header_name = EXCLUDED.header_name,
+  status = EXCLUDED.status,
+  verified_at = NULL
+RETURNING id, workspace_id, provider, config, secret_ref, sign_algo, header_name, status, verified_at, created_at
+`
+
+type UpsertIntegrationConfigParams struct {
+	ID          string  `json:"id"`
+	WorkspaceID string  `json:"workspace_id"`
+	Provider    string  `json:"provider"`
+	Config      []byte  `json:"config"`
+	SignAlgo    string  `json:"sign_algo"`
+	HeaderName  string  `json:"header_name"`
+	Status      string  `json:"status"`
+	SecretRef   *string `json:"secret_ref"`
+}
+
+// 首建或密钥轮换：整行按新值落，status 由调用方给（轮换后必须重新 verify），
+// verified_at 清零——凭据变了，旧的连通性结论不再成立。
+// 仅改 config 的更新走 UpdateIntegrationConfigOnly，不清验证态。
+func (q *Queries) UpsertIntegrationConfig(ctx context.Context, arg UpsertIntegrationConfigParams) (Integration, error) {
+	row := q.db.QueryRow(ctx, upsertIntegrationConfig,
+		arg.ID,
+		arg.WorkspaceID,
+		arg.Provider,
+		arg.Config,
+		arg.SignAlgo,
+		arg.HeaderName,
+		arg.Status,
+		arg.SecretRef,
+	)
 	var i Integration
 	err := row.Scan(
 		&i.ID,

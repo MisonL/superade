@@ -41,6 +41,8 @@ type Metrics struct {
 	inboundCallbacks *prometheus.CounterVec
 	leasesReclaimed  *prometheus.CounterVec
 	budgetAlerts     *prometheus.CounterVec
+	wsConnected      *prometheus.GaugeVec
+	wsReconnects     *prometheus.CounterVec
 	auditAppendDur   prometheus.Histogram
 }
 
@@ -77,6 +79,14 @@ func NewMetrics() *Metrics {
 			Name: "superade_budget_alerts_total",
 			Help: "软性预算告警入账计数，按阈值级别（warn/over）；每次真实写入 budget_alert 台账才加一。",
 		}, []string{"level"}),
+		wsConnected: prometheus.NewGaugeVec(prometheus.GaugeOpts{
+			Name: "superade_integration_ws_connected",
+			Help: "第三方集成出站长连接状态：1=在线，0=离线/重连中。标签 provider 为服务端枚举，integration_id 由已配置的集成行封顶（低基数）。",
+		}, []string{"provider", "integration_id"}),
+		wsReconnects: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "superade_integration_ws_reconnects_total",
+			Help: "出站长连接重连触发计数，按 provider 与有界原因（endpoint_fail/dial_fail/read_error/heartbeat_timeout/closed）。",
+		}, []string{"provider", "reason"}),
 		auditAppendDur: prometheus.NewHistogram(prometheus.HistogramOpts{
 			Name:    "superade_audit_append_duration_seconds",
 			Help:    "审计链单条 append 耗时（含链头行锁等待），覆盖成功与失败路径。",
@@ -85,7 +95,8 @@ func NewMetrics() *Metrics {
 	}
 	for _, c := range []prometheus.Collector{
 		m.httpRequests, m.httpRequestDur, m.runTransitions, m.triggerOutcomes,
-		m.inboundCallbacks, m.leasesReclaimed, m.budgetAlerts, m.auditAppendDur,
+		m.inboundCallbacks, m.leasesReclaimed, m.budgetAlerts,
+		m.wsConnected, m.wsReconnects, m.auditAppendDur,
 		collectors.NewGoCollector(), collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}),
 	} {
 		// 注册失败只可能是收集器重名等装配 bug，直接爆出来而不是悄悄少一路指标。
@@ -161,6 +172,27 @@ func (m *Metrics) ObserveAuditAppend(d time.Duration) {
 		return
 	}
 	m.auditAppendDur.Observe(d.Seconds())
+}
+
+// SetIntegrationWSConnected 设置某条出站长连接的在线态（1/0）。
+func (m *Metrics) SetIntegrationWSConnected(provider, integrationID string, connected bool) {
+	if m == nil {
+		return
+	}
+	v := 0.0
+	if connected {
+		v = 1.0
+	}
+	m.wsConnected.WithLabelValues(provider, integrationID).Set(v)
+}
+
+// ObserveIntegrationWSReconnect 记一次长连接重连触发（reason 取有限枚举，
+// 绝不容纳远端原文，避免标签基数被外部错误文本打爆）。
+func (m *Metrics) ObserveIntegrationWSReconnect(provider, reason string) {
+	if m == nil {
+		return
+	}
+	m.wsReconnects.WithLabelValues(provider, reason).Inc()
 }
 
 // Middleware 给 HTTP 路由记请求计数与时延直方图。

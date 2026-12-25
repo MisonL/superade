@@ -38,7 +38,9 @@
 | `superade_http_request_duration_seconds` | Histogram | `route`、`method` | 同上 | API 时延 p50/p95/p99 |
 | `superade_run_transitions_total` | Counter | `from`、`to`（run 状态枚举） | `service.applyRunTransition` / `claim` / `markBlocked` / 租约回收 | 编排骨架：吞吐、打回率、review 积压代理 |
 | `superade_trigger_outcomes_total` | Counter | `outcome`（wake/steer/block/notify/...） | `service.recordOutcome` | 叫醒语义是否按预期分发 |
-| `superade_inbound_callbacks_total` | Counter | `provider`（feishu/gitlab/...，repo webhook 记 `repo`）、`verdict`（`accept`/`reject`/`duplicate`/`dropped`/`pending_claim`/`limited`/`error`） | `handler.replyInbound`、限流与默认拒绝路径 | 回调拒绝率、重放风暴、误配告警 |
+| `superade_inbound_callbacks_total` | Counter | `provider`（feishu/gitlab/...，repo webhook 记 `repo`）、`verdict`（`accept`/`reject`/`duplicate`/`dropped`/`pending_claim`/`limited`/`error`） | `handler.replyInbound`、限流与默认拒绝路径、`service.IngestFeishuEvent`（长连接入站，MISON-35） | 回调拒绝率、重放风暴、误配告警 |
+| `superade_integration_ws_connected` | Gauge | `provider`、`integration_id` | `integration/feishu.Client.serve` 连接建立/断开 | 出站长连接存活（飞书事件是否还在进来的第一信号） |
+| `superade_integration_ws_reconnects_total` | Counter | `provider`、`reason`（`endpoint_fail`/`dial_fail`/`read_error`/`heartbeat_timeout`/`closed`） | `integration/feishu.Client.Run` 重连前 | 重连风暴、凭据失效告警 |
 | `superade_leases_reclaimed_total` | Counter | `to`（queued/orphaned/cancelled） | `service.RecoverExpiredLeases` | daemon 掉线/卡死的最早信号 |
 | `superade_audit_append_duration_seconds` | Histogram | —（单值） | `audit.Appender.OnAppend` → main 装配 | 链头行锁竞争、事件脊柱写慢 |
 | `go_*` / `process_*` | 标准集 | — | client_golang collectors | goroutine 泄漏、内存、FD |

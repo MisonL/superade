@@ -20,6 +20,7 @@ cmd/*            → internal/handler → internal/service → internal/domain
 | `internal/handler` | 传输层：路由、JWT 解析、作用域、授权收口、错误信封 `{"error":{code,message,details}}` |
 | `internal/store` | 连接池打开、迁移执行器（嵌入 `migrations/`），`sqlc/` 为生成的查询代码，勿手改 |
 | `internal/harness` | 执行 harness 适配接缝：统一 `Adapter`/能力协商 + registry（Claude Code、Qwen Code；`--harness auto` 按优先级选型） |
+| `internal/integration` | 外部生态协议适配（飞书出站长连接/事件规范化/自检；只认协议不碰数据库，入站事件交 `service` 三要件管道） |
 
 ## 一次写请求的路径
 
@@ -30,6 +31,23 @@ cmd/*            → internal/handler → internal/service → internal/domain
 3. 同一事务里 `audit.Appender.Append` 追加审计事件；提交即"业务变更与审计留痕"原子成立。
 4. 状态机迁移唯一入口是 `service` 里的 transition 函数：先判边（`illegal_transition`），
    占用态再校验 `lease_epoch`（`fenced`），进 `review` 再过证据核验（`evidence_unverified`）。
+
+## 飞书入站的信任边界（MISON-35）
+
+飞书事件走**出站**长连接（`internal/integration/feishu`）：服务端主动连开放平台，服务器
+不暴露入站端口，内网私有部署天然可用。这条通道的信任模型与 HTTP 回调入口不同，但三要件
+一条不绕：
+
+- 要件 (a)（来源可信）由连接承担：建立连接要用应用凭据换取 endpoint（app_secret 以
+  secret scope=integration 信封存库，明文只在内存过境，任何 GET/日志/错误文本不回显）；
+  帧级再交叉校验事件 `app_id` 与集成配置一致，不一致整帧 reject 并入事件脊柱。
+- 要件 (b) allowlist 与 (c) 身份映射与 HTTP 入口共用 `applyInboundChecks`；未绑定身份进
+  `pending_claim`，绑定前绝不建单。机器人/应用主体按 machine 处理，不产单也不进认领队列。
+- 可靠性顺序：事件先去重检查，再进建单事务（去重行与 issue、`channel_binding` 同事务原子），
+  处理成功才回 200 ACK；系统故障回 500 让平台重投。链上的 `inbound.accept` 在事务提交后
+  才写，"已接受"与"单已建"严格同向。
+- 消息内容按不可信数据：文本/提及数量/分片重组总量都有上限，超限截断或整组作废；
+  重组缓存有 TTL 与条目上限，防对端头字段撑爆内存。
 
 ## 项目可见性与仓库交汇（MISON-14）
 

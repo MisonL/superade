@@ -100,28 +100,6 @@ func (h *Handler) replyInbound(r *http.Request, w http.ResponseWriter, verdict s
 		h.mapDomainError(r.Context(), w, err)
 		return
 	}
-	h.metrics.ObserveInbound(inboundProvider(r), inboundVerdictLabel(verdict))
+	h.metrics.ObserveInbound(inboundProvider(r), service.InboundVerdictLabel(verdict))
 	httpx.WriteJSON(w, verdict.Status, verdict.Body)
-}
-
-// inboundVerdictLabel 把对外判定归一到有限枚举：
-// accepted/duplicate/dropped/pending_claim 按 status 字段；带 error 字段一律 reject；
-// 识别不了的响应体按 reject 记账（宁可归类保守，不静默丢计数）。
-func inboundVerdictLabel(verdict service.InboundVerdict) string {
-	if _, hasErr := verdict.Body["error"]; hasErr {
-		return "reject"
-	}
-	if st, ok := verdict.Body["status"].(string); ok {
-		switch st {
-		case "accepted":
-			return "accept"
-		case "duplicate":
-			return "duplicate"
-		case "dropped":
-			return "dropped"
-		case "pending_claim":
-			return "pending_claim"
-		}
-	}
-	return "reject"
 }

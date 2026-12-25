@@ -25,7 +25,7 @@ func TestInboundVerdictLabel(t *testing.T) {
 		{"status-not-string", map[string]any{"status": 42}, "reject"},
 	}
 	for _, c := range cases {
-		if got := inboundVerdictLabel(inboundVerdictOf(c.body)); got != c.want {
+		if got := service.InboundVerdictLabel(inboundVerdictOf(c.body)); got != c.want {
 			t.Errorf("%s: label = %q, want %q", c.name, got, c.want)
 		}
 	}

@@ -16,6 +16,12 @@ package service
 // （X-Gitee-Token = base64(HMAC-SHA256(timestamp + LF + secret))，timestamp 取
 // X-Gitee-Timestamp 毫秒；事件名/身份从 Gitee payload 归一）；时间窗、去重、
 // allowlist、身份映射要件不变。
+// MISON-35（M3-E）起，飞书出站长连接入口与 HTTP 入口共用同一份三要件判定
+// （applyInboundChecks：allowlist + 身份映射，判定不过照写事件脊柱，不为飞书旁路）。
+// 两入口的差量只在要件 (a) 的承载方式：HTTP 走逐条 HMAC 验签，去重先落
+// external_event_dedup；长连接的凭据认证发生在建连（AppID/AppSecret 换 endpoint、
+// 平台按应用鉴权下发帧），事件级再核 payload.app_id 与配置一致，去重改在
+// 建 issue 的事务内落行（评审 P0：ACK/落库必须与业务写原子，见 feishu_inbound.go）。
 
 import (
 	"context"
@@ -207,7 +213,7 @@ func (s *Service) HandleIntegrationEvent(ctx context.Context, provider string, h
 			"该 provider 被多个 workspace 配置，暂不支持归属判定"), nil
 	}
 	it := rows[0]
-	allow, kinds := integrationAllowlist(it.Config)
+	allow, kinds := integrationAllowlist(it.Config, provider)
 	cfg := webhookConfig{
 		WorkspaceID: it.WorkspaceID, Provider: provider, Target: it.ID,
 		SignAlgo: it.SignAlgo, HeaderName: it.HeaderName,
@@ -224,7 +230,7 @@ func knownProvider(p string) bool {
 	return false
 }
 
-// processInbound 是三要件的串行执行器。拒绝也写事件脊柱；系统故障返回 error。
+// processInbound 是三要件的串行执行器（HTTP 入口）。拒绝也写事件脊柱；系统故障返回 error。
 func (s *Service) processInbound(ctx context.Context, cfg webhookConfig, header http.Header, body []byte) (InboundVerdict, error) {
 	// —— (a) 验签 + 时间窗 ——
 	verdict, ev, err := s.verifySignature(ctx, cfg, header, body)
@@ -235,7 +241,7 @@ func (s *Service) processInbound(ctx context.Context, cfg webhookConfig, header 
 		s.auditInboundBestEffort(ctx, cfg.WorkspaceID, cfg.Provider, cfg.Target, "inbound.reject", verdict.Body)
 		return *verdict, nil
 	}
-	// 事件 id 与去重（同 (a) 要件内）。
+	// 事件 id（同 (a) 要件内的去重键）。
 	eventID := strings.TrimSpace(header.Get("X-Event-Id"))
 	if eventID == "" {
 		eventID = strings.TrimSpace(ev.EventID)
@@ -244,65 +250,123 @@ func (s *Service) processInbound(ctx context.Context, cfg webhookConfig, header 
 		sum := sha256.Sum256(body)
 		eventID = hex.EncodeToString(sum[:])[:32]
 	}
+	verdict, ident, err := s.applyInboundGate(ctx, cfg, eventID, ev)
+	if verdict == nil {
+		return InboundVerdict{}, err
+	}
+	if InboundVerdictLabel(*verdict) == "accept" {
+		// HTTP 入口的接受留痕（谁在何时递了什么）。
+		s.auditInboundBestEffort(ctx, cfg.WorkspaceID, cfg.Provider, cfg.Target, "inbound.accept", map[string]any{
+			"event": ev.Event, "event_id": eventID, "identity": ident.State,
+		})
+	}
+	return *verdict, err
+}
+
+// inboundIdentity 是 (c) 要件的判定明细：state ∈ bound|machine|pending_claim；
+// bound 时携带映射到的 workspace 用户。
+type inboundIdentity struct {
+	State  string
+	UserID string
+}
+
+// applyInboundGate 是 HTTP 回调入口的管道尾：(a) event_id 去重先落（该入口没有
+// 业务事务，事件声明先记是终态语义），再进共用检查段 applyInboundChecks。
+// 飞书长连接不走这里——它的去重与建单在同一业务事务里原子落库（P0 修复：
+// 先 ACK+去重、后建单会在滚动重启时永久吞掉事件），只复用检查段。
+// 返回 nil verdict 表示系统错误。
+func (s *Service) applyInboundGate(ctx context.Context, cfg webhookConfig, eventID string, ev inboundEvent) (*InboundVerdict, inboundIdentity, error) {
+	ident := inboundIdentity{State: "machine"}
+	// —— (a) 事件 id 去重 ——
 	if _, derr := s.q().InsertEventDedup(ctx, sqlc.InsertEventDedupParams{
 		ID: ids.New(), WorkspaceID: cfg.WorkspaceID, Provider: cfg.Provider, ExternalEventID: eventID,
 	}); derr != nil {
 		if isUniqueViolation(derr) {
-			return InboundVerdict{Status: http.StatusOK, Body: map[string]any{"status": "duplicate"}}, nil
+			v := InboundVerdict{Status: http.StatusOK, Body: map[string]any{"status": "duplicate"}}
+			return &v, ident, nil
 		}
 		if !errors.Is(derr, pgx.ErrNoRows) {
-			return InboundVerdict{}, newError(httpStatusInternal, "insert_dedup", derr.Error())
+			return nil, ident, newError(httpStatusInternal, "insert_dedup", derr.Error())
 		}
 	}
+	return s.applyInboundChecks(ctx, cfg, eventID, ev, ident)
+}
+
+// applyInboundChecks 是两条入站入口共用的 (b) allowlist + (c) 身份映射段。
+// 只负责：拒绝/挂起/丢弃时写脊柱、返回判定与身份明细；不写 accept 留痕、
+// 不做去重落库——接受留痕由入口方在自身完成语义（HTTP 回执 / WS 建单事务
+// 提交）之后补记，避免「链上 accepted 但业务没发生」的窗口。
+func (s *Service) applyInboundChecks(ctx context.Context, cfg webhookConfig, eventID string, ev inboundEvent, ident inboundIdentity) (*InboundVerdict, inboundIdentity, error) {
 	// —— (b) 事件类型 allowlist ——
 	if !ev.allow(cfg) {
 		s.auditInboundBestEffort(ctx, cfg.WorkspaceID, cfg.Provider, cfg.Target, "inbound.dropped", map[string]any{
 			"event": ev.Event, "event_id": eventID, "reason": "event_not_allowlisted",
 		})
-		return InboundVerdict{Status: http.StatusAccepted, Body: map[string]any{
-			"status": "dropped", "reason": "event_not_allowlisted"}}, nil
+		v := InboundVerdict{Status: http.StatusAccepted, Body: map[string]any{
+			"status": "dropped", "reason": "event_not_allowlisted"}}
+		return &v, ident, nil
 	}
 	// —— (c) 外部身份映射 ——
-	identityState := "machine"
 	if ev.ExternalUserID != "" {
 		ext, qerr := s.q().GetExternalIdentity(ctx, sqlc.GetExternalIdentityParams{
 			WorkspaceID: cfg.WorkspaceID, Provider: cfg.Provider, ExternalUserID: ev.ExternalUserID,
 		})
 		switch {
 		case qerr == nil && ext.UserID != nil && *ext.UserID != "":
-			identityState = "bound"
+			ident = inboundIdentity{State: "bound", UserID: *ext.UserID}
 		case qerr != nil && !errors.Is(qerr, pgx.ErrNoRows):
-			return InboundVerdict{}, newError(httpStatusInternal, "get_external_identity", qerr.Error())
+			return nil, ident, newError(httpStatusInternal, "get_external_identity", qerr.Error())
 		default:
-			// 未绑定：落/复用 pending_claim，绑定前绝不起 run。
+			// 未绑定：落/复用 pending_claim，绑定前绝不起 run/建单。
 			if _, gerr := s.q().GetPendingClaim(ctx, sqlc.GetPendingClaimParams{
 				WorkspaceID: cfg.WorkspaceID, Provider: cfg.Provider, ExternalUserID: ev.ExternalUserID,
 			}); gerr != nil {
 				if !errors.Is(gerr, pgx.ErrNoRows) {
-					return InboundVerdict{}, newError(httpStatusInternal, "get_pending_claim", gerr.Error())
+					return nil, ident, newError(httpStatusInternal, "get_pending_claim", gerr.Error())
 				}
 				payload, _ := json.Marshal(map[string]any{"event": ev.Event, "event_id": eventID})
 				if _, ierr := s.q().InsertPendingClaim(ctx, sqlc.InsertPendingClaimParams{
 					ID: ids.New(), WorkspaceID: cfg.WorkspaceID, Provider: cfg.Provider,
 					ExternalUserID: ev.ExternalUserID, Payload: payload,
 				}); ierr != nil && !isUniqueViolation(ierr) {
-					return InboundVerdict{}, newError(httpStatusInternal, "insert_pending_claim", ierr.Error())
+					return nil, ident, newError(httpStatusInternal, "insert_pending_claim", ierr.Error())
 				}
 			}
 			s.auditInboundBestEffort(ctx, cfg.WorkspaceID, cfg.Provider, cfg.Target, "inbound.pending_claim", map[string]any{
 				"event": ev.Event, "event_id": eventID, "external_user_id": ev.ExternalUserID,
 			})
-			return InboundVerdict{Status: http.StatusAccepted, Body: map[string]any{
+			ident.State = "pending_claim"
+			v := InboundVerdict{Status: http.StatusAccepted, Body: map[string]any{
 				"status": "pending_claim",
 				"note":   "外部身份未绑定；绑定前不会起 run",
-			}}, nil
+			}}
+			return &v, ident, nil
 		}
 	}
-	// 三要件全过：接受并留痕。P1a 最小集不在此处执行后续动作（证据核验仍走 VCS 拉取）。
-	s.auditInboundBestEffort(ctx, cfg.WorkspaceID, cfg.Provider, cfg.Target, "inbound.accept", map[string]any{
-		"event": ev.Event, "event_id": eventID, "identity": identityState,
-	})
-	return InboundVerdict{Status: http.StatusOK, Body: map[string]any{"status": "accepted"}}, nil
+	// allowlist + 身份均通过：接受（未留痕——留痕时机由入口方决定）。
+	v := InboundVerdict{Status: http.StatusOK, Body: map[string]any{"status": "accepted"}}
+	return &v, ident, nil
+}
+
+// InboundVerdictLabel 把 InboundVerdict 归一到指标枚举（与 handler 回复共用口径；
+// WS 入口在 service 层记账时也走它，避免两处映射漂移）。
+func InboundVerdictLabel(v InboundVerdict) string {
+	if _, hasErr := v.Body["error"]; hasErr {
+		return "reject"
+	}
+	if st, ok := v.Body["status"].(string); ok {
+		switch st {
+		case "accepted":
+			return "accept"
+		case "duplicate":
+			return "duplicate"
+		case "dropped":
+			return "dropped"
+		case "pending_claim":
+			return "pending_claim"
+		}
+	}
+	return "reject"
 }
 
 func (e inboundEvent) allow(cfg webhookConfig) bool {
@@ -462,8 +526,10 @@ func rejectInbound(status int, code, msg string) InboundVerdict {
 }
 
 // integrationAllowlist 读取 integration.config 的回调配置：
-// event_kinds 数组（缺省 = 常见仓库事件三件套）、allow_all_events 布尔。
-func integrationAllowlist(raw []byte) (allowAny bool, kinds []string) {
+// event_kinds 数组、allow_all_events 布尔。缺省 allowlist 按 provider 分派：
+// 仓库类通道沿用事件三件套（MISON-12 口径）；飞书长连接只承诺建单来源事件，
+// 其它类型必须显式加 allowlist（未知类型丢弃并记脊柱，不静默放行）。
+func integrationAllowlist(raw []byte, provider string) (allowAny bool, kinds []string) {
 	var cfg map[string]any
 	if len(raw) > 0 {
 		_ = json.Unmarshal(raw, &cfg)
@@ -479,7 +545,11 @@ func integrationAllowlist(raw []byte) (allowAny bool, kinds []string) {
 		}
 	}
 	if len(kinds) == 0 && !allowAny {
-		kinds = []string{"pipeline", "merge_request", "push"}
+		if provider == "feishu" {
+			kinds = []string{"im.message.receive_v1"}
+		} else {
+			kinds = []string{"pipeline", "merge_request", "push"}
+		}
 	}
 	return allowAny, kinds
 }

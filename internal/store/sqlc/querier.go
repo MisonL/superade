@@ -106,6 +106,9 @@ type Querier interface {
 	// 事件脊柱（SPEC-P1-02 §8 / SPEC-P1-03 §6）：链头串行 + append-only 事件。
 	// 创世：无链头时建 last_seq=0 / last_hash=32 字节全零；已有链头不覆盖（0 行返回）。
 	EnsureChainHead(ctx context.Context, arg EnsureChainHeadParams) (ChainHead, error)
+	// 长连接 IM 路径先查后写：去重行的落库与建单事务原子（见 service/feishu_inbound.go
+	// MISON-35 P0 修复），这里只做「是否已消费过」的前置判定。
+	EventDedupExists(ctx context.Context, arg EventDedupExistsParams) (int32, error)
 	ExistsProjectMember(ctx context.Context, arg ExistsProjectMemberParams) (bool, error)
 	ExistsProjectRepo(ctx context.Context, arg ExistsProjectRepoParams) (bool, error)
 	// 租约过期回收：返回需要按状态机回收的 run（Claimed/Preparing → Queued，Working → Orphaned）。
@@ -121,10 +124,16 @@ type Querier interface {
 	GetAuthSessionByTokenHash(ctx context.Context, tokenHash []byte) (AuthSession, error)
 	GetBudget(ctx context.Context, arg GetBudgetParams) (Budget, error)
 	GetChainHead(ctx context.Context, workspaceID string) (ChainHead, error)
+	// 入站幂等终防线：thread_id 存飞书 message_id（0015 部分唯一索引同口径）。
+	GetChannelBindingByMessage(ctx context.Context, arg GetChannelBindingByMessageParams) (ChannelBinding, error)
 	GetComment(ctx context.Context, arg GetCommentParams) (Comment, error)
 	GetEncryptionKey(ctx context.Context, arg GetEncryptionKeyParams) (EncryptionKey, error)
 	GetExternalIdentity(ctx context.Context, arg GetExternalIdentityParams) (ExternalIdentity, error)
 	GetFirstProjectRepo(ctx context.Context, arg GetFirstProjectRepoParams) (Repo, error)
+	// MISON-35（M3-E）飞书入站：integration 配置面与入站通道绑定。
+	// WS 侧按连接归属的 integration id 复核（行可能在运行期被删/改）。
+	GetIntegrationByID(ctx context.Context, id string) (Integration, error)
+	GetIntegrationByWorkspace(ctx context.Context, arg GetIntegrationByWorkspaceParams) (Integration, error)
 	GetInvitationByToken(ctx context.Context, token string) (Invitation, error)
 	GetIssue(ctx context.Context, arg GetIssueParams) (Issue, error)
 	GetIssueByNumber(ctx context.Context, arg GetIssueByNumberParams) (Issue, error)
@@ -201,6 +210,7 @@ type Querier interface {
 	// 台账占位即去重：同 (budget, period, level) 只有第一次插入会影响 1 行，
 	// 影响 0 行 = 本期该阈值已告警过，调用方据此不再发通知（恰好一次的落点）。
 	InsertBudgetAlert(ctx context.Context, arg InsertBudgetAlertParams) (pgconn.CommandTag, error)
+	InsertChannelBinding(ctx context.Context, arg InsertChannelBindingParams) (ChannelBinding, error)
 	// daemon 转录上报：(run_id, seq, src) 主键即重放去重键。0 行（ErrNoRows）表示
 	// 该 seq 已入库 —— 断线重放的正常路径，不算错误，用量等副作用不得二次应用。
 	InsertDaemonRunEvent(ctx context.Context, arg InsertDaemonRunEventParams) (RunEvent, error)
@@ -208,6 +218,8 @@ type Querier interface {
 	InsertEventDedup(ctx context.Context, arg InsertEventDedupParams) (ExternalEventDedup, error)
 	InsertPendingClaim(ctx context.Context, arg InsertPendingClaimParams) (PendingClaim, error)
 	IssueRequestReview(ctx context.Context, arg IssueRequestReviewParams) (Issue, error)
+	// 出站长连接监督器轮询用：只取已验证（active）的配置行。
+	ListActiveIntegrationsByProvider(ctx context.Context, provider string) ([]Integration, error)
 	// mention-candidates（SPEC-P1-03 §5）：当前空间可见 agent 的候选集，模糊过滤在 service 层做。
 	ListAgentCandidates(ctx context.Context, workspaceID string) ([]ListAgentCandidatesRow, error)
 	// 绑定视图（GET /agents/{id}/skills）：只回名字与 revision，不外泄正文。
@@ -392,6 +404,7 @@ type Querier interface {
 	TransitionRunState(ctx context.Context, arg TransitionRunStateParams) (Run, error)
 	UnbindProjectRepo(ctx context.Context, arg UnbindProjectRepoParams) error
 	UpdateCommentContent(ctx context.Context, arg UpdateCommentContentParams) (Comment, error)
+	UpdateIntegrationConfigOnly(ctx context.Context, arg UpdateIntegrationConfigOnlyParams) (Integration, error)
 	UpdateInvitationStatus(ctx context.Context, arg UpdateInvitationStatusParams) (Invitation, error)
 	UpdateIssue(ctx context.Context, arg UpdateIssueParams) (Issue, error)
 	UpdateIssueAssignee(ctx context.Context, arg UpdateIssueAssigneeParams) (Issue, error)
@@ -414,6 +427,10 @@ type Querier interface {
 	// 同键幂等 upsert：不重复行；DO UPDATE 的 WHERE 保证"已绑定他人"时不改写
 	// （零行返回，服务层回读区分冲突），解绑/换绑不在本期范围。
 	UpsertExternalIdentity(ctx context.Context, arg UpsertExternalIdentityParams) (ExternalIdentity, error)
+	// 首建或密钥轮换：整行按新值落，status 由调用方给（轮换后必须重新 verify），
+	// verified_at 清零——凭据变了，旧的连通性结论不再成立。
+	// 仅改 config 的更新走 UpdateIntegrationConfigOnly，不清验证态。
+	UpsertIntegrationConfig(ctx context.Context, arg UpsertIntegrationConfigParams) (Integration, error)
 	UpsertMembership(ctx context.Context, arg UpsertMembershipParams) (Membership, error)
 	UpsertProjectBudget(ctx context.Context, arg UpsertProjectBudgetParams) (Budget, error)
 	UpsertProjectMember(ctx context.Context, arg UpsertProjectMemberParams) (ProjectMember, error)
