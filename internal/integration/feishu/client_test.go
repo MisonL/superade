@@ -165,6 +165,11 @@ func TestClientConnectEventAck(t *testing.T) {
 		if err == nil {
 			w.ack <- got
 		}
+		// 服务端下行 ping：客户端必须回 pong 控制帧。
+		writeFrame(t, ws, controlFrame(7, 42, msgTypePing))
+		if resp, err := readFrame(ws); err == nil {
+			w.ack <- resp
+		}
 		// 保持连接直到测试结束（由 client ctx 取消收尾）。
 		time.Sleep(2 * time.Second)
 	})
@@ -199,6 +204,15 @@ func TestClientConnectEventAck(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("no ack sent")
+	}
+	// 事件 ACK 之后入库（评审 P0：先 ACK 会让重启/DB 抖动永久吞事件）。
+	select {
+	case pong := <-w.ack:
+		if pong.Method != methodControl || pong.typeOf() != msgTypePong {
+			t.Fatalf("expected pong response to server ping, got %+v", pong)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("no pong response to server ping")
 	}
 	// 连接态指标：在线期间为 1。
 	if v := gaugeValue(t, m, "superade_integration_ws_connected"); v != 1 {
@@ -334,7 +348,7 @@ func TestClientReconnectAfterServerClose(t *testing.T) {
 func TestClientEndpointFailureNoSecretLeak(t *testing.T) {
 	f := newFakeFeishu(t, 514)
 	w := &wsEvent{evs: make(chan Event, 1), ack: make(chan Frame, 1)}
-	var buf bytes.Buffer
+	var buf syncBuf
 	c := NewClient(Deps{
 		IntegrationID: "itg_x", AppID: "cli_testapp", AppSecret: "super-secret-test-pass",
 		BaseURL: f.apiSrv.URL, HTTP: f.apiSrv.Client(),
@@ -346,15 +360,17 @@ func TestClientEndpointFailureNoSecretLeak(t *testing.T) {
 		},
 	})
 	ctx, cancel := context.WithCancel(context.Background())
-	go c.Run(ctx)
+	done := make(chan struct{})
+	go func() { c.Run(ctx); close(done) }()
 	time.Sleep(400 * time.Millisecond)
 	cancel()
+	<-done // join：读日志前 Run 协程必须退出（-race）
 	select {
 	case ev := <-w.evs:
 		t.Fatalf("nothing should ingest on bootstrap failure: %+v", ev)
 	default:
 	}
-	if !f.endpointOk && !strings.Contains(buf.String(), "endpoint bootstrap failed") {
+	if strings.Count(buf.String(), "endpoint bootstrap failed") == 0 {
 		t.Fatalf("log should record failure: %q", buf.String())
 	}
 	if strings.Contains(buf.String(), "super-secret-test-pass") {
@@ -396,4 +412,144 @@ func counterValue(t *testing.T, m *observability.Metrics, name string) float64 {
 	}
 	t.Fatalf("counter %s not present", name)
 	return 0
+}
+
+// TestClientIngestErrorAcks500 钉 P0 修复的契约面：入库系统故障必须回
+// code=500 的 ACK（请求飞书重投），而不是 200 把事件确认掉。
+func TestClientIngestErrorAcks500(t *testing.T) {
+	f := newFakeFeishu(t, 0)
+	ackCh := make(chan Frame, 2)
+	f.setConnHook(func(ws *websocket.Conn) {
+		awaitHandshake(t, ws)
+		writeFrame(t, ws, dataEventFrame(eventJSON("ERR"), 501))
+		if got, err := readFrame(ws); err == nil {
+			ackCh <- got
+		}
+		time.Sleep(1200 * time.Millisecond)
+	})
+	c := NewClient(Deps{
+		IntegrationID: "itg_err", AppID: "cli_testapp", AppSecret: "s-test-pass",
+		BaseURL: f.apiSrv.URL, HTTP: f.apiSrv.Client(),
+		Metrics: observability.NewMetrics(), Log: log.New(io.Discard, "", 0),
+		BackoffBase: 30 * time.Millisecond, BackoffMax: 200 * time.Millisecond,
+		Ingest: func(ctx context.Context, ev Event) (IngestResult, error) {
+			return IngestResult{Verdict: "error"}, context.DeadlineExceeded
+		},
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go c.Run(ctx)
+	select {
+	case ack := <-ackCh:
+		var resp struct {
+			Code int `json:"code"`
+		}
+		if err := json.Unmarshal(ack.Payload, &resp); err != nil {
+			t.Fatalf("ack payload = %s", ack.Payload)
+		}
+		if resp.Code != 500 {
+			t.Fatalf("ingest failure must ack 500 (redelivery), got %d: %s", resp.Code, ack.Payload)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("no ack after ingest error")
+	}
+}
+
+// TestClientHeartbeatTimeout 钉静默断线检测：服务端保持 TCP 但不发帧，
+// 读超时后按 heartbeat_timeout 重连（CHANGELOG 承诺的能力）。
+func TestClientHeartbeatTimeout(t *testing.T) {
+	f := newFakeFeishu(t, 0)
+	held := make(chan struct{})
+	f.setConnHook(func(ws *websocket.Conn) {
+		awaitHandshake(t, ws)
+		once := sync.Once{}
+		once.Do(func() { close(held) })
+		// 挂住不发任何帧，直到客户端超时断开。
+		ws.SetReadLimit(1 << 20)
+		for {
+			if _, _, err := ws.ReadMessage(); err != nil {
+				return
+			}
+		}
+	})
+	m := observability.NewMetrics()
+	c := NewClient(Deps{
+		IntegrationID: "itg_hb", AppID: "cli_testapp", AppSecret: "s-test-pass",
+		BaseURL: f.apiSrv.URL, HTTP: f.apiSrv.Client(),
+		Metrics: m, Log: log.New(io.Discard, "", 0),
+		BackoffBase: 20 * time.Millisecond, BackoffMax: 100 * time.Millisecond,
+		ReadDeadline: 300 * time.Millisecond, // 测试缝：把静默判定压到亚秒级
+		Ingest: func(ctx context.Context, ev Event) (IngestResult, error) {
+			return IngestResult{Verdict: "accept"}, nil
+		},
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go c.Run(ctx)
+	<-held
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if f.conns() >= 2 && counterWithReason(t, m, "heartbeat_timeout") >= 1 {
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	t.Fatalf("heartbeat timeout reconnect not observed: conns=%d", f.conns())
+}
+
+func counterWithReason(t *testing.T, m *observability.Metrics, reason string) float64 {
+	t.Helper()
+	mfs, err := m.Registry().Gather()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, mf := range mfs {
+		if mf.GetName() != "superade_integration_ws_reconnects_total" {
+			continue
+		}
+		for _, metric := range mf.GetMetric() {
+			got := false
+			for _, l := range metric.GetLabel() {
+				if l.GetName() == "reason" && l.GetValue() == reason {
+					got = true
+				}
+			}
+			if got {
+				return metric.GetCounter().GetValue()
+			}
+		}
+	}
+	return 0
+}
+
+// TestCombineBounds 直接钉分片缓存的内存防线（评审 P1：sum 由对端头字段控制）。
+func TestCombineBounds(t *testing.T) {
+	c := NewClient(Deps{IntegrationID: "x", Ingest: func(context.Context, Event) (IngestResult, error) {
+		return IngestResult{}, nil
+	}})
+	// sum 超上限：拒收、不分配。
+	if c.combine("m_big", maxFragments+1, 0, []byte("x")) != nil {
+		t.Fatal("sum above bound must be rejected")
+	}
+	if len(c.snapshotFrags()) != 0 {
+		t.Fatalf("oversized sum must not allocate fragment state: %d", len(c.snapshotFrags()))
+	}
+	// 零长度分片也要记为已到（评审 P3-11），否则永不凑齐。
+	if c.combine("m_zero", 2, 0, nil) != nil {
+		t.Fatal("first empty part should be held")
+	}
+	if got := c.combine("m_zero", 2, 1, []byte("a")); string(got) != "a" {
+		t.Fatalf("reassembled = %q", got)
+	}
+	// 重组总量超预算：整组作废。
+	big := make([]byte, (maxReassembled/2)+1)
+	if c.combine("m_huge", 2, 0, big) != nil {
+		t.Fatal("part 0 held")
+	}
+	if c.combine("m_huge", 2, 1, big) != nil {
+		t.Fatal("over-budget reassembly must drop the set")
+	}
+	if _, ok := c.snapshotFrags()["m_huge"]; ok {
+		t.Fatal("over-budget fragment set must be removed")
+	}
 }

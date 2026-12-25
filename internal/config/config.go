@@ -3,10 +3,10 @@ package config
 import (
 	"errors"
 	"fmt"
-	"net/url"
 	"os"
 	"strings"
 
+	"github.com/superade/superade/internal/integration/feishu"
 	"github.com/superade/superade/internal/keystore"
 )
 
@@ -51,12 +51,11 @@ func Load() (Config, error) {
 	if c.DatabaseURL == "" {
 		return c, errors.New("config: SUPERADE_DATABASE_URL is required")
 	}
-	// MISON-35：飞书域名只接受无凭据、无查询的 http(s) origin（部署级输入同样校验）。
+	// MISON-35：飞书域名按传输安全口径校验（https origin；http 仅回环——凭据
+	// 会 POST 到该 origin，明文出站对非回环地址直接拒绝启动，不静默降级）。
 	if c.FeishuBaseURL != "" {
-		u, uerr := url.Parse(c.FeishuBaseURL)
-		if uerr != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" ||
-			u.User != nil || u.RawQuery != "" {
-			return c, errors.New("config: SUPERADE_FEISHU_BASE_URL must be an http(s) origin")
+		if verr := feishu.ValidateBaseURL(c.FeishuBaseURL); verr != nil {
+			return c, errors.New("config: SUPERADE_FEISHU_BASE_URL invalid: " + verr.Error())
 		}
 	}
 	if c.KeyProvider == "file" && c.KeyFile == "" && os.Getenv("SUPERADE_KEY_JWT") == "" {

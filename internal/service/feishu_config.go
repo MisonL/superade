@@ -90,79 +90,85 @@ func (s *Service) PutFeishuIntegration(ctx context.Context, sub authz.Subject, i
 		return FeishuIntegrationView{}, err
 	}
 
-	q := s.q()
-	existing, gerr := q.GetIntegrationByWorkspace(ctx, sqlc.GetIntegrationByWorkspaceParams{
-		WorkspaceID: wsID, Provider: "feishu",
-	})
-	hasExisting := gerr == nil
-	if gerr != nil && !errors.Is(gerr, pgx.ErrNoRows) {
-		return FeishuIntegrationView{}, newError(httpStatusInternal, "get_integration", gerr.Error())
-	}
-
-	// 密钥：给了就落信封（已有行则 Rotate，保行身份连续）；没给沿用。
-	var secretRef *string
-	if hasExisting {
-		secretRef = existing.SecretRef
-	}
-	if secret != "" {
-		if s.secrets == nil {
-			return FeishuIntegrationView{}, newError(httpStatusInternal, "secret_box_missing", "密钥服务未装配")
-		}
-		if secretRef != nil && *secretRef != "" {
-			if rerr := s.secrets.Rotate(ctx, q, *secretRef, []byte(secret)); rerr != nil {
-				return FeishuIntegrationView{}, newError(httpStatusInternal, "rotate_integration_secret", rerr.Error())
-			}
-		} else {
-			sid, serr := s.secrets.SealScoped(ctx, q, wsID, "integration:feishu", []byte(secret), "integration")
-			if serr != nil {
-				return FeishuIntegrationView{}, newError(httpStatusInternal, "seal_integration_secret", serr.Error())
-			}
-			secretRef = &sid
-		}
-	}
-
-	// 配置合并：凭据变化时旧 bot 身份作废（可能换了应用），只改绑定则保留。
-	keepBot := secret == "" && hasExisting
-	var prev feishuConfig
-	if hasExisting {
-		prev, _ = parseFeishuConfig(existing.Config)
-	}
-	next := feishuConfig{AppID: appID, ChatBindings: bindings, EventKinds: kinds}
-	if keepBot {
-		next.BotOpenID, next.BotName = prev.BotOpenID, prev.BotName
-	}
-	raw, merr := json.Marshal(next)
-	if merr != nil {
-		return FeishuIntegrationView{}, newError(httpStatusInternal, "marshal_config", merr.Error())
-	}
-
+	// 治理写（信封密钥 + 集成行 + 审计）必须同一事务（docs/architecture.md
+	// 「业务写 + 审计同事务」，评审 P2）：审计失败则整体回滚，不留下
+	// 「凭据已换/配置已改但链上无痕」或「密文覆盖而 integration 行没写」的中间态。
 	var row sqlc.Integration
-	if hasExisting && secret == "" {
-		row, err = q.UpdateIntegrationConfigOnly(ctx, sqlc.UpdateIntegrationConfigOnlyParams{
-			WorkspaceID: wsID, Provider: "feishu", Config: raw,
+	err = s.wsTx(ctx, wsID, func(tx pgx.Tx, q *sqlc.Queries) error {
+		existing, gerr := q.GetIntegrationByWorkspace(ctx, sqlc.GetIntegrationByWorkspaceParams{
+			WorkspaceID: wsID, Provider: "feishu",
 		})
-	} else {
-		status := "unverified"
-		if !hasExisting && secret == "" {
-			status = "disabled" // 只存了 app_id 没存密钥：不参与自动连接，verify 前不可用
+		hasExisting := gerr == nil
+		if gerr != nil && !errors.Is(gerr, pgx.ErrNoRows) {
+			return newError(httpStatusInternal, "get_integration", gerr.Error())
 		}
-		id := ""
+		// 密钥：给了就落信封（已有行则 Rotate，保行身份连续）；没给沿用。
+		secretRef := (*string)(nil)
 		if hasExisting {
-			id = existing.ID
-		} else {
-			id = ids.New()
+			secretRef = existing.SecretRef
 		}
-		row, err = q.UpsertIntegrationConfig(ctx, sqlc.UpsertIntegrationConfigParams{
-			ID: id, WorkspaceID: wsID, Provider: "feishu", Config: raw,
-			SecretRef: secretRef, SignAlgo: "hmac-sha256", HeaderName: "x-signature",
-			Status: status,
-		})
-	}
+		if secret != "" {
+			if s.secrets == nil {
+				return newError(httpStatusInternal, "secret_box_missing", "密钥服务未装配")
+			}
+			if secretRef != nil && *secretRef != "" {
+				if rerr := s.secrets.Rotate(ctx, q, *secretRef, []byte(secret)); rerr != nil {
+					return newError(httpStatusInternal, "rotate_integration_secret", rerr.Error())
+				}
+			} else {
+				sid, serr := s.secrets.SealScoped(ctx, q, wsID, "integration:feishu", []byte(secret), "integration")
+				if serr != nil {
+					return newError(httpStatusInternal, "seal_integration_secret", serr.Error())
+				}
+				secretRef = &sid
+			}
+		}
+		// 配置合并：凭据变化时旧 bot 身份作废（可能换了应用），只改绑定则保留。
+		keepBot := secret == "" && hasExisting
+		var prev feishuConfig
+		if hasExisting {
+			prev, _ = parseFeishuConfig(existing.Config)
+		}
+		next := feishuConfig{AppID: appID, ChatBindings: bindings, EventKinds: kinds}
+		if keepBot {
+			next.BotOpenID, next.BotName = prev.BotOpenID, prev.BotName
+		}
+		raw, merr := json.Marshal(next)
+		if merr != nil {
+			return newError(httpStatusInternal, "marshal_config", merr.Error())
+		}
+		if hasExisting && secret == "" {
+			row, err = q.UpdateIntegrationConfigOnly(ctx, sqlc.UpdateIntegrationConfigOnlyParams{
+				WorkspaceID: wsID, Provider: "feishu", Config: raw,
+			})
+			if err != nil {
+				return newError(httpStatusInternal, "update_integration", err.Error())
+			}
+		} else {
+			status := "unverified"
+			if !hasExisting && secret == "" {
+				status = "disabled" // 只存了 app_id 没存密钥：不参与自动连接，verify 前不可用
+			}
+			id := ids.New()
+			if hasExisting {
+				id = existing.ID
+			}
+			row, err = q.UpsertIntegrationConfig(ctx, sqlc.UpsertIntegrationConfigParams{
+				ID: id, WorkspaceID: wsID, Provider: "feishu", Config: raw,
+				SecretRef: secretRef, SignAlgo: "hmac-sha256", HeaderName: "x-signature",
+				Status: status,
+			})
+			if err != nil {
+				return newError(httpStatusInternal, "upsert_integration", err.Error())
+			}
+		}
+		if _, aerr := s.appendAudit(ctx, tx, wsID, sub, "integration.config", "integration", row.ID, "", "",
+			map[string]any{"app_id": appID, "chat_bindings": len(bindings), "secret_updated": secret != ""}); aerr != nil {
+			return aerr
+		}
+		return nil
+	})
 	if err != nil {
-		return FeishuIntegrationView{}, newError(httpStatusInternal, "upsert_integration", err.Error())
-	}
-	if err := s.writeAuditTxStyle(ctx, wsID, sub, "integration.config", "integration", row.ID,
-		map[string]any{"app_id": appID, "chat_bindings": len(bindings), "secret_updated": secret != ""}); err != nil {
 		return FeishuIntegrationView{}, err
 	}
 	return s.feishuViewFromRow(ctx, row)
@@ -230,25 +236,19 @@ func (s *Service) VerifyFeishuIntegration(ctx context.Context, sub authz.Subject
 		out["token_verified"] = false
 		out["failure"] = "tenant_access_token"
 		out["reason"] = feishuFailureText(terr)
-		s.auditInboundBestEffort(ctx, wsID, "feishu", row.ID, "integration.verify_failed", out)
+		_ = s.writeAuditTxStyle(ctx, wsID, sub, "integration.verify_failed", "integration", row.ID,
+			map[string]any{"failure": out["failure"], "reason": out["reason"]})
 		return out, newError(http.StatusUnprocessableEntity, "integration_verify_failed",
 			"飞书凭据校验失败（见 details.reason）").
 			withDetails("failure", "tenant_access_token", "reason", feishuFailureText(terr))
 	}
 	out["token_verified"] = true
 
+	botOK := false
+	var botOpenID, botName string
 	if bot, berr := api.BotInfo(vctx, token); berr == nil && strings.TrimSpace(bot.OpenID) != "" {
-		cfg.BotOpenID = strings.TrimSpace(bot.OpenID)
-		cfg.BotName = strings.TrimSpace(bot.AppName)
-		raw, merr := json.Marshal(cfg)
-		if merr == nil {
-			if _, uerr := q.UpdateIntegrationConfigOnly(ctx, sqlc.UpdateIntegrationConfigOnlyParams{
-				WorkspaceID: wsID, Provider: "feishu", Config: raw,
-			}); uerr == nil {
-				out["bot_open_id"] = cfg.BotOpenID
-				out["bot_name"] = cfg.BotName
-			}
-		}
+		botOK, botOpenID, botName = true, strings.TrimSpace(bot.OpenID), strings.TrimSpace(bot.AppName)
+		out["bot_open_id"], out["bot_name"] = botOpenID, botName
 	} else if berr != nil {
 		out["bot_note"] = "机器人信息不可读（未开启或权限不足）：@机器人判定退化为宽松模式"
 	}
@@ -257,23 +257,43 @@ func (s *Service) VerifyFeishuIntegration(ctx context.Context, sub authz.Subject
 		out["longconn"] = false
 		out["failure"] = "ws_endpoint"
 		out["reason"] = feishuFailureText(eerr)
-		s.auditInboundBestEffort(ctx, wsID, "feishu", row.ID, "integration.verify_failed", out)
+		_ = s.writeAuditTxStyle(ctx, wsID, sub, "integration.verify_failed", "integration", row.ID,
+			map[string]any{"failure": out["failure"], "reason": out["reason"]})
 		return out, newError(http.StatusUnprocessableEntity, "integration_verify_failed",
 			"长连接通道申请失败（应用可能未开启事件订阅长连接模式，见 details.reason）").
 			withDetails("failure", "ws_endpoint", "reason", feishuFailureText(eerr))
 	}
 	out["longconn"] = true
 
-	if _, verr := q.MarkIntegrationVerified(ctx, sqlc.MarkIntegrationVerifiedParams{
-		WorkspaceID: wsID, Provider: "feishu",
-	}); verr != nil {
-		return nil, newError(httpStatusInternal, "mark_integration_verified", verr.Error())
+	// 外呼已完成；bot 回写 + 置 active + 审计同一事务（评审 P2：治理写与留痕原子）。
+	// 与并发 PUT 的窗口（配置以本次读到的 cfg 为底）由管理员低频操作容忍，
+	// 且并发 PUT 会清验证态、下一轮 verify 会重新收敛。
+	cfg.BotOpenID, cfg.BotName = botOpenID, botName
+	if !botOK {
+		cfg.BotOpenID, cfg.BotName = "", "" // 读不到 bot 即清空旧结论，不残留上一应用身份
+	}
+	raw, merr := json.Marshal(cfg)
+	if merr != nil {
+		return nil, newError(httpStatusInternal, "marshal_config", merr.Error())
+	}
+	if werr := s.wsTx(ctx, wsID, func(tx pgx.Tx, q *sqlc.Queries) error {
+		if _, uerr := q.UpdateIntegrationConfigOnly(ctx, sqlc.UpdateIntegrationConfigOnlyParams{
+			WorkspaceID: wsID, Provider: "feishu", Config: raw,
+		}); uerr != nil {
+			return newError(httpStatusInternal, "update_integration_config", uerr.Error())
+		}
+		if _, verr := q.MarkIntegrationVerified(ctx, sqlc.MarkIntegrationVerifiedParams{
+			WorkspaceID: wsID, Provider: "feishu",
+		}); verr != nil {
+			return newError(httpStatusInternal, "mark_integration_verified", verr.Error())
+		}
+		_, aerr := s.appendAudit(ctx, tx, wsID, sub, "integration.verify", "integration", row.ID, "", "",
+			map[string]any{"app_id": cfg.AppID, "bot_bound": botOK, "longconn": true})
+		return aerr
+	}); werr != nil {
+		return nil, werr
 	}
 	out["status"] = "active"
-	if err := s.writeAuditTxStyle(ctx, wsID, sub, "integration.verify", "integration", row.ID,
-		map[string]any{"app_id": cfg.AppID, "bot_bound": out["bot_open_id"] != nil, "longconn": true}); err != nil {
-		return nil, err
-	}
 	return out, nil
 }
 

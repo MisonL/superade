@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strings"
 	"time"
@@ -36,20 +37,60 @@ func (a API) client() *http.Client {
 	if a.HTTP != nil {
 		return a.HTTP
 	}
-	return &http.Client{Timeout: 15 * time.Second}
+	return &http.Client{Timeout: 15 * time.Second, CheckRedirect: refuseRedirect}
 }
 
-func (a API) resolve(path string) (string, error) {
+// refuseRedirect 绝不跟随重定向：Go 对 307/308 会带原始 POST 体重放，
+// app_secret 会因此发给重定向目标（评审 P1）。3xx 直接按失败处理。
+func refuseRedirect(_ *http.Request, _ []*http.Request) error {
+	return http.ErrUseLastResponse
+}
+
+func (a API) normalized() string {
 	base := strings.TrimRight(a.BaseURL, "/")
 	if base == "" {
 		base = DefaultBaseURL
 	}
+	return base
+}
+
+// resolve 校验 base URL 并拼端点。凭据会 POST 到这个 origin，所以 http
+// 只允许回环（本地/测试的显式部署形态，与 desktop 的 127.0.0.1 收敛同口径）；
+// 非回环一律 https。链接本地/元数据 IP 即使在 http 分支也直接拒绝。
+func (a API) resolve(path string) (string, error) {
+	base := a.normalized()
 	u, err := url.Parse(base)
-	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" ||
-		u.User != nil || u.RawQuery != "" || strings.Contains(base, "#") {
+	if err != nil || u.Host == "" || u.User != nil || u.RawQuery != "" ||
+		u.Fragment != "" || strings.Contains(base, "#") ||
+		(u.Path != "" && u.Path != "/") {
 		return "", fmt.Errorf("feishu: invalid api base url")
 	}
-	return base + path, nil
+	switch u.Scheme {
+	case "https":
+	case "http":
+		if !isLoopbackHost(u.Hostname()) {
+			return "", fmt.Errorf("feishu: plaintext http base url only allowed for loopback")
+		}
+	default:
+		return "", fmt.Errorf("feishu: invalid api base url scheme")
+	}
+	return strings.TrimRight(base, "/") + path, nil
+}
+
+// ValidateBaseURL 是部署级飞书域名单一校验口径（config.Load 与 resolve 共用）：
+// https origin，或 http 仅限回环（本地/测试形态）；无路径/查询/凭据/片段。
+func ValidateBaseURL(raw string) error {
+	a := API{BaseURL: raw}
+	_, err := a.resolve("")
+	return err
+}
+
+func isLoopbackHost(host string) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip, err := netip.ParseAddr(host)
+	return err == nil && ip.IsLoopback()
 }
 
 // apiEnvelope 是开放平台通用响应外层。
@@ -190,7 +231,22 @@ func (a API) LongConnEndpoint(ctx context.Context, appID, appSecret string) (End
 	if err != nil {
 		return EndpointInfo{}, err
 	}
-	if !strings.HasPrefix(out.Data.URL, "wss://") && !strings.HasPrefix(out.Data.URL, "ws://") {
+	// 传输信任边界（评审 P1：长连接路径的要件 (a) 就压在这条连接是否真连上
+	// 官方端点上）：base 为 https 时端点只接受 wss；ws:// 仅在 base 本身是
+	// http 回环（本地/测试显式部署形态）时允许。端点主机由 bootstrap 响应
+	// 给出（msg-frontier.*），无法按 base 主机钉死，故用传输加密作下界。
+	u, perr := url.Parse(out.Data.URL)
+	if perr != nil || u.Host == "" || u.User != nil {
+		return EndpointInfo{}, fmt.Errorf("feishu: endpoint returned invalid url")
+	}
+	secureBase := strings.HasPrefix(strings.ToLower(a.normalized()), "https://")
+	switch u.Scheme {
+	case "wss":
+	case "ws":
+		if secureBase {
+			return EndpointInfo{}, fmt.Errorf("feishu: plaintext ws endpoint refused on https deployment")
+		}
+	default:
 		return EndpointInfo{}, fmt.Errorf("feishu: endpoint returned non-ws url")
 	}
 	return EndpointInfo{URL: out.Data.URL, ClientConfig: out.Data.ClientConfig}, nil

@@ -106,6 +106,9 @@ type Querier interface {
 	// 事件脊柱（SPEC-P1-02 §8 / SPEC-P1-03 §6）：链头串行 + append-only 事件。
 	// 创世：无链头时建 last_seq=0 / last_hash=32 字节全零；已有链头不覆盖（0 行返回）。
 	EnsureChainHead(ctx context.Context, arg EnsureChainHeadParams) (ChainHead, error)
+	// 长连接 IM 路径先查后写：去重行的落库与建单事务原子（见 service/feishu_inbound.go
+	// MISON-35 P0 修复），这里只做「是否已消费过」的前置判定。
+	EventDedupExists(ctx context.Context, arg EventDedupExistsParams) (int32, error)
 	ExistsProjectMember(ctx context.Context, arg ExistsProjectMemberParams) (bool, error)
 	ExistsProjectRepo(ctx context.Context, arg ExistsProjectRepoParams) (bool, error)
 	// 租约过期回收：返回需要按状态机回收的 run（Claimed/Preparing → Queued，Working → Orphaned）。

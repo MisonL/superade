@@ -9,6 +9,26 @@ import (
 	"context"
 )
 
+const eventDedupExists = `-- name: EventDedupExists :one
+SELECT 1 AS found FROM external_event_dedup
+WHERE workspace_id = $1 AND provider = $2 AND external_event_id = $3
+`
+
+type EventDedupExistsParams struct {
+	WorkspaceID     string `json:"workspace_id"`
+	Provider        string `json:"provider"`
+	ExternalEventID string `json:"external_event_id"`
+}
+
+// 长连接 IM 路径先查后写：去重行的落库与建单事务原子（见 service/feishu_inbound.go
+// MISON-35 P0 修复），这里只做「是否已消费过」的前置判定。
+func (q *Queries) EventDedupExists(ctx context.Context, arg EventDedupExistsParams) (int32, error) {
+	row := q.db.QueryRow(ctx, eventDedupExists, arg.WorkspaceID, arg.Provider, arg.ExternalEventID)
+	var found int32
+	err := row.Scan(&found)
+	return found, err
+}
+
 const getChannelBindingByMessage = `-- name: GetChannelBindingByMessage :one
 SELECT id, workspace_id, provider, issue_id, chat_id, thread_id, direction, created_at FROM channel_binding
 WHERE workspace_id = $1 AND provider = $2 AND chat_id = $3 AND thread_id = $4 AND direction = 'in'

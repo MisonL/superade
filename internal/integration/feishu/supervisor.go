@@ -63,6 +63,7 @@ type Supervisor struct {
 }
 
 type runningConn struct {
+	id          string // 仅用于可观测日志：停的是哪条连接
 	cancel      context.CancelFunc
 	fingerprint string
 	done        chan struct{}
@@ -128,7 +129,7 @@ func (sup *Supervisor) reconcile(ctx context.Context) {
 	for _, rc := range toStop {
 		rc.cancel()
 		<-rc.done
-		sup.logf("connection stopped")
+		sup.logf("connection stopped for integration %s", shortID(rc.id))
 	}
 
 	for id, creds := range desired {
@@ -145,7 +146,7 @@ func (sup *Supervisor) reconcile(ctx context.Context) {
 func (sup *Supervisor) start(ctx context.Context, creds IntegrationCreds) {
 	runCtx, cancel := context.WithCancel(ctx)
 	done := make(chan struct{})
-	rc := &runningConn{cancel: cancel, fingerprint: creds.fingerprint(), done: done}
+	rc := &runningConn{id: creds.ID, cancel: cancel, fingerprint: creds.fingerprint(), done: done}
 	sup.mu.Lock()
 	if _, dup := sup.conns[creds.ID]; dup {
 		sup.mu.Unlock()

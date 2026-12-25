@@ -88,3 +88,9 @@ RETURNING *;
 -- 入站幂等终防线：thread_id 存飞书 message_id（0015 部分唯一索引同口径）。
 SELECT * FROM channel_binding
 WHERE workspace_id = $1 AND provider = $2 AND chat_id = $3 AND thread_id = $4 AND direction = 'in';
+
+-- name: EventDedupExists :one
+-- 长连接 IM 路径先查后写：去重行的落库与建单事务原子（见 service/feishu_inbound.go
+-- MISON-35 P0 修复），这里只做「是否已消费过」的前置判定。
+SELECT 1 AS found FROM external_event_dedup
+WHERE workspace_id = $1 AND provider = $2 AND external_event_id = $3;

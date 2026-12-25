@@ -24,6 +24,8 @@ const (
 	defaultBackoffOn  = 2 * time.Second
 	defaultBackoffMax = 120 * time.Second
 	dialTimeout       = 30 * time.Second
+	maxFragments      = 64      // sum 头字段的协议合理上限（飞书正常分片远小于此）
+	maxReassembled    = 4 << 20 // 重组事件总字节上限（与单帧读上限同量级）
 	fragTTL           = 60 * time.Second
 	fragMaxEntries    = 128
 	// readGrace 叠在 2 倍心跳周期之上：超过即认定静默断线（官方实现同量级口径）。
@@ -32,7 +34,8 @@ const (
 
 // IngestResult 是一次事件投递的回调结果（由 service 层入站管道产出）。
 type IngestResult struct {
-	// Verdict ∈ accepted|duplicate|dropped|pending_claim|reject|error（与入站指标同枚举）。
+	// Verdict ∈ accept|duplicate|dropped|pending_claim|reject|error（与入站指标同枚举）。
+	// error 表示系统故障：客户端回 500 ACK 请求飞书重投（去重与建单同事务，重投安全）。
 	Verdict string
 	IssueID string
 }
@@ -48,12 +51,15 @@ type Deps struct {
 	Metrics       *observability.Metrics
 
 	// 测试缝（生产留空取默认）。
-	Dialer        *websocket.Dialer
-	HTTP          *http.Client
-	BackoffBase   time.Duration
-	BackoffMax    time.Duration
-	PingInterval  time.Duration
-	HandshakePing func() // 连接建立后回调（契约测试用）
+	Dialer       *websocket.Dialer
+	HTTP         *http.Client
+	BackoffBase  time.Duration
+	BackoffMax   time.Duration
+	PingInterval time.Duration
+	// ReadDeadline 覆盖「2x 心跳 + 宽限」的静默断线判定（契约测试专用）。
+	ReadDeadline time.Duration
+	// HandshakePing 在连接建立后回调（契约测试用）。
+	HandshakePing func()
 }
 
 // Client 是一条飞书出站长连接：bootstrap -> dial -> 收帧 -> ACK -> 交 Ingest，
@@ -76,7 +82,9 @@ type Client struct {
 
 type fragment struct {
 	parts [][]byte
+	have  []bool
 	got   int
+	total int
 	seen  time.Time
 }
 
@@ -236,8 +244,12 @@ func (c *Client) serve(ctx context.Context) (string, bool) {
 	}()
 
 	live := true
+	deadline := 2*c.ping() + readGrace
+	if c.deps.ReadDeadline > 0 {
+		deadline = c.deps.ReadDeadline
+	}
 	for ctx.Err() == nil {
-		_ = conn.SetReadDeadline(time.Now().Add(2*c.ping() + readGrace))
+		_ = conn.SetReadDeadline(time.Now().Add(deadline))
 		msgType, data, err := conn.ReadMessage()
 		if err != nil {
 			if ctx.Err() != nil {
@@ -279,14 +291,14 @@ func (c *Client) handleControl(frame Frame, write func(Frame) error) {
 	}
 }
 
-// handleData 处理业务帧：分片重组 -> 先 ACK（3s 约束，SDK 同序）-> 交 Ingest。
+// handleData 处理业务帧：分片重组 -> 交 Ingest 落库 -> 按结果 ACK（200 消费 / 500 重投）。
 func (c *Client) handleData(ctx context.Context, frame Frame, write func(Frame) error) {
 	hs := headers(frame.Headers)
 	sum, seq := hs.int(hdrSum), hs.int(hdrSeq)
 	if sum > 1 {
 		full := c.combine(hs.str(hdrMessageID), sum, seq, frame.Payload)
 		if full == nil {
-			return // 等待其余分片，凑齐后再 ACK（官方 SDK 行为）
+			return // 等待其余分片，凑齐后再 ACK+处理（官方 SDK 行为）
 		}
 		frame.Payload = full
 	}
@@ -294,43 +306,54 @@ func (c *Client) handleData(ctx context.Context, frame Frame, write func(Frame) 
 	case msgTypeEvent:
 	case msgTypeCard:
 		// 卡片回调属 M3-F（回推/审批按钮）范围：ACK 防重推，内容忽略。
-		c.sendAck(frame, write)
+		c.sendAckCode(frame, 200, write)
 		return
 	default:
 		return
 	}
-	c.sendAck(frame, write)
+	// ACK 在入库尝试之后发出（官方 SDK 同序：响应码反映 handler 结果）。
+	// 成功/终态 → 200（不再重投）；系统错误 → 500（飞书重投，service 侧
+	// 去重行与建单同事务、失败未提交，重放安全——评审 P0：先 ACK 后入库
+	// 会在重启/DB 抖动时永久吞掉事件）。入库是本地事务、典型毫秒级；
+	// 超 3s 未 ACK 时飞书会重投，并发双投由事件去重唯一键消解。
 	ev, err := ParseEvent(frame.Payload)
 	if err != nil {
 		c.logf("event parse failed, dropped: %v", err)
+		c.sendAckCode(frame, 200, write) // 畸形事件重投也不会更好：确认消费
 		return
 	}
 	// 每事件独立超时：一条慢入库不能永久占住读循环。
 	ingestCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
 	res, ierr := c.deps.Ingest(ingestCtx, ev)
+	cancel()
+	code := 200
+	if ierr != nil || res.Verdict == "error" {
+		code = 500 // 请求重投（未提交，重放安全）
+	}
+	c.sendAckCode(frame, code, write)
 	if ierr != nil {
 		c.logf("ingest error for event %s: %v", shortID(ev.EventID), ierr)
 		return
 	}
-	if res.Verdict != "accepted" && res.Verdict != "duplicate" {
+	if res.Verdict != "accept" && res.Verdict != "duplicate" {
 		c.logf("event %s -> %s", shortID(ev.EventID), res.Verdict)
 	}
 }
 
-func (c *Client) sendAck(frame Frame, write func(Frame) error) {
+func (c *Client) sendAckCode(frame Frame, code int, write func(Frame) error) {
 	ack := frame
-	ack.Payload = ackPayload
+	ack.Payload = ackPayloadFor(code)
 	ack.Headers = append(append([]Header(nil), frame.Headers...), Header{Key: hdrBizRT, Value: "0"})
 	if err := write(ack); err != nil {
 		c.logf("ack write failed: %v", err)
 	}
 }
 
-// combine 攒分片；凑齐返回完整 payload，否则 nil。缓存有 TTL 与容量上限，
-// 防止畸形 sum/seq 让内存无界增长。
+// combine 攒分片；凑齐返回完整 payload，否则 nil。sum 来自对端头字段，必须
+// 先夹到协议合理上限再分配（评审 P1：不设界时一帧 sum=1e8 就是 2.4GB 预分配，
+// 内存打爆是 runtime throw、recover 挡不住）；重组总字节同样有界。
 func (c *Client) combine(msgID string, sum, seq int, part []byte) []byte {
-	if msgID == "" || sum <= 0 || seq < 0 || seq >= sum {
+	if msgID == "" || sum <= 0 || sum > maxFragments || seq < 0 || seq >= sum {
 		return nil
 	}
 	c.fragMu.Lock()
@@ -339,7 +362,7 @@ func (c *Client) combine(msgID string, sum, seq int, part []byte) []byte {
 	c.sweepFragments(now)
 	f := c.fragments[msgID]
 	if f == nil || len(f.parts) != sum {
-		f = &fragment{parts: make([][]byte, sum), seen: now}
+		f = &fragment{parts: make([][]byte, sum), have: make([]bool, sum), seen: now}
 		if len(c.fragments) >= fragMaxEntries {
 			// 容量顶格：丢最旧一条（宁可少一帧，不可涨内存）。
 			var oldest string
@@ -354,9 +377,15 @@ func (c *Client) combine(msgID string, sum, seq int, part []byte) []byte {
 		c.fragments[msgID] = f
 	}
 	f.seen = now
-	if f.parts[seq] == nil {
-		f.parts[seq] = append([]byte(nil), part...)
+	if !f.have[seq] {
+		f.have[seq] = true
+		f.parts[seq] = append([]byte(nil), part...) // 零长度分片也要记为已到
 		f.got++
+		f.total += len(part)
+	}
+	if f.total > maxReassembled {
+		delete(c.fragments, msgID) // 重组超预算：整组作废（远端不可信，宁缺毋滥）
+		return nil
 	}
 	if f.got < sum {
 		return nil
@@ -439,10 +468,30 @@ func sleepCtx(ctx context.Context, d time.Duration) bool {
 	}
 }
 
-// shortID 把外部 id 截断成日志安全的短指纹（防 id 里夹带的内容灌日志）。
+// shortID 把外部 id 收成日志安全短指纹：rune 边界截断、只留可打印字符
+// （防换行伪造日志行与非法 UTF-8 进日志流）。
 func shortID(s string) string {
-	if len(s) <= 12 {
-		return s
+	var b []rune
+	for _, r := range s {
+		if len(b) >= 12 {
+			break
+		}
+		if r < 0x21 || r > 0x7e {
+			b = append(b, '.')
+			continue
+		}
+		b = append(b, r)
 	}
-	return s[:12]
+	return string(b)
+}
+
+// snapshotFrags 仅测试可见：当前分片缓存的浅拷贝。
+func (c *Client) snapshotFrags() map[string]*fragment {
+	c.fragMu.Lock()
+	defer c.fragMu.Unlock()
+	out := make(map[string]*fragment, len(c.fragments))
+	for k, v := range c.fragments {
+		out[k] = v
+	}
+	return out
 }

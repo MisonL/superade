@@ -68,6 +68,11 @@ func (m Message) BotMentioned(botOpenID string) bool {
 	return false
 }
 
+const (
+	maxMentions  = 200
+	maxTextRunes = 65536
+)
+
 type openID struct {
 	UnionID string `json:"union_id"`
 	UserID  string `json:"user_id"`
@@ -155,6 +160,11 @@ func ParseEvent(payload []byte) (Event, error) {
 		ChatType:  strings.TrimSpace(body.Message.ChatType),
 		Type:      strings.TrimSpace(body.Message.MessageType),
 	}
+	// 对端可控的工作量上限（评审 P1）：mentions 数量与文本长度先夹界再做
+	// O(n×m) 的占位符替换；截断是有界降级，不是静默丢事件。
+	if len(body.Message.Mentions) > maxMentions {
+		body.Message.Mentions = body.Message.Mentions[:maxMentions]
+	}
 	for _, mt := range body.Message.Mentions {
 		if id := strings.TrimSpace(mt.ID.OpenID); id != "" {
 			msg.MentionOpenIDs = append(msg.MentionOpenIDs, id)
@@ -178,6 +188,9 @@ func extractText(content string, mentions []mention) string {
 	}
 	if err := json.Unmarshal([]byte(content), &c); err != nil {
 		return ""
+	}
+	if r := []rune(c.Text); len(r) > maxTextRunes {
+		c.Text = string(r[:maxTextRunes])
 	}
 	out := c.Text
 	for _, m := range mentions {

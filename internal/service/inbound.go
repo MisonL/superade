@@ -16,9 +16,12 @@ package service
 // （X-Gitee-Token = base64(HMAC-SHA256(timestamp + LF + secret))，timestamp 取
 // X-Gitee-Timestamp 毫秒；事件名/身份从 Gitee payload 归一）；时间窗、去重、
 // allowlist、身份映射要件不变。
-// MISON-35（M3-E）起，飞书出站长连接入口复用 applyInboundGate：去重/allowlist/
-// 身份三段与 HTTP 入口完全同一条管道；要件 (a) 的验签由长连接的应用凭据在传输层
-// 完成（能收到帧即已过连接认证）——不为飞书旁路，任一要件不过照样记事件脊柱。
+// MISON-35（M3-E）起，飞书出站长连接入口与 HTTP 入口共用同一份三要件判定
+// （applyInboundChecks：allowlist + 身份映射，判定不过照写事件脊柱，不为飞书旁路）。
+// 两入口的差量只在要件 (a) 的承载方式：HTTP 走逐条 HMAC 验签，去重先落
+// external_event_dedup；长连接的凭据认证发生在建连（AppID/AppSecret 换 endpoint、
+// 平台按应用鉴权下发帧），事件级再核 payload.app_id 与配置一致，去重改在
+// 建 issue 的事务内落行（评审 P0：ACK/落库必须与业务写原子，见 feishu_inbound.go）。
 
 import (
 	"context"
@@ -247,9 +250,15 @@ func (s *Service) processInbound(ctx context.Context, cfg webhookConfig, header 
 		sum := sha256.Sum256(body)
 		eventID = hex.EncodeToString(sum[:])[:32]
 	}
-	verdict, _, err = s.applyInboundGate(ctx, cfg, eventID, ev)
+	verdict, ident, err := s.applyInboundGate(ctx, cfg, eventID, ev)
 	if verdict == nil {
 		return InboundVerdict{}, err
+	}
+	if InboundVerdictLabel(*verdict) == "accept" {
+		// HTTP 入口的接受留痕（谁在何时递了什么）。
+		s.auditInboundBestEffort(ctx, cfg.WorkspaceID, cfg.Provider, cfg.Target, "inbound.accept", map[string]any{
+			"event": ev.Event, "event_id": eventID, "identity": ident.State,
+		})
 	}
 	return *verdict, err
 }
@@ -261,10 +270,11 @@ type inboundIdentity struct {
 	UserID string
 }
 
-// applyInboundGate 是验签之后（或长连接传输层已认证之后）共用的管道尾：
-// event_id 去重 -> (b) 事件类型 allowlist -> (c) 身份映射/挂起 -> 接受留痕。
-// HTTP 回调与飞书出站长连接两条入口都汇到这里（MISON-35 口径「两种模式共享
-// 去重与身份逻辑」），任何入口都不得绕开这三段。返回 nil verdict 表示系统错误。
+// applyInboundGate 是 HTTP 回调入口的管道尾：(a) event_id 去重先落（该入口没有
+// 业务事务，事件声明先记是终态语义），再进共用检查段 applyInboundChecks。
+// 飞书长连接不走这里——它的去重与建单在同一业务事务里原子落库（P0 修复：
+// 先 ACK+去重、后建单会在滚动重启时永久吞掉事件），只复用检查段。
+// 返回 nil verdict 表示系统错误。
 func (s *Service) applyInboundGate(ctx context.Context, cfg webhookConfig, eventID string, ev inboundEvent) (*InboundVerdict, inboundIdentity, error) {
 	ident := inboundIdentity{State: "machine"}
 	// —— (a) 事件 id 去重 ——
@@ -279,6 +289,14 @@ func (s *Service) applyInboundGate(ctx context.Context, cfg webhookConfig, event
 			return nil, ident, newError(httpStatusInternal, "insert_dedup", derr.Error())
 		}
 	}
+	return s.applyInboundChecks(ctx, cfg, eventID, ev, ident)
+}
+
+// applyInboundChecks 是两条入站入口共用的 (b) allowlist + (c) 身份映射段。
+// 只负责：拒绝/挂起/丢弃时写脊柱、返回判定与身份明细；不写 accept 留痕、
+// 不做去重落库——接受留痕由入口方在自身完成语义（HTTP 回执 / WS 建单事务
+// 提交）之后补记，避免「链上 accepted 但业务没发生」的窗口。
+func (s *Service) applyInboundChecks(ctx context.Context, cfg webhookConfig, eventID string, ev inboundEvent, ident inboundIdentity) (*InboundVerdict, inboundIdentity, error) {
 	// —— (b) 事件类型 allowlist ——
 	if !ev.allow(cfg) {
 		s.auditInboundBestEffort(ctx, cfg.WorkspaceID, cfg.Provider, cfg.Target, "inbound.dropped", map[string]any{
@@ -325,10 +343,7 @@ func (s *Service) applyInboundGate(ctx context.Context, cfg webhookConfig, event
 			return &v, ident, nil
 		}
 	}
-	// 三要件全过：接受并留痕。后续动作（如 IM 建单）由调用方在此之后执行。
-	s.auditInboundBestEffort(ctx, cfg.WorkspaceID, cfg.Provider, cfg.Target, "inbound.accept", map[string]any{
-		"event": ev.Event, "event_id": eventID, "identity": ident.State,
-	})
+	// allowlist + 身份均通过：接受（未留痕——留痕时机由入口方决定）。
 	v := InboundVerdict{Status: http.StatusOK, Body: map[string]any{"status": "accepted"}}
 	return &v, ident, nil
 }

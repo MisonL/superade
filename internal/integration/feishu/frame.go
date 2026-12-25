@@ -100,7 +100,12 @@ func controlFrame(seq uint64, service int32, typ string) Frame {
 }
 
 // ackPayload 是事件帧的 ACK 载荷（协议固定响应体；data 空数组，SDK 同形）。
-var ackPayload = []byte(`{"code":200,"headers":{},"data":[]}`)
+var ackPayload = ackPayloadFor(200)
+
+// ackPayloadFor 生成指定响应码的 ACK 体：200=已消费；500=处理失败请求重投。
+func ackPayloadFor(code int) []byte {
+	return []byte(fmt.Sprintf(`{"code":%d,"headers":{},"data":[]}`, code))
+}
 
 // Marshal 序列化帧为 protobuf 线格式。required 标量恒写出（含零值）。
 func (f *Frame) Marshal() []byte {

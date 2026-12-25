@@ -254,6 +254,41 @@ func (f *fixtureFeishu) auditVerbs(wsID string) map[string]int {
 	return out
 }
 
+// spineReasons 按事件脊柱统计某动词下 payload.reason 的出现次数（评审要求：
+// 拒绝路径不只断言判定，还要断言"为什么被拒"落进了链上记录）。
+func (f *fixtureFeishu) spineReasons(wsID, verb string) map[string]int {
+	f.t.Helper()
+	events, err := f.q.ListAuditEvents(context.Background(), sqlc.ListAuditEventsParams{WorkspaceID: wsID, Seq: 0, Limit: 500})
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	out := map[string]int{}
+	for _, e := range events {
+		if e.Verb != verb {
+			continue
+		}
+		var p struct {
+			Reason string `json:"reason"`
+		}
+		_ = json.Unmarshal(e.Payload, &p)
+		r := p.Reason
+		if r == "" && e.Reason != nil {
+			r = *e.Reason
+		}
+		if r != "" {
+			out[r]++
+		}
+	}
+	return out
+}
+
+func (f *fixtureFeishu) mustSpineReason(wsID, verb, reason string) {
+	f.t.Helper()
+	if f.spineReasons(wsID, verb)[reason] == 0 {
+		f.t.Fatalf("spine %s missing reason=%q: %v", verb, reason, f.spineReasons(wsID, verb))
+	}
+}
+
 // inboundFeishuLabels 汇总 provider=feishu 的入站指标标签计数。
 func inboundFeishuLabels(t *testing.T, m *observability.Metrics) map[string]int {
 	t.Helper()
@@ -476,6 +511,7 @@ func TestMison35FeishuInbound(t *testing.T) {
 	if verbs["inbound.dropped"] == 0 {
 		t.Fatalf("audit spine missing inbound.dropped: %v", verbs)
 	}
+	f.mustSpineReason(wsID, "inbound.dropped", "chat_not_bound")
 
 	// (10) 未知事件类型 -> 丢弃并记脊柱（拒绝路径二）。
 	unknown := feishu.Event{EventID: "se_evt_unknown", EventType: "application.bot.menu_v6"}
@@ -486,6 +522,7 @@ func TestMison35FeishuInbound(t *testing.T) {
 	if ur.Verdict != "dropped" {
 		t.Fatalf("unknown event verdict = %+v", ur)
 	}
+	f.mustSpineReason(wsID, "inbound.dropped", "event_not_allowlisted")
 
 	// (11) 机器人自发消息 -> dropped（防回推链路自激）。
 	botSelf := feishuMessageEvent("se_evt_botself", "om_msg_102", "", "ou_bot_verified", "app", "oc_dev", "group", "已完成：收银机", false)
@@ -495,6 +532,50 @@ func TestMison35FeishuInbound(t *testing.T) {
 	}
 	if br.Verdict != "dropped" {
 		t.Fatalf("bot self verdict = %+v", br)
+	}
+	f.mustSpineReason(wsID, "inbound.dropped", "sender_is_bot")
+
+	// (11b) 已绑定群但未 @机器人 -> dropped(bot_not_mentioned)（防把群闲聊灌成 issue）。
+	if nm, err := f.domain.IngestFeishuEvent(ctx, integrationID,
+		feishuMessageEvent("se_evt_noment", "om_msg_109", "on_carol", "ou_carol", "user", "oc_dev", "group", "今天中午吃什么", false)); err != nil || nm.Verdict != "dropped" {
+		t.Fatalf("no-mention ingest = %+v err=%v", nm, err)
+	}
+	f.mustSpineReason(wsID, "inbound.dropped", "bot_not_mentioned")
+
+	// (11c) 真人 sender 但无任何外部 id（machine 态过了 allowlist）-> identity_unbound：
+	// 建单必须落在可回溯的 bound 身份上，匿名来源绝不产单。
+	if au, err := f.domain.IngestFeishuEvent(ctx, integrationID,
+		feishuMessageEvent("se_evt_anon", "om_msg_110", "", "", "visitor", "oc_dev", "group", "匿名求助", true)); err != nil || au.Verdict != "dropped" {
+		t.Fatalf("identity_unbound ingest = %+v err=%v", au, err)
+	}
+	f.mustSpineReason(wsID, "inbound.dropped", "identity_unbound")
+
+	// (11d) 帧内 app_id 与集成配置不符 -> reject + inbound.reject 留痕。
+	appMismatch := feishuMessageEvent("se_evt_appid", "om_msg_111", "on_carol", "ou_carol", "user", "oc_dev", "group", "换壳攻击", true)
+	appMismatch.AppID = "cli_evil"
+	am, err := f.domain.IngestFeishuEvent(ctx, integrationID, appMismatch)
+	if err != nil || am.Verdict != "reject" {
+		t.Fatalf("app_id mismatch = %+v err=%v", am, err)
+	}
+	f.mustSpineReason(wsID, "inbound.reject", "app_id_mismatch")
+
+	// (11e) 无 event_id 的事件按 message_id 回落去重：同一消息两次投递只消费一次。
+	noID1 := feishuMessageEvent("", "om_msg_112", "on_carol", "ou_carol", "user", "oc_dev", "group", "没有 event_id 的消息", true)
+	ni, err := f.domain.IngestFeishuEvent(ctx, integrationID, noID1)
+	if err != nil || ni.Verdict != "accept" || ni.IssueID == "" {
+		t.Fatalf("empty event_id ingest = %+v err=%v", ni, err)
+	}
+	var dedupHit int
+	if err := f.pool.QueryRow(ctx,
+		`SELECT count(*) FROM external_event_dedup WHERE workspace_id=$1 AND provider='feishu' AND external_event_id='msg:om_msg_112'`, wsID).Scan(&dedupHit); err != nil {
+		t.Fatal(err)
+	}
+	if dedupHit != 1 {
+		t.Fatalf("msg: fallback dedup row = %d, want 1", dedupHit)
+	}
+	noID2 := feishuMessageEvent("", "om_msg_112", "on_carol", "ou_carol", "user", "oc_dev", "group", "没有 event_id 的消息", true)
+	if nr, err := f.domain.IngestFeishuEvent(ctx, integrationID, noID2); err != nil || nr.Verdict != "duplicate" {
+		t.Fatalf("empty event_id replay = %+v err=%v", nr, err)
 	}
 
 	// (12) 凭据轮换：PUT 新 secret 清验证态；GET 两个 secret 都不回显；secret 行连续。
@@ -575,6 +656,19 @@ func TestMison35FeishuInbound(t *testing.T) {
 	if rr2.Verdict != "dropped" || rr2.IssueID != "" {
 		t.Fatalf("readonly mapped ingest = %+v, want dropped(creator_not_allowed)", rr2)
 	}
+	f.mustSpineReason(wsID, "inbound.dropped", "creator_not_allowed")
+
+	// (13c) 绑定项目被删后再投新消息：可见性失败是业务性拒绝 -> dropped(project_not_visible)
+	// 终态消费（不无限重投），且不会留下半个 issue。
+	if _, err := f.pool.Exec(ctx, `UPDATE project SET deleted_at = now() WHERE id='prj_m35'`); err != nil {
+		t.Fatal(err)
+	}
+	pv, err := f.domain.IngestFeishuEvent(ctx, integrationID,
+		feishuMessageEvent("se_evt_delproj", "om_msg_113", "on_carol", "ou_carol", "user", "oc_dev", "group", "项目没了还发", true))
+	if err != nil || pv.Verdict != "dropped" || pv.IssueID != "" {
+		t.Fatalf("deleted-project ingest = %+v err=%v", pv, err)
+	}
+	f.mustSpineReason(wsID, "inbound.dropped", "project_not_visible")
 
 	// (14) 事件脊柱完整 + 链自洽 + 指标分判定入账。
 	verbs = f.auditVerbs(wsID)
@@ -587,7 +681,9 @@ func TestMison35FeishuInbound(t *testing.T) {
 		t.Fatalf("chain verify: %v", err)
 	}
 	labels := inboundFeishuLabels(t, f.metrics)
-	if labels["accept"] == 0 || labels["pending_claim"] == 0 || labels["duplicate"] == 0 || labels["dropped"] == 0 {
-		t.Fatalf("inbound metrics labels = %v", labels)
+	for _, l := range []string{"accept", "pending_claim", "duplicate", "dropped", "reject"} {
+		if labels[l] == 0 {
+			t.Fatalf("inbound metrics missing label %s: %v", l, labels)
+		}
 	}
 }
