@@ -43,6 +43,8 @@
 | `superade_integration_ws_reconnects_total` | Counter | `provider`、`reason`（`endpoint_fail`/`dial_fail`/`read_error`/`heartbeat_timeout`/`closed`） | `integration/feishu.Client.Run` 重连前 | 重连风暴、凭据失效告警 |
 | `superade_feishu_outbound_total` | Counter | `target`（`chat`=群回推/`user`=私聊提醒）、`result`（`sent`/`error`/`suppressed`） | `service.FeishuSender.sendBatch/deferBatch`（MISON-36） | 回推成功率 = `sent/(sent+error)`；出站坏掉的第一信号 |
 | `superade_feishu_outbound_queue` | Gauge | `state`（`pending`/`inflight`/`failed`） | 投递循环每轮取数 | 队列积压（pending 持续涨=误配或飞书故障）；failed 涨=出站长期坏 |
+| `superade_run_dispatch_total` | Counter | `harness`（`claude-code`/`qwen-code`，注册表外折叠 `other`） | `handler.sendRunPrepare`（MISON-37） | 国产 harness 运行占比 = `qwen-code` / 总和；选型链路是否按注册优先级生效 |
+| `superade_vcs_readback_total` | Counter | `provider`（`gitlab`/`gitee`，越界折叠 `other`）、`op`（`pr_tip`/`ci_pipeline`）、`outcome`（`ok`/`error`） | `service.DefaultVerifier.verifyWithVCS`（MISON-37） | Gitee 回读失败率 = `provider="gitee"` 下 `error/(ok+error)`；CI 证据门是否被上游故障卡住 |
 | `superade_leases_reclaimed_total` | Counter | `to`（queued/orphaned/cancelled） | `service.RecoverExpiredLeases` | daemon 掉线/卡死的最早信号 |
 | `superade_audit_append_duration_seconds` | Histogram | —（单值） | `audit.Appender.OnAppend` → main 装配 | 链头行锁竞争、事件脊柱写慢 |
 | `go_*` / `process_*` | 标准集 | — | client_golang collectors | goroutine 泄漏、内存、FD |
@@ -109,6 +111,8 @@ PromQL 为起步值，按自己流量校准；`<ws>` 等按需加过滤。
 | 限流打满 | `sum(increase(superade_inbound_callbacks_total{verdict="limited"}[15m]))` | > 0 持续 | 容量不足或被刷，回调开始丢 |
 | 飞书回推失败率 | `sum(increase(superade_feishu_outbound_total{result="error"}[30m])) / sum(increase(superade_feishu_outbound_total[30m]))` | > 0.3 且样本 ≥ 10 | 出站坏掉：token/凭据失效、开放平台故障或应用被停用 |
 | 飞书出站积压 | `superade_feishu_outbound_queue{state="pending"}` | 持续 > 50 | 误配（集成非 active）或投递循环没跑；failed 同步增长则看 last_error |
+| 飞书出站终态失败 | `increase(superade_feishu_outbound_total{result="error"}[1h])` | 突增 | 5 次退避后落 failed 的行（`queue{state="failed"}` 增长），进 5.6 排查 |
+| Gitee CI 回读失败率 | `sum(increase(superade_vcs_readback_total{provider="gitee",outcome="error"}[30m])) / sum(increase(superade_vcs_readback_total{provider="gitee"}[30m]))` | > 0.2 且样本 ≥ 10 | Gitee 侧故障或凭据失效，证据核验门正在把 run 挤向 Blocked |
 | 租约回收尖峰 | `sum(increase(superade_leases_reclaimed_total[10m]))` | > 5 | daemon 掉线/卡死集中出现 |
 | 审计链写慢 | `histogram_quantile(0.95, rate(superade_audit_append_duration_seconds_bucket[15m]))` | > 0.5s | 链头行锁竞争，事件脊柱成为吞吐瓶颈 |
 | 5xx 比例 | `sum(rate(superade_http_requests_total{status=~"5.."}[5m])) / sum(rate(superade_http_requests_total[5m]))` | > 0.01 | 服务面异常总闸 |
@@ -161,6 +165,42 @@ PromQL 为起步值，按自己流量校准；`<ws>` 等按需加过滤。
 - 某指标缺行：计数向量没有首个观测前不出现，属预期；打一发请求验证链路。
 - 双实例部署：每进程各自导出，聚合与去重在 Prometheus 侧完成（`job`/`instance`
   标签区分）。
+
+### 5.6 飞书长连接断线（群里 @机器人不再建单/回推）
+
+1. 先看 `superade_integration_ws_connected{provider="feishu"}`：为 0 即连接不在。
+   出站长连接由 server 进程持有，断线只影响该进程视角，不需要动飞书后台。
+2. `superade_integration_ws_reconnects_total{provider="feishu"}` 按 reason 分诊：
+   - `endpoint_fail` 多 = 凭据失效/应用被停用（拿新 app_secret 重配
+     `PUT /integrations/feishu`，再 `POST …/verify` 重新自检；配置轮换会清验证态，
+     忘记重验会让入站整条链停摆——集成非 active 时长连接不重连）。
+   - `dial_fail` 多 = 出网被防火墙/代理挡（本部署只出不进，检查到开放平台域名的
+     出站可达）；`read_error`/`heartbeat_timeout` 随网络抖动，看是否收敛。
+   - `closed` 持续增长但 connected 反复回 1 = 平台侧踢连接（正常重连退避封顶内
+     可自愈；持续即查应用事件订阅配置）。
+3. 断线期间的补偿：飞书平台对未 ACK 事件会重投，重连后按 `external_event_dedup`
+   去重（`superade_inbound_callbacks_total{provider="feishu",verdict="duplicate"}`
+   短暂上升属预期），不会重复建单。
+4. 日志串联：`grep "feishu" server.log`（连接生命周期与每帧判定都有 request_id）。
+
+### 5.7 飞书推送失败定位（群里看不到回推 / 私聊没收到）
+
+1. 分层定位——先看队列再看外呼：`superade_feishu_outbound_queue{state}`。
+   pending 积压 = 投递循环没跑或集成非 active（非 active 时行保持 pending，
+   不误烧重试预算）；inflight 长期 > 0 = 单轮卡在网络；failed 增长 = 持续外呼失败。
+2. `superade_feishu_outbound_total{target,result}`：`chat|error` = 群回推坏，
+   `user|error` = 私聊坏；`suppressed` 多 = pref 关闭或无映射（不全是故障）。
+3. 取一行看真因：`SELECT kind,target_kind,state,attempts,last_error FROM feishu_outbound
+   WHERE state='failed' ORDER BY updated_at DESC LIMIT 10;`——`last_error` 已脱敏，
+   含飞书业务码（如 230002 拒绝、token 失效自动作废重试）。
+4. 常见误配：issue 没有 `channel_binding(direction='in')`（非群内建的单本就不回群，
+   只按 pref 走私聊）；私聊未开 `user_notify_pref`（飞书逐类 opt-in）或成员没有
+   `external_identity` 映射（静默回落站内，属预期不是故障）。
+5. 验证链路用集成页「发送测试消息」（`POST /integrations/feishu/test-message`）：
+   未激活/未绑定会显式报错码；失败 422 带脱敏 reason。
+6. Gitee/CI 侧把 run 挤成 Blocked（群里的「阻塞」卡片变多）时，
+   按 `superade_vcs_readback_total{outcome="error"}` 的 provider/op 下钻，
+   走 5.2 的凭据/网络排查。
 
 ## 6. 接入指引（给开发者）
 

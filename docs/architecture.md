@@ -20,7 +20,10 @@ cmd/*            → internal/handler → internal/service → internal/domain
 | `internal/handler` | 传输层：路由、JWT 解析、作用域、授权收口、错误信封 `{"error":{code,message,details}}` |
 | `internal/store` | 连接池打开、迁移执行器（嵌入 `migrations/`），`sqlc/` 为生成的查询代码，勿手改 |
 | `internal/harness` | 执行 harness 适配接缝：统一 `Adapter`/能力协商 + registry（Claude Code、Qwen Code；`--harness auto` 按优先级选型） |
-| `internal/integration` | 外部生态协议适配（飞书出站长连接/事件规范化/自检；只认协议不碰数据库，入站事件交 `service` 三要件管道） |
+| `internal/integration` | 外部生态协议适配（飞书出站长连接/事件规范化/发送面；只认协议不碰数据库，入站事件交 `service` 三要件管道） |
+| `internal/vcs` | 代码托管适配：`gitlab.go` / `gitee.go` 客户端 + 各自 webhook 验签，`router.go` 按 `repo.host_kind` 分派（证据核验与合并门的出站面） |
+| `internal/desktop` | MyGo 桌面开箱的决策核心：server/daemon 子进程监管、单实例锁、WebView 检测与浏览器降级判定（窗口绑定按 build tag `superade_mygo` 隔离，默认构建走降级） |
+| `cmd/desktop` | `superade-desktop run|doctor|version`：编排本机服务 + 承载前端（窗口或系统浏览器），数据默认全本地 |
 
 ## 一次写请求的路径
 
@@ -48,6 +51,32 @@ cmd/*            → internal/handler → internal/service → internal/domain
   才写，"已接受"与"单已建"严格同向。
 - 消息内容按不可信数据：文本/提及数量/分片重组总量都有上限，超限截断或整组作废；
   重组缓存有 TTL 与条目上限，防对端头字段撑爆内存。
+
+## 飞书回推与多渠道通知（MISON-36）
+
+- 回推触发集在 MISON-17 的通知挂点（`notifyRunTx` / `SetIssueStatus`）扩展：只对存在
+  `channel_binding(direction='in')` 的 issue 在五个关键节点（进待评审 / 打回含 reason /
+  阻塞含 inquire 问题摘要 / 合并 / 状态变更）回原 chat/thread。事件行与业务写同事务入队
+  （不存在"状态变了却没人知道"），外呼由 server 进程内投递循环（`service.FeishuSender`）
+  在事务外执行，不回压主流程；`feishu_outbound`（迁移 0016）是唯一事实源：pending/inflight/
+  sent/failed/suppressed + attempts，30s 起指数退避、5 次上限落 failed 留痕，多副本按
+  FOR UPDATE SKIP LOCKED 认领。
+- 投递判定按 `user_notify_pref`：飞书私聊逐类 opt-in，仅对有 `external_identity` 映射的
+  成员投递，无映射静默回落站内；email 渠道保持诚实报错。凭据只在内存态
+  （tenant_access_token 缓存 + secret_ref 信封），不进日志、URL 与消息内容——
+  `internal/service/mison36_feishu_out_pg_test.go` 有负向断言。
+
+## 桌面开箱与降级（MISON-34）
+
+- `cmd/desktop` 是薄壳：配置解析（flag>env>默认）→ `internal/desktop` 编排（单实例内核级
+  文件锁、server/daemon 子进程有界重启监管、日志/状态归集用户数据目录 0600）→ 前端承载。
+- WebView 检测与降级是全链可测的纯决策：`DetectWebview(boundShell)` + `DetectBrowser` →
+  `DecideFrontend(auto|webview|browser)`。窗口路径不可用（默认二进制未带 `superade_mygo`
+  绑定、Show/Run 失败）→ 降级系统默认浏览器并在 CLI 打提示语；两路皆无 → 输出恢复指引
+  后停掉半启动服务退出，绝不白屏或前台挂死。组件级串联冒烟见
+  `internal/desktop/mison37_headless_e2e_test.go`；GUI 人眼项按 README 桌面小节手工清单验收。
+- 数据默认全本地（127.0.0.1 + `~/.superade/desktop`），与「个人档代码不出本机」一致；
+  桌面不自建账号体系，复用 `superade init/login/daemon/doctor` 的既有契约。
 
 ## 项目可见性与仓库交汇（MISON-14）
 
@@ -147,7 +176,8 @@ cmd/*            → internal/handler → internal/service → internal/domain
 - PostgreSQL 17；DDL 在 `migrations/NNNN_*.up.sql`（附 `.down.sql`）。已编号：`0001_init`、
   `0002_identity`、`0003_issue_run_domain`、`0004_run_event_src`、`0005_pr_unit_lifecycle`、
   `0006_inbound_callback`、`0007_budget`、`0008_issue_context`、`0009_model_cost`、
-  `0010_dashboard_indexes`（纯索引）、`0012_notification_inbox`。编号不回改已发布的；
+  `0010_dashboard_indexes`（纯索引）、`0012_notification_inbox`、`0013_claim_record`、
+  `0014_skill_content`、`0015_feishu_inbound`、`0016_feishu_outbound`。编号不回改已发布的；
   新迁移按 MISON-5 分工表预留号（0011 归 MISON-27），并行 issue 不自挑编号。
   新增迁移要同时把 `*.up.sql` 追加进 `sqlc.yaml` 的 schema 列表（纯索引的可省），并跑 `sqlc vet && sqlc diff`。
 - 查询由 `sqlc` 从 `db/queries/*.sql` 生成到 `internal/store/sqlc`；修改后跑 `make sqlc` 并提交生成物。
