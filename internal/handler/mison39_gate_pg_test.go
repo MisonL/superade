@@ -1,0 +1,90 @@
+package handler_test
+
+// MISON-39（ADR-019）：验收门分级 HTTP 路由接线与鉴权矩阵。
+// 门判定的语义在 service 层（mison39_gate_pg_test.go 钉死），这里钉传输层：
+// 路由真实挂载、字段投影、agent token 的 actor 类型收口与未认证拦截。
+
+import (
+	"context"
+	"net/http"
+	"testing"
+)
+
+func TestMison39GateRoutesAndAuthz(t *testing.T) {
+	f := newFixture(t)
+	owner, _, wsID := f.bootstrap("g@x.cn", "gatews")
+	implID := f.seedAgent(wsID, "impl")
+	verifierID := f.seedAgent(wsID, "verifier")
+
+	tok := f.call("POST", "/api/v1/agents/"+implID+"/tokens", owner, "", map[string]any{"ttl_seconds": 600})
+	f.mustStatus(tok, http.StatusOK)
+	vtok := f.call("POST", "/api/v1/agents/"+verifierID+"/tokens", owner, "", map[string]any{"ttl_seconds": 600})
+	f.mustStatus(vtok, http.StatusOK)
+	implTok := tok.Data["access_token"].(string)
+	verifierTok := vtok.Data["access_token"].(string)
+
+	// 种一条 PR 行以查 GET /prs/{id}/gate（分级快照投影）。
+	ctx := context.Background()
+	_, err := f.pool.Exec(ctx,
+		`INSERT INTO repo (id, workspace_id, external_id, clone_url, host_kind) VALUES ('repo1',$1,'g/p','https://gitlab.example.com/g/p','gitlab')`, wsID)
+	if err != nil {
+		t.Fatalf("seed repo: %v", err)
+	}
+	_, err = f.pool.Exec(ctx,
+		`INSERT INTO pr_ref (id, workspace_id, repo_id, number, url, head_sha, gate_class, gate_categories)
+		 VALUES ('pr1',$1,'repo1',7,'https://gitlab.example.com/g/p/-/merge_requests/7','sha-x','critical','["migration_ddl"]'::jsonb)`, wsID)
+	if err != nil {
+		t.Fatalf("seed pr: %v", err)
+	}
+
+	// 未认证一律 401。
+	f.mustStatus(f.call("GET", "/api/v1/prs/pr1/gate", "", wsID, nil), http.StatusUnauthorized)
+
+	// GET 状态投影：分级与类别可见，请求列表为空数组而非 null。
+	r := f.call("GET", "/api/v1/prs/pr1/gate", owner, wsID, nil)
+	f.mustStatus(r, http.StatusOK)
+	if r.Data["gate_class"] != "critical" {
+		t.Fatalf("gate_class = %v", r.Data["gate_class"])
+	}
+	cats, ok := r.Data["categories"].([]any)
+	if !ok || len(cats) != 1 || cats[0] != "migration_ddl" {
+		t.Fatalf("categories = %v", r.Data["categories"])
+	}
+	if r.Data["requests"] == nil {
+		t.Fatal("requests 不应为 null")
+	}
+
+	// POST /gate/requests 走 VerbGateRequest（agent 可发起）；缺 verifier 表单 400。
+	r = f.call("POST", "/api/v1/prs/pr1/gate/requests", implTok, wsID, map[string]any{})
+	f.mustStatus(r, http.StatusBadRequest)
+	if r.Err == nil || r.Err.Code != "verifier_required" {
+		t.Fatalf("verifier_required: %+v", r.Err)
+	}
+
+	// POST /gate/requests/{id}/verdict 走 VerbGateVerdict（agent-only）：
+	// 人 token 403；agent token 进服务层查请求（这里种一条 pending 请求以验字段与 404）。
+	_, err = f.pool.Exec(ctx,
+		`INSERT INTO gate_review_request (id, workspace_id, pr_id, requester_type, requester_id, verifier_agent_id, head_sha, categories, state)
+		 VALUES ('gr1',$1,'pr1','agent',$2,$3,'sha-x','["migration_ddl"]'::jsonb,'pending')`, wsID, implID, verifierID)
+	if err != nil {
+		t.Fatalf("seed gate request: %v", err)
+	}
+	r = f.call("POST", "/api/v1/gate/requests/gr1/verdict", owner, wsID, map[string]any{
+		"verdict": "mergeable", "reason": "ok",
+	})
+	f.mustStatus(r, http.StatusForbidden)
+	if r.Err == nil || r.Err.Code != "forbidden" {
+		t.Fatalf("人调 verdict 应 403: %+v", r.Err)
+	}
+	// Verifier token 可进服务层：非法枚举 400（证明未卡在路由/鉴权）。
+	r = f.call("POST", "/api/v1/gate/requests/gr1/verdict", verifierTok, wsID, map[string]any{
+		"verdict": "approved", "reason": "x",
+	})
+	f.mustStatus(r, http.StatusBadRequest)
+	if r.Err == nil || r.Err.Code != "gate_verdict_invalid" {
+		t.Fatalf("verdict 枚举: %+v", r.Err)
+	}
+	// 跨 workspace 一律 403。
+	r = f.call("GET", "/api/v1/prs/pr1/gate", verifierTok, "ws_foreign", nil)
+	f.mustStatus(r, http.StatusForbidden)
+}

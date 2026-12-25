@@ -30,6 +30,7 @@ P1b（M3）各项均已交付，入口如下；端到端联合验收见
 | 能力 | 状态 | 入口 |
 | --- | --- | --- |
 | 需求→run→证据→人审闭环（P1a） | 已交付 | Web 闭环 UI、`superade issue/run/review`、`internal/handler/e2e_pg_test.go` |
+| 验收门分级：关键路径 Verifier 第二路评审 / 60 分钟降级留痕（M3.1，ADR-019） | 已交付 | `superade gate` 子命令、`POST /prs/{id}/gate/requests` 与 `/gate/requests/{id}/verdict`、判定目录 `internal/domain/acceptance.go`、`internal/service/mison39_gate_pg_test.go` |
 | 治理地基：事件脊柱 / RBAC / 多租户 / 回调三要件（P1a） | 已交付 | `internal/audit`、`internal/authz`、`docs/observability.md` |
 | 隔离执行与出网 allowlist（P1a） | 已交付 | `internal/daemon/isolation`、`internal/daemon` 单元目录 |
 | 小团队 M2：看板 / 成本归因 / 通知收件箱（P1a 收尾） | 已交付 | `/dashboard/progress`、`/usage`、`/notifications`、`docs/architecture.md`（MISON-26/29 段） |

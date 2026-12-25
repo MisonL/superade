@@ -1,0 +1,145 @@
+package domain
+
+import "strings"
+
+// 本文件是 ADR-019「验收与合并门分级」的产品化落点（MISON-39）：
+// 关键路径判定从"文档 + agent 指令"变成代码里可枚举、可 diff、可单测的目录，
+// 以及 Verifier 第二路评审的结论词表。分级口径：
+//   - standard（常规路径）：证据门齐备即可由实现 agent 自合并；
+//   - critical（关键路径）：合并前必须有异构 harness 的 Verifier「可合并」结论
+//     （绑定评审时的 head_sha）；超 60 分钟无结论允许降级合并，但必须留痕 + 返工单
+//     （判定与留痕编排在 service/acceptance.go，这里只放纯规则）。
+// 命中判定按「路径小写后包含目录模式」实现：模式刻意保守、宁误严不漏放——
+// 误判 critical 的代价是多一道评审（或一次降级留痕），漏判的代价是高风险面裸奔。
+
+// 验收门分级。unknown = 服务端拿不到 PR 变更清单（VCS 不可达/不支持 diff），
+// 合并门对 unknown 按 critical 口径处理（fail closed），不静默放行。
+const (
+	GateClassStandard = "standard"
+	GateClassCritical = "critical"
+	GateClassUnknown  = "unknown"
+)
+
+// 关键路径类别（ADR-019 决策 2 的枚举化：认证/授权/多租户、数据库迁移、
+// run 状态机与验收 gate、外部入站验签、发版）。
+const (
+	CategoryAuthzTenancy     = "authz_tenancy"
+	CategoryMigrationDDL     = "migration_ddl"
+	CategoryStateMachineGate = "statemachine_gate"
+	CategoryInboundVerify    = "inbound_verify"
+	CategoryRelease          = "release"
+)
+
+// GateRule 是一条关键路径规则：类别 + 路径模式（小写包含匹配）。
+type GateRule struct {
+	Category string
+	Patterns []string
+}
+
+// CriticalPathCatalog 是关键路径判定的唯一权威清单。新增/调整判定口径
+// 必须改这张表并补 acceptance_test 用例，不许散落在注释或 prompt 里。
+var CriticalPathCatalog = []GateRule{
+	{Category: CategoryAuthzTenancy, Patterns: []string{
+		"/authz/", "/tenancy/", "/rbac", "/identity/", "/keystore/", "/crypto/", "/auth/",
+	}},
+	{Category: CategoryMigrationDDL, Patterns: []string{
+		"migrations/", "/migration/", ".sql",
+	}},
+	{Category: CategoryStateMachineGate, Patterns: []string{
+		"statemachine", "state_machine", "state-machine", "/gate", "gate_", "_gate",
+		"acceptance", "reviewdecision", "review_decision", "verdict",
+	}},
+	{Category: CategoryInboundVerify, Patterns: []string{
+		"webhook", "inbound", "callback", "hmac", "sign_algo", "signing",
+	}},
+	{Category: CategoryRelease, Patterns: []string{
+		"release", "versioning", "changelog", ".github/workflows",
+	}},
+}
+
+// GateCategories 按目录对一组 PR 变更文件路径做判定，返回命中的类别（升序去重）。
+// 返回空切片 = 未命中任何关键路径（standard）。paths 为空不代表 standard——
+// 调用方拿不到清单时应直接落 unknown 分级，不经这里。
+func GateCategories(paths []string) []string {
+	var hits []string
+	seen := map[string]bool{}
+	for _, rule := range CriticalPathCatalog {
+		for _, p := range paths {
+			lower := strings.ToLower(p)
+			matched := false
+			for _, pat := range rule.Patterns {
+				if strings.Contains(lower, pat) {
+					matched = true
+					break
+				}
+			}
+			if matched {
+				if !seen[rule.Category] {
+					seen[rule.Category] = true
+					hits = append(hits, rule.Category)
+				}
+				break
+			}
+		}
+	}
+	return hits
+}
+
+// ClassGateFromPaths 是分类入口：有命中即 critical，否则 standard。
+func ClassGateFromPaths(paths []string) (class string, categories []string) {
+	categories = GateCategories(paths)
+	if len(categories) > 0 {
+		return GateClassCritical, categories
+	}
+	return GateClassStandard, categories
+}
+
+// ContainsCategory 报告 categories 里是否有 c（请求快照落库后的回读判定用）。
+func ContainsCategory(categories []string, c string) bool {
+	for _, x := range categories {
+		if x == c {
+			return true
+		}
+	}
+	return false
+}
+
+// Verifier 第二路评审的结论词表（ADR-019：可合并 / 修后可合并 / 不可合并）。
+const (
+	GateVerdictMergeable       = "mergeable"
+	GateVerdictMergeAfterFixes = "merge_after_fixes"
+	GateVerdictNotMergeable    = "not_mergeable"
+)
+
+// ValidGateVerdict 报告 s 是否是合法结论值。
+func ValidGateVerdict(s string) bool {
+	switch s {
+	case GateVerdictMergeable, GateVerdictMergeAfterFixes, GateVerdictNotMergeable:
+		return true
+	}
+	return false
+}
+
+// 评审发现级别（沿用评审口径 P0~P3；none = 无发现）。
+const (
+	GateFindingNone = "none"
+	GateFindingP0   = "P0"
+	GateFindingP1   = "P1"
+	GateFindingP2   = "P2"
+	GateFindingP3   = "P3"
+)
+
+// ValidGateFinding 报告 f 是否是合法级别值。
+func ValidGateFinding(f string) bool {
+	switch f {
+	case GateFindingNone, GateFindingP0, GateFindingP1, GateFindingP2, GateFindingP3:
+		return true
+	}
+	return false
+}
+
+// BlocksMerge 报告发现级别是否阻断合并。ADR-019 决策 5：P0/P1 清零仍是合并前置，
+// 不因自合并而放宽；P2/P3 属于可带结论合入的一般发现。
+func BlocksMerge(f string) bool {
+	return f == GateFindingP0 || f == GateFindingP1
+}

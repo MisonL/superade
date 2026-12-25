@@ -171,13 +171,38 @@ cmd/*            → internal/handler → internal/service → internal/domain
   （`state IN (看板状态集)`），服务 `ORDER BY created_at DESC LIMIT` 的有序扫描早停；
   纯索引迁移没有表结构变化，不必进 `sqlc.yaml` 的 schema 列表。
 
+## 验收门分级（MISON-39 / ADR-019）
+
+合并门从"全量人终审"改为分级（ADR-019），口径唯一权威是 `internal/domain/acceptance.go`
+的关键路径目录（可枚举、可单测）：认证授权多租户（authz/RBAC/tenancy/identity/keystore）、
+数据库迁移 DDL（migrations/）、run 状态机与验收 gate 本身、外部入站验签（webhook/inbound/hmac）、
+发版（release/versioning/workflows）。PR 登记时服务端向托管侧取变更文件清单做判定，
+结果快照落 `pr_ref.gate_class/gate_categories`；拿不到清单落 `unknown` 并按 critical
+fail closed——宁可多一道评审，不可让高风险面裸奔。
+
+信任边界：
+
+- **常规路径（standard）**：证据门（head_sha==PR tip + CI 绿）齐备后，实现 agent 可经
+  `POST /prs/{id}/merge` 自合并；非实现方 agent 403（`not_implementer`），合并审计带
+  `gate_mode` 标签。agent 自合不写 `review_decision`——那行语义保留给人的批准。
+- **关键路径（critical/unknown）**：合并前必须有被指派 Verifier（异构 harness 的第二
+  agent，实现方不得自评）对该 head 的「可合并」结论（`merge_after_fixes`/`not_mergeable`
+  阻断终态）；带 P0/P1 发现的「可合并」在写入侧即拒（`p0_p1_open`）。
+- **60 分钟降级不留静默**：请求超时后实现 agent 可合并，但同事务必须落齐——请求行置
+  `downgraded`、自动创建返工 issue（source=autopilot，指派被晾的 Verifier）、原 issue
+  系统评论、托管侧 PR 评论（尽力而为，失败如实记入审计 `pr_comment`）、事件脊柱
+  `gate.downgraded` 与回放时间线 `gate_downgrade` 标记（`internal/service/replay.go`）。
+- 人类终审口（review/done/human-override）不经这套门：人仍是最高判定，评审打回仍
+  user-only。
+
 ## 数据库
 
 - PostgreSQL 17；DDL 在 `migrations/NNNN_*.up.sql`（附 `.down.sql`）。已编号：`0001_init`、
   `0002_identity`、`0003_issue_run_domain`、`0004_run_event_src`、`0005_pr_unit_lifecycle`、
   `0006_inbound_callback`、`0007_budget`、`0008_issue_context`、`0009_model_cost`、
   `0010_dashboard_indexes`（纯索引）、`0012_notification_inbox`、`0013_claim_record`、
-  `0014_skill_content`、`0015_feishu_inbound`、`0016_feishu_outbound`。编号不回改已发布的；
+  `0014_skill_content`、`0015_feishu_inbound`、`0016_feishu_outbound`、
+  `0017_acceptance_gate`。编号不回改已发布的；
   新迁移按 MISON-5 分工表预留号（0011 归 MISON-27），并行 issue 不自挑编号。
   新增迁移要同时把 `*.up.sql` 追加进 `sqlc.yaml` 的 schema 列表（纯索引的可省），并跑 `sqlc vet && sqlc diff`。
 - 查询由 `sqlc` 从 `db/queries/*.sql` 生成到 `internal/store/sqlc`；修改后跑 `make sqlc` 并提交生成物。

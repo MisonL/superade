@@ -153,8 +153,12 @@ func TestGuardRules(t *testing.T) {
 	}{
 		{"merge by user", GuardInput{From: RunReview, To: RunMerged, ActorType: ActorUser}, ""},
 		{"merge by agent", GuardInput{From: RunReview, To: RunMerged, ActorType: ActorAgent}, "actor_not_allowed"},
+		{"merge by agent, gate passed", GuardInput{From: RunReview, To: RunMerged, ActorType: ActorAgent, GateSatisfied: true}, ""},
+		{"merge by agent, gate unsatisfied", GuardInput{From: RunReview, To: RunMerged, ActorType: ActorAgent, GateSatisfied: false}, "actor_not_allowed"},
 		{"merge by system", GuardInput{From: RunReview, To: RunMerged, ActorType: ActorSys}, "actor_not_allowed"},
 		{"reject by agent", GuardInput{From: RunReview, To: RunQueued, ActorType: ActorAgent, Attempt: 1, MaxAttempts: 3}, "actor_not_allowed"},
+		// ADR-019 口径：验收门只放开 agent 的 review->merged 自合，打回仍是人的动作。
+		{"reject by agent, gate passed", GuardInput{From: RunReview, To: RunQueued, ActorType: ActorAgent, Attempt: 1, MaxAttempts: 3, GateSatisfied: true}, "actor_not_allowed"},
 		{"reject by user", GuardInput{From: RunReview, To: RunQueued, ActorType: ActorUser, Attempt: 1, MaxAttempts: 3}, ""},
 		{"review without evidence", GuardInput{From: RunWorking, To: RunReview, ActorType: ActorAgent}, "missing_evidence"},
 		{"review with evidence", GuardInput{From: RunWorking, To: RunReview, ActorType: ActorAgent, HasEvidence: true}, ""},

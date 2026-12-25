@@ -51,10 +51,20 @@ const (
 	// 配置外部凭据等于把入站身份判定交给外部应用，属治理面：读写均仅 workspace
 	// owner/admin 的真人（issue 口径「authz：workspace admin」）；agent token 一律 403。
 	VerbIntegrationManage = "integration.manage"
+	// MISON-39（ADR-019）：验收门分级。
+	//   gate.request 实现方在 PR 上发起关键路径第二路评审请求（user/agent 均可发起，
+	//                "谁是实现方/是否关键路径"的收紧在服务层）；
+	//   gate.verdict 第二路评审结论——只有 agent actor 走这个口（被指派的 Verifier，
+	//                且不得是自己开的请求，服务层逐条校验）。人类的终审仍走 review/done，
+	//                不从这里旁路。
+	VerbGateRequest = "gate.request"
+	VerbGateVerdict = "gate.verdict"
 )
 
 // rolesFor 是 verb -> 允许的 membership 角色。
-// done/merge/review 额外要求 actor_type=user（见 ruleUserOnly），agent 即使持 token 也不行。
+// done/review 额外要求 actor_type=user（见 RequireDone），agent 即使持 token 也不行；
+// merge 在 ADR-019 下对 agent 放开矩阵口，但"实现方本人 + 证据可信源 + 验收门"三条
+// 由 service/mergePRTx 硬校验，缺一条即拒。
 var rolesFor = map[string]map[string]bool{
 	VerbRead:            {"owner": true, "admin": true, "member": true, "readonly": true},
 	VerbWrite:           {"owner": true, "admin": true, "member": true},
@@ -89,13 +99,20 @@ var rolesFor = map[string]map[string]bool{
 	VerbClaimDismiss: {"owner": true, "admin": true},
 	// MISON-35：集成配置是管理员面（见动词注册处说明）。
 	VerbIntegrationManage: {"owner": true, "admin": true},
+	// MISON-39：请求/结论是协作流，member 级即可（agent 基线按 member 计）。
+	VerbGateRequest: {"owner": true, "admin": true, "member": true},
+	VerbGateVerdict: {"owner": true, "admin": true, "member": true},
 }
 
 // actorsFor 是 verb -> 允许的 actor 类型。缺省 = user/agent/system 均可（角色表继续收紧）。
 var actorsFor = map[string]map[string]bool{
-	VerbDone:            {"user": true},
-	VerbMerge:           {"user": true},
-	VerbReview:          {"user": true},
+	VerbDone:   {"user": true},
+	VerbReview: {"user": true},
+	// ADR-019：merge 对 user 与 agent 都开矩阵口——常规路径实现 agent 证据齐备自合，
+	// 关键路径凭 Verifier 结论或降级留痕；具体条件全在 service 层收紧。
+	VerbMerge: {"user": true, "agent": true},
+	// 结论词表只有被指派的 Verifier agent 能提交；人类终审仍走 review/done。
+	VerbGateVerdict:     {"agent": true},
 	VerbOverride:        {"user": true},
 	VerbInvite:          {"user": true},
 	VerbRoleManage:      {"user": true},
@@ -159,7 +176,7 @@ func (RBAC) Decide(_ context.Context, s Subject, a Action) (Decision, error) {
 		if err := RequireOverride(s); err != nil {
 			return deny("override requires workspace admin/owner"), nil
 		}
-	case VerbDone, VerbMerge, VerbReview:
+	case VerbDone, VerbReview:
 		if err := RequireDone(s); err != nil {
 			return deny(a.Verb + " requires human actor"), nil
 		}

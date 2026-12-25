@@ -192,6 +192,26 @@ type FeishuOutbound struct {
 	UpdatedAt   time.Time  `json:"updated_at"`
 }
 
+type GateReviewRequest struct {
+	ID              string     `json:"id"`
+	WorkspaceID     string     `json:"workspace_id"`
+	PrID            string     `json:"pr_id"`
+	RunID           string     `json:"run_id"`
+	IssueID         string     `json:"issue_id"`
+	RequesterType   string     `json:"requester_type"`
+	RequesterID     string     `json:"requester_id"`
+	VerifierAgentID string     `json:"verifier_agent_id"`
+	HeadSha         string     `json:"head_sha"`
+	Categories      []byte     `json:"categories"`
+	State           string     `json:"state"`
+	Finding         *string    `json:"finding"`
+	Reason          string     `json:"reason"`
+	RequestedAt     time.Time  `json:"requested_at"`
+	DecidedAt       *time.Time `json:"decided_at"`
+	DowngradedAt    *time.Time `json:"downgraded_at"`
+	ReworkIssueID   *string    `json:"rework_issue_id"`
+}
+
 type Integration struct {
 	ID          string     `json:"id"`
 	WorkspaceID string     `json:"workspace_id"`
@@ -323,20 +343,23 @@ type PendingClaim struct {
 }
 
 type PrRef struct {
-	ID              string     `json:"id"`
-	WorkspaceID     string     `json:"workspace_id"`
-	RepoID          string     `json:"repo_id"`
-	Number          int64      `json:"number"`
-	Url             string     `json:"url"`
-	HeadSha         string     `json:"head_sha"`
-	BaseSha         *string    `json:"base_sha"`
-	ReviewState     string     `json:"review_state"`
-	Merged          bool       `json:"merged"`
-	CreatedAt       time.Time  `json:"created_at"`
-	RunID           *string    `json:"run_id"`
-	MergedAt        *time.Time `json:"merged_at"`
-	MergedBy        *string    `json:"merged_by"`
-	HeadShaVerified bool       `json:"head_sha_verified"`
+	ID               string     `json:"id"`
+	WorkspaceID      string     `json:"workspace_id"`
+	RepoID           string     `json:"repo_id"`
+	Number           int64      `json:"number"`
+	Url              string     `json:"url"`
+	HeadSha          string     `json:"head_sha"`
+	BaseSha          *string    `json:"base_sha"`
+	ReviewState      string     `json:"review_state"`
+	Merged           bool       `json:"merged"`
+	CreatedAt        time.Time  `json:"created_at"`
+	RunID            *string    `json:"run_id"`
+	MergedAt         *time.Time `json:"merged_at"`
+	MergedBy         *string    `json:"merged_by"`
+	HeadShaVerified  bool       `json:"head_sha_verified"`
+	GateClass        *string    `json:"gate_class"`
+	GateCategories   []byte     `json:"gate_categories"`
+	GateClassifiedAt *time.Time `json:"gate_classified_at"`
 }
 
 type Project struct {

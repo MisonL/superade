@@ -17,6 +17,7 @@ sql:
       - "migrations/0014_skill_content.up.sql"
       - "migrations/0015_feishu_inbound.up.sql"
       - "migrations/0016_feishu_outbound.up.sql"
+      - "migrations/0017_acceptance_gate.up.sql"
     queries: "db/queries"
     gen:
       go:

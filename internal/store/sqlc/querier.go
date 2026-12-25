@@ -62,6 +62,9 @@ type Querier interface {
 	// 信封加密最小集（SPEC-P1-03 §9：密钥只存 secret_ref + 信封加密）。
 	// key 材料在 keystore（文件/环境变量），encryption_key 表只存版本元数据。
 	CreateEncryptionKey(ctx context.Context, arg CreateEncryptionKeyParams) (EncryptionKey, error)
+	// MISON-39（ADR-019）：验收门分级的查询集。
+	// 命名沿用 pr_unit.sql 风格（ws 维度过滤 + FOR UPDATE 供事务内判定）。
+	CreateGateRequest(ctx context.Context, arg CreateGateRequestParams) (GateReviewRequest, error)
 	CreateInvitation(ctx context.Context, arg CreateInvitationParams) (Invitation, error)
 	CreateIssue(ctx context.Context, arg CreateIssueParams) (Issue, error)
 	CreateIssueContext(ctx context.Context, arg CreateIssueContextParams) (IssueContext, error)
@@ -141,6 +144,8 @@ type Querier interface {
 	// 投递时按前缀判型；verified_at 非空才算已绑定（pending_claim 未认领的行不发）。
 	GetFeishuExternalIDByUser(ctx context.Context, arg GetFeishuExternalIDByUserParams) (string, error)
 	GetFirstProjectRepo(ctx context.Context, arg GetFirstProjectRepoParams) (Repo, error)
+	GetGateRequest(ctx context.Context, arg GetGateRequestParams) (GateReviewRequest, error)
+	GetGateRequestForUpdate(ctx context.Context, arg GetGateRequestForUpdateParams) (GateReviewRequest, error)
 	// MISON-35（M3-E）飞书入站：integration 配置面与入站通道绑定。
 	// WS 侧按连接归属的 integration id 复核（行可能在运行期被删/改）。
 	GetIntegrationByID(ctx context.Context, id string) (Integration, error)
@@ -180,6 +185,8 @@ type Querier interface {
 	GetPasswordCredential(ctx context.Context, userID string) (Credential, error)
 	GetPendingClaim(ctx context.Context, arg GetPendingClaimParams) (PendingClaim, error)
 	GetPendingClaimByID(ctx context.Context, arg GetPendingClaimByIDParams) (PendingClaim, error)
+	// 同一 PR 至多一条 pending（部分唯一索引 gate_request_pending_once 兜底）。
+	GetPendingGateRequest(ctx context.Context, arg GetPendingGateRequestParams) (GateReviewRequest, error)
 	GetProject(ctx context.Context, arg GetProjectParams) (Project, error)
 	// 私有项目 RBAC（MISON-14）：project_member / project_repo 的读写与可见性判定。
 	// 约定（SPEC-P1-02 §1/§3、ADR-014 §2）：
@@ -280,6 +287,7 @@ type Querier interface {
 	// 个人提醒判定（channel=feishu）：只有显式开启的行生效（默认关，未配置=不发）。
 	// '*' 通配整渠道。与 inapp 的"默认开、列静音"相反——新渠道必须用户主动 opt-in。
 	ListEnabledFeishuKinds(ctx context.Context, arg ListEnabledFeishuKindsParams) ([]string, error)
+	ListGateRequestsByPR(ctx context.Context, arg ListGateRequestsByPRParams) ([]GateReviewRequest, error)
 	// MISON-36（M3-F）飞书回推：入队侧读判定 + 投递态 outbox 的认领与结算。
 	// 规矩与 MISON-17 一致：入队写发生在业务事务内（调用方传 tx 绑定的 Queries），
 	// 失败整体回滚；外呼永远在事务外，状态结算只走本文件的有界更新。
@@ -352,6 +360,8 @@ type Querier interface {
 	MarkAllNotificationsRead(ctx context.Context, arg MarkAllNotificationsReadParams) (pgconn.CommandTag, error)
 	// 整批共享一条已发出的消息：批内全部行置 sent（合并投递的每条事件都已随消息到达）。
 	MarkFeishuOutboundSent(ctx context.Context, ids []string) (pgconn.CommandTag, error)
+	// 重开评审（修复后推了新 head）时旧 pending 同事务置 stale，不静默丢结论请求。
+	MarkGateRequestStale(ctx context.Context, arg MarkGateRequestStaleParams) error
 	MarkIntegrationVerified(ctx context.Context, arg MarkIntegrationVerifiedParams) (Integration, error)
 	// 只动自己的未读行；已读重复调用 0 行受影响，天然幂等。
 	MarkNotificationRead(ctx context.Context, arg MarkNotificationReadParams) error
@@ -411,6 +421,10 @@ type Querier interface {
 	RenewLease(ctx context.Context, arg RenewLeaseParams) (Lease, error)
 	RevokeAuthSession(ctx context.Context, id string) error
 	RevokeAuthSessionFamily(ctx context.Context, family string) error
+	SetGateRequestDowngraded(ctx context.Context, arg SetGateRequestDowngradedParams) (GateReviewRequest, error)
+	SetGateRequestVerdict(ctx context.Context, arg SetGateRequestVerdictParams) (GateReviewRequest, error)
+	// 登记/更新 PR 时重写判定快照（head 变了类别可能变）。
+	SetPRGateClass(ctx context.Context, arg SetPRGateClassParams) error
 	SetRunEvidenceOverride(ctx context.Context, arg SetRunEvidenceOverrideParams) (Run, error)
 	SetRunUnitID(ctx context.Context, arg SetRunUnitIDParams) (Run, error)
 	// 终态核验成功（一致或已按价目重算出权威值）后清除 unknown 标记；

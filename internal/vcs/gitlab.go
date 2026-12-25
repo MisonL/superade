@@ -258,3 +258,33 @@ func truncate(b []byte, n int) string {
 	}
 	return s
 }
+
+// CommentMergeRequest 实现 POST /projects/:id/merge_requests/:iid/notes（MISON-39 降级留痕）。
+func (g *GitLab) CommentMergeRequest(ctx context.Context, repo RepoRef, iid int64, body string) error {
+	if repo.BaseURL == "" || repo.ProjectID == "" {
+		return errors.New("vcs: repo 缺少 base_url 或 project_id")
+	}
+	if iid <= 0 || strings.TrimSpace(body) == "" {
+		return errors.New("vcs: comment 需要 mr iid 与 body")
+	}
+	endpoint := projectEndpoint(repo.BaseURL, repo.ProjectID,
+		fmt.Sprintf("/merge_requests/%d/notes", iid))
+	resp, err := g.do(ctx, http.MethodPost, endpoint, repo.Token, map[string]any{"body": body})
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	switch {
+	case resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden:
+		return ErrUnauthorized
+	case resp.StatusCode == http.StatusNotFound:
+		return ErrMergeRequestNotFound
+	case resp.StatusCode >= 200 && resp.StatusCode < 300:
+		return nil
+	default:
+		return &StatusError{Status: resp.StatusCode, Message: truncate(raw, 300)}
+	}
+}
+
+var _ MergeRequestCommenter = (*GitLab)(nil)

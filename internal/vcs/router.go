@@ -1,6 +1,7 @@
 // router.go 是 P1b 多托管分派器（MISON-30）：service 层继续只依赖一个 vcs.Client，
 // 由 Router 按 RepoRef.HostKind 把每次调用分派给对应适配器。
-// 能力接口（Pinger/WebhookProvisioner/DiffProvider/PullRequestOpener）同样分派：
+// 能力接口（Pinger/WebhookProvisioner/DiffProvider/PullRequestOpener/MergeRequestCommenter）
+// 同样分派：
 // VerifyRepo/PRDiff 的类型断言因此对全部 host 生效，未支持 kind 显式报错不静默降级。
 package vcs
 
@@ -117,10 +118,24 @@ func (r *Router) OpenPullRequest(ctx context.Context, repo RepoRef, in OpenReque
 	return p.OpenPullRequest(ctx, repo, in)
 }
 
+// CommentMergeRequest 实现 MergeRequestCommenter（MISON-39 验收门降级 PR 留痕）。
+func (r *Router) CommentMergeRequest(ctx context.Context, repo RepoRef, iid int64, body string) error {
+	c, err := r.clientFor(repo.HostKind)
+	if err != nil {
+		return err
+	}
+	p, ok := c.(MergeRequestCommenter)
+	if !ok {
+		return fmt.Errorf("vcs: %s 不支持 PR 评论", repo.HostKind)
+	}
+	return p.CommentMergeRequest(ctx, repo, iid, body)
+}
+
 var (
-	_ Client             = (*Router)(nil)
-	_ Pinger             = (*Router)(nil)
-	_ WebhookProvisioner = (*Router)(nil)
-	_ DiffProvider       = (*Router)(nil)
-	_ PullRequestOpener  = (*Router)(nil)
+	_ Client                = (*Router)(nil)
+	_ Pinger                = (*Router)(nil)
+	_ WebhookProvisioner    = (*Router)(nil)
+	_ DiffProvider          = (*Router)(nil)
+	_ PullRequestOpener     = (*Router)(nil)
+	_ MergeRequestCommenter = (*Router)(nil)
 )

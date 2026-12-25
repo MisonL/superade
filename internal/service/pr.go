@@ -26,8 +26,9 @@ import (
 //     orphaned 记 dirty），下一次认领新建。
 //   - agent 只能登记 PR（POST /runs/{id}/pr，idempotent 按 repo+number）；
 //     证据核验以"已登记 PR 的 tip == 证据 head_sha 且该 SHA 的 CI 为 success"为准。
-//   - 合并门是 user-only：POST /prs/{id}/merge 才把 PR 标 merged 并把 run 推终态；
-//     打回只把 run 退回 queued 并 attempt+1，同时回收工作副本。
+//   - 合并门分两级（ADR-019 取代旧"user-only"全量口径）：人终审直合照旧；实现 agent
+//     自合要求 CI 可信证据 + 关键路径验收门（Verifier 结论或 60 分钟降级留痕）。
+//     打回仍只把 run 退回 queued 并 attempt+1（人的动作），同时回收工作副本。
 //   - ci_mode=none 降级：隔离测试通过即可进评审（verified_by=daemon），合并仍须人。
 const (
 	unitKindWorktree = "worktree"
@@ -123,11 +124,14 @@ func (s *Service) RegisterPR(ctx context.Context, sub authz.Subject, runID strin
 			if err != nil {
 				return newError(httpStatusInternal, "update_pr", err.Error())
 			}
+			// MISON-39（ADR-019）：head 变了分级要重算——快照随登记/更新一并落库。
+			gateClass, gateCats, gateNote := s.classifyPRGateAtRegister(ctx, q, wsID, repo, updated)
 			if _, err := s.appendAudit(ctx, tx, wsID, sub, auditPRCreate, "pr", updated.ID, run.ID, in.Reason,
 				map[string]any{
 					"event": "updated", "pr_id": updated.ID, "repo_id": updated.RepoID,
 					"number": updated.Number, "head_sha": updated.HeadSha,
 					"previous_head_sha": existing.HeadSha,
+					"gate_class":        gateClass, "gate_categories": gateCats, "gate_note": gateNote,
 				}); err != nil {
 				return err
 			}
@@ -162,10 +166,14 @@ func (s *Service) RegisterPR(ctx context.Context, sub authz.Subject, runID strin
 				return newError(httpStatusInternal, "unit_reference", err.Error())
 			}
 		}
+		// MISON-39（ADR-019）：登记即分级——向 VCS 取 PR 变更清单按 CriticalPathCatalog
+		// 落 gate 快照；拿不到清单按 unknown fail closed，不静默放行。
+		gateClass, gateCats, gateNote := s.classifyPRGateAtRegister(ctx, q, wsID, repo, created)
 		if _, err := s.appendAudit(ctx, tx, wsID, sub, auditPRCreate, "pr", created.ID, run.ID, in.Reason,
 			map[string]any{
 				"event": "created", "pr_id": created.ID, "repo_id": created.RepoID, "repo_id_in": repoID,
 				"number": created.Number, "head_sha": created.HeadSha, "url": created.Url,
+				"gate_class": gateClass, "gate_categories": gateCats, "gate_note": gateNote,
 			}); err != nil {
 			return err
 		}
@@ -338,12 +346,16 @@ type MergePRInput struct {
 	Reason          string
 }
 
-// MergePR 是 PR 合并门（user-only，经 Gate + 状态机双层校验）：
+// MergePR 是 PR 合并门（ADR-019 分级：user 直合 / 实现 agent 经验收门自合，
+// 经 Gate + 状态机双层校验）：
 //  1. PR 未合并；所属 run 必须在 review 状态（否则 not_in_review）；
 //  2. 证据必须已核验（verified_by 非空），且 PR head 与证据 head 一致（否则 head_sha_mismatch）；
 //  3. ExpectedHeadSHA 给了就必须等于 PR head；
-//  4. 若装配了 VCS 客户端：先核 MR 实际 tip 仍等于 head（防评审后 PR 又被推进），再调合并 API；
-//  5. 同事务：PR 标 merged、run 推 merged（attempt/消耗、ended_at）、review_decision 留痕、unit 回收、审计。
+//  4. agent 自合再走验收门（acceptance.go）：非实现者 403，非 CI 证据 403，
+//     关键路径无结论 409（gate_verdict_missing/pending/blocked/stale）；
+//  5. 若装配了 VCS 客户端：先核 MR 实际 tip 仍等于 head（防评审后 PR 又被推进），再调合并 API；
+//  6. 同事务：PR 标 merged、run 推 merged（attempt/消耗、ended_at）、review_decision 留痕
+//     （仅 user）、unit 回收、审计（含 gate_mode）。
 //
 // 幂等：已合并的 PR 直接返回当前状态（不再写审计/调 VCS）。
 func (s *Service) MergePR(ctx context.Context, sub authz.Subject, prID string, in MergePRInput) (sqlc.PrRef, sqlc.Run, error) {
@@ -408,12 +420,16 @@ func (s *Service) lockRunTx(ctx context.Context, q *sqlc.Queries, wsID, runID st
 }
 
 // mergePRTx 是合并门的唯一实现（POST /prs/{id}/merge 与 review approve 都走这里）。
-// 调用方必须已锁住 pr 与 run 行、并确认 sub 是有权合并的用户。
+// 调用方必须已锁住 pr 与 run 行。ADR-019 分级后的两条入口：
+//   - user：人类终审，照旧直合（gate_mode=human，人是最高判定，不要求 Verifier 结论）；
+//   - agent：仅限该 run 的实现 agent 自合并，且证据须来自 CI 可信源
+//     （ci_mode=none 的 daemon 降级核验与 human_override 仍由人闭环——SPEC-P1-04 锁定
+//     决策不因分级放开），再经关键路径验收门（evaluateGateForAgentMerge）。
 func (s *Service) mergePRTx(ctx context.Context, tx pgx.Tx, q *sqlc.Queries, wsID string, sub authz.Subject,
 	pr sqlc.PrRef, run sqlc.Run, expectedHeadSHA, reason string) (sqlc.PrRef, sqlc.Run, error) {
-	// 合并门只对人开放：Gate 之外再有一层守卫，避免装配失误时 agent 也能触发 VCS 合并。
-	if sub.ActorType != string(domain.ActorUser) {
-		return sqlc.PrRef{}, sqlc.Run{}, errForbidden("actor_not_allowed", "只有 user 可以合并 PR")
+	isUser := sub.ActorType == string(domain.ActorUser)
+	if !isUser && sub.ActorType != string(domain.ActorAgent) {
+		return sqlc.PrRef{}, sqlc.Run{}, errForbidden("actor_not_allowed", "合并只能由 user 终审或实现 agent 触发")
 	}
 	if run.State != domain.RunReview {
 		return sqlc.PrRef{}, sqlc.Run{}, errConflict("not_in_review", "只有待评审的 run 可以合并 PR").
@@ -431,6 +447,23 @@ func (s *Service) mergePRTx(ctx context.Context, tx pgx.Tx, q *sqlc.Queries, wsI
 	if expectedHeadSHA != "" && expectedHeadSHA != pr.HeadSha {
 		return sqlc.PrRef{}, sqlc.Run{}, errConflict("head_sha_mismatch", "expected_head_sha 与 PR head 不一致").
 			withDetails("expected", expectedHeadSHA, "current", pr.HeadSha)
+	}
+	gateMode := gateModeHuman
+	if !isUser {
+		if sub.ActorID != run.AgentID {
+			return sqlc.PrRef{}, sqlc.Run{}, errForbidden("not_implementer", "只有该 run 的实现 agent 可以自合并").
+				withDetails("run_id", run.ID)
+		}
+		if derefStr(run.EvidenceVerifiedBy) != domain.VerifiedByCI {
+			return sqlc.PrRef{}, sqlc.Run{}, errForbidden("requires_human_review",
+				"证据非 CI 可信源（无流水线降级或人工旁路），合并必须由人终审").
+				withDetails("verified_by", derefStr(run.EvidenceVerifiedBy), "run_id", run.ID)
+		}
+		mode, gerr := s.evaluateGateForAgentMerge(ctx, tx, q, wsID, sub, pr, run, reason)
+		if gerr != nil {
+			return sqlc.PrRef{}, sqlc.Run{}, gerr
+		}
+		gateMode = mode
 	}
 	// 4) VCS 侧：MR tip 仍等于评审 head 才允许合并（防评审后被推进）。
 	if s.vcs != nil {
@@ -459,8 +492,10 @@ func (s *Service) mergePRTx(ctx context.Context, tx pgx.Tx, q *sqlc.Queries, wsI
 		}
 	}
 	// 5) 同事务：先走状态机 review→merged（ended_at 落库），再更新 PR/决策/unit/审计。
+	// GateSatisfied 置真：验收/合并判定已在上面完成，domain.Guard 不再重复查库；
+	// 其它入口（HTTP transitions/daemon）拿不到这个真值。
 	res, err := s.applyRunTransition(ctx, tx, q, wsID, sub, run, TransitionInput{
-		To: domain.RunMerged, Reason: reason,
+		To: domain.RunMerged, Reason: reason, GateSatisfied: true,
 	})
 	if err != nil {
 		return sqlc.PrRef{}, sqlc.Run{}, err
@@ -476,16 +511,20 @@ func (s *Service) mergePRTx(ctx context.Context, tx pgx.Tx, q *sqlc.Queries, wsI
 	if err != nil {
 		return sqlc.PrRef{}, sqlc.Run{}, newError(httpStatusInternal, "mark_pr_merged", err.Error())
 	}
-	if _, err := q.CreateReviewDecision(ctx, sqlc.CreateReviewDecisionParams{
-		ID: ids.New(), WorkspaceID: wsID, RunID: run.ID, ReviewerID: sub.ActorID,
-		Decision: "approve", Reason: reason, HeadSha: pr.HeadSha, CiRef: optStr(evidenceCIRef(run)),
-	}); err != nil {
-		return sqlc.PrRef{}, sqlc.Run{}, newError(httpStatusInternal, "review_decision", err.Error())
+	if isUser {
+		// review_decision 行保留给"人批准"这一权威语义（回放里是评审批准节点）；
+		// agent 自合的依据是验收门审计（gate.* / run.merge.gate_mode），不冒充人评审。
+		if _, err := q.CreateReviewDecision(ctx, sqlc.CreateReviewDecisionParams{
+			ID: ids.New(), WorkspaceID: wsID, RunID: run.ID, ReviewerID: sub.ActorID,
+			Decision: "approve", Reason: reason, HeadSha: pr.HeadSha, CiRef: optStr(evidenceCIRef(run)),
+		}); err != nil {
+			return sqlc.PrRef{}, sqlc.Run{}, newError(httpStatusInternal, "review_decision", err.Error())
+		}
 	}
 	if _, err := s.appendAudit(ctx, tx, wsID, sub, auditPRMerge, "pr", updatedPR.ID, run.ID, reason,
 		map[string]any{
 			"pr_id": updatedPR.ID, "run_id": run.ID, "head_sha": updatedPR.HeadSha,
-			"merged_by": mergedBy, "ci_ref": evidenceCIRef(run),
+			"merged_by": mergedBy, "ci_ref": evidenceCIRef(run), "gate_mode": gateMode,
 		}); err != nil {
 		return sqlc.PrRef{}, sqlc.Run{}, err
 	}

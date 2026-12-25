@@ -35,3 +35,9 @@ type DiffProvider interface {
 type PullRequestOpener interface {
 	OpenPullRequest(ctx context.Context, repo RepoRef, in OpenRequest) (MergeRequest, error)
 }
+
+// MergeRequestCommenter 在托管侧 PR/MR 下写一条留痕评论（MISON-39 / ADR-019：
+// 验收门降级合并必须在 PR 侧写明「未经独立评审 + 已跑证据」，不能只留在本库）。
+type MergeRequestCommenter interface {
+	CommentMergeRequest(ctx context.Context, repo RepoRef, iid int64, body string) error
+}

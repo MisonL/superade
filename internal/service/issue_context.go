@@ -163,7 +163,8 @@ var ctxAllowedFields = []string{
 }
 
 var (
-	ctxDecisionSources = map[string]bool{"manual": true, "override": true, "merge": true, "": true}
+	// gate = ADR-019 第二路评审结论（服务端流程专用，见 acceptance.go）。
+	ctxDecisionSources = map[string]bool{"manual": true, "override": true, "merge": true, "gate": true, "": true}
 	ctxVerdicts        = map[string]bool{"pending": true, "met": true, "unmet": true}
 	ctxReworkSources   = map[string]bool{"review": true, "evidence": true, "manual": true}
 	ctxArtifactKinds   = map[string]bool{"pr": true, "commit": true}
@@ -1001,12 +1002,12 @@ func sameContext(a, b IssueContextState) bool {
 	return bytes.Equal(ja, jb)
 }
 
-// ctxServerOnlySources 是只有服务端流程能打的来源标签：decision 的 override/merge 表示
-// "这是人工旁路/合入流程记下的事实"，rework 的 review/evidence 表示"这是评审打回或证据
+// ctxServerOnlySources 是只有服务端流程能打的来源标签：decision 的 override/merge/gate 表示
+// "这是人工旁路/合入/第二路评审记下的事实"，rework 的 review/evidence 表示"这是评审打回或证据
 // 核验失败产生的返工"。成员当然可以自己写一条决策，但把自己的文字标成服务端来源，就会在
 // 摘要里被渲染成 [override]/[review] 这类服务端标签，下一轮 harness 按权威事实遵守。
 var ctxServerOnlySources = map[string]bool{
-	"override": true, "merge": true, "review": true, "evidence": true,
+	"override": true, "merge": true, "review": true, "evidence": true, "gate": true,
 }
 
 // validatePatchProvenance 只在 user PATCH 路径上跑：新出现的"服务端来源"条目一律拒绝，
