@@ -54,11 +54,13 @@ func TestMison39GateRoutesAndAuthz(t *testing.T) {
 		t.Fatal("requests 不应为 null")
 	}
 
-	// POST /gate/requests 走 VerbGateRequest（agent 可发起）；缺 verifier 表单 400。
+	// POST /gate/requests 走 VerbGateRequest（agent 可发起）。Verifier 由项目配置决定
+	// （返修 P1-3），空 verifier 合法——这里 pr1 未绑 run，服务层按 409 pr_unbound 拒，
+	// 证明请求确实进了服务层而不是卡在鉴权。
 	r = f.call("POST", "/api/v1/prs/pr1/gate/requests", implTok, wsID, map[string]any{})
-	f.mustStatus(r, http.StatusBadRequest)
-	if r.Err == nil || r.Err.Code != "verifier_required" {
-		t.Fatalf("verifier_required: %+v", r.Err)
+	f.mustStatus(r, http.StatusConflict)
+	if r.Err == nil || r.Err.Code != "pr_unbound" {
+		t.Fatalf("pr_unbound: %+v", r.Err)
 	}
 
 	// POST /gate/requests/{id}/verdict 走 VerbGateVerdict（agent-only）：

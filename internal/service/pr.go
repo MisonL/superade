@@ -126,12 +126,21 @@ func (s *Service) RegisterPR(ctx context.Context, sub authz.Subject, runID strin
 			}
 			// MISON-39（ADR-019）：head 变了分级要重算——快照随登记/更新一并落库。
 			gateClass, gateCats, gateNote := s.classifyPRGateAtRegister(ctx, q, wsID, repo, updated)
+			// MISON-39 返修（Verifier P1-2）：head 推进即作废该 PR 全部 pending 评审请求——
+			// 结论/降级窗口只属于登记时的 head，新 head 必须重开请求重新计时。
+			staled, serr := q.StalePendingGateRequestsByPR(ctx, sqlc.StalePendingGateRequestsByPRParams{
+				WorkspaceID: wsID, PrID: updated.ID,
+			})
+			if serr != nil {
+				return newError(httpStatusInternal, "stale_gate_requests", serr.Error())
+			}
 			if _, err := s.appendAudit(ctx, tx, wsID, sub, auditPRCreate, "pr", updated.ID, run.ID, in.Reason,
 				map[string]any{
 					"event": "updated", "pr_id": updated.ID, "repo_id": updated.RepoID,
 					"number": updated.Number, "head_sha": updated.HeadSha,
 					"previous_head_sha": existing.HeadSha,
 					"gate_class":        gateClass, "gate_categories": gateCats, "gate_note": gateNote,
+					"staled_gate_requests": len(staled),
 				}); err != nil {
 				return err
 			}
@@ -405,6 +414,13 @@ func (s *Service) MergePR(ctx context.Context, sub authz.Subject, prID string, i
 		outPR, outRun = pr2, run2
 		return nil
 	})
+	if err == nil {
+		// MISON-39 返修（Verifier P2-4）：合并事务已提交（远端 merge 确认可达）才
+		// 尽力送走降级 PR 留痕；失败留在队列由周期循环重试，不反噬合并结果。
+		if _, derr := s.DrainGatePRDeliveries(ctx, 5); derr != nil {
+			s.logf("gate: 合并后 PR 留痕投递失败（队列重试）err=%v", derr)
+		}
+	}
 	return outPR, outRun, err
 }
 

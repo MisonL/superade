@@ -1,14 +1,14 @@
 package main
 
 // MISON-39（ADR-019）gate 命令契约（httptest 桩，无需 PG）：路径与请求体形状、
-// 客户端参数预检（verdict 枚举、--verifier 必填）与服务端错误码如实透传。
+// 客户端参数预检（verdict 枚举）与服务端错误码如实透传。
 // 身份与验收门判定在服务层，这里只钉 CLI 不开特权通道。
+// 返修 P1-3 后 --verifier 是可选断言（真值由服务端从项目配置取），不再客户端必填。
 
 import (
 	"encoding/json"
 	"io"
 	"net/http"
-	"strings"
 	"testing"
 
 	"github.com/superade/superade/internal/httpx"
@@ -39,15 +39,21 @@ func TestGateRequestSendsVerifierAndReason(t *testing.T) {
 	}
 }
 
-func TestGateRequestRequiresVerifier(t *testing.T) {
-	cliEnv(t, "http://127.0.0.1:9", "tk", "ws1")
+// 返修 P1-3：--verifier 不再客户端必填——不带时请求照常发出，由服务端按项目配置解析。
+func TestGateRequestVerifierOptional(t *testing.T) {
+	var got map[string]any
+	srv := newStub(t, func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(body, &got)
+		httpx.WriteJSON(w, http.StatusCreated, map[string]any{"id": "gr1", "state": "pending"})
+	})
+	cliEnv(t, srv.URL, "tk", "ws1")
 	code, out, _ := cliRun(t, "gate", "request", "pr9")
-	if code != exitUsage {
-		t.Fatalf("exit = %d, want 2", code)
+	if code != 0 {
+		t.Fatalf("缺 --verifier 应放行给服务端判定: exit=%d out=%s", code, out)
 	}
-	ec, em, _ := parseErr(t, out)
-	if ec != "invalid_args" || !strings.Contains(em, "--verifier") {
-		t.Fatalf("error = %s %s", ec, em)
+	if _, ok := got["verifier_agent_id"]; ok {
+		t.Fatalf("不带 --verifier 不应塞字段: %v", got)
 	}
 }
 

@@ -7,10 +7,13 @@ package service
 // 口径（ADR-019 决策 1~5）：
 //   - standard：证据门（MISON-11 的 head_sha/CI 核验）齐备后实现 agent 可自合并；
 //   - critical（含 unknown，fail closed）：合并前必须有被指派 Verifier 对该 head 的
-//     「可合并」结论；merge_after_fixes / not_mergeable / 无结论一律阻断终态；
+//     「可合并」结论；merge_after_fixes / not_mergeable / 无结论一律阻断终态。
+//     Verifier 身份绑定项目配置（project.verifier_agent_id）并核验与实现 agent 的
+//     harness 异构；打回类结论由服务端自动把 run 退回队列、落返工上下文；
 //   - 降级：请求超 60 分钟无结论允许实现 agent 合并，但同事务必须落四件留痕——
-//     请求置 downgraded、原 issue 系统评论、托管侧 PR 评论（尽力而为，失败如实记录
-//     不静默）、自动创建返工 issue（指派给 Verifier，缺口挂回去）；
+//     请求置 downgraded、原 issue 系统评论、托管侧 PR 评论（合并提交成功后经
+//     gate_pr_delivery 队列送达，失败重试留痕——绝不在合并结果未定时先说"已合并"）、
+//     自动创建返工 issue（指派给 Verifier，缺口挂回去）；
 //   - P0/P1 未清零的「可合并」在写入侧即拒（决策 5 不因自合并放宽）。
 // 人类终审口（review/done/human_override）不经这套门：人本身是最高判定。
 
@@ -63,6 +66,10 @@ type GateVerdictInput struct {
 }
 
 // RequestGateReview 由实现方（或人）在 PR 上发起第二路评审请求。
+// Verifier 不是调用方可选项：请求必须绑定到项目配置的 project.verifier_agent_id，
+// 且实现 agent 与 Verifier 的 harness 都需已配置并互不相同（ADR-019 决策 2 的
+// "异构第二视角"在写入侧的可验证形式）。调用方显式传入的 verifier_agent_id 只做
+// 一致性核对，不匹配即拒。
 // 幂等：同 PR 同 head 的 pending 请求重复发起返回既有行；head 已推进则旧请求置
 // stale、开新请求（结论绑定 head_sha，防止"评审旧提交、合并新提交"）。
 func (s *Service) RequestGateReview(ctx context.Context, sub authz.Subject, prID string, in GateRequestInput) (sqlc.GateReviewRequest, bool, error) {
@@ -72,10 +79,6 @@ func (s *Service) RequestGateReview(ctx context.Context, sub authz.Subject, prID
 	}
 	if err := s.authorize(ctx, sub, authz.VerbGateRequest, "pr", prID); err != nil {
 		return sqlc.GateReviewRequest{}, false, err
-	}
-	verifierID := strings.TrimSpace(in.VerifierAgentID)
-	if verifierID == "" {
-		return sqlc.GateReviewRequest{}, false, errInvalid("verifier_required", "第二路评审需要指派 verifier_agent_id")
 	}
 	var (
 		out     sqlc.GateReviewRequest
@@ -111,6 +114,16 @@ func (s *Service) RequestGateReview(ctx context.Context, sub authz.Subject, prID
 		if sub.ActorType == string(domain.ActorAgent) && sub.ActorID != run.AgentID {
 			return errForbidden("not_implementer", "只有该 run 的实现 agent 可以发起第二路评审请求")
 		}
+		// Verifier 绑定（Verifier 返修 P1-3）：取项目配置的 Verifier，不接受调用方
+		// 自带任意 agent——否则实现方总能"指派"一个不会真评审的同伙。
+		verifierID, verr := s.projectVerifierFor(ctx, q, wsID, run.IssueID)
+		if verr != nil {
+			return verr
+		}
+		if want := strings.TrimSpace(in.VerifierAgentID); want != "" && want != verifierID {
+			return errInvalid("verifier_mismatch", "verifier_agent_id 必须是项目配置的 Verifier，不能由调用方指定").
+				withDetails("project_verifier", verifierID)
+		}
 		// 同源盲区防线（ADR-019 决策 2）：Verifier 既不能是发起的 agent 自己，
 		// 也不能是该产出的实现 agent（人代开时同样拦）。
 		if sub.ActorType == string(domain.ActorAgent) && sub.ActorID == verifierID {
@@ -119,11 +132,30 @@ func (s *Service) RequestGateReview(ctx context.Context, sub authz.Subject, prID
 		if verifierID == run.AgentID {
 			return errInvalid("self_verification", "Verifier 不能是该产出自己的实现 agent")
 		}
-		if _, err := q.GetAgent(ctx, sqlc.GetAgentParams{WorkspaceID: wsID, ID: verifierID}); err != nil {
+		verifier, err := q.GetAgent(ctx, sqlc.GetAgentParams{WorkspaceID: wsID, ID: verifierID})
+		if err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
 				return errNotFound("agent", verifierID)
 			}
 			return newError(httpStatusInternal, "get_agent", err.Error())
+		}
+		// harness 异构核验（Verifier 返修 P1-3）：两边 harness 都必须是已知配置值且
+		// 互不相同——空配置不能算"证明过异构"（fail closed）。这里核的是配置层身份；
+		// 运行期 daemon 实际选型漂移的核验属后续 issue。
+		runAgent, err := q.GetAgent(ctx, sqlc.GetAgentParams{WorkspaceID: wsID, ID: run.AgentID})
+		if err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return errNotFound("agent", run.AgentID)
+			}
+			return newError(httpStatusInternal, "get_agent", err.Error())
+		}
+		if derefStr(verifier.Harness) == "" || derefStr(runAgent.Harness) == "" {
+			return errConflict("verifier_harness_unverified",
+				"实现 agent 或 Verifier 未配置 harness，无法证明异构评审；先在项目配置里补齐")
+		}
+		if derefStr(verifier.Harness) == derefStr(runAgent.Harness) {
+			return errInvalid("verifier_same_harness", "Verifier 与实现 agent 同 harness，不构成第二视角").
+				withDetails("implementer_harness", derefStr(runAgent.Harness), "verifier_harness", derefStr(verifier.Harness))
 		}
 		if pending, perr := q.GetPendingGateRequest(ctx, sqlc.GetPendingGateRequestParams{
 			WorkspaceID: wsID, PrID: pr.ID,
@@ -181,10 +213,46 @@ func (s *Service) RequestGateReview(ctx context.Context, sub authz.Subject, prID
 	return out, replayd, err
 }
 
+// projectVerifierFor 取产出所属项目配置的 Verifier agent id。issue 无项目、项目未配、
+// 或配置行拿不到都算 verifier_not_configured（fail closed）：关键路径的第二路评审
+// 必须有预先声明的独立评审人，不接受临场指派。
+func (s *Service) projectVerifierFor(ctx context.Context, q *sqlc.Queries, wsID, issueID string) (string, error) {
+	notConfigured := errConflict("verifier_not_configured",
+		"项目未配置 Verifier（project.verifier_agent_id），关键路径评审无法发起")
+	if issueID == "" {
+		return "", notConfigured
+	}
+	iss, err := q.GetIssue(ctx, sqlc.GetIssueParams{WorkspaceID: wsID, ID: issueID})
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return "", notConfigured
+		}
+		return "", newError(httpStatusInternal, "get_issue", err.Error())
+	}
+	projectID := derefStr(iss.ProjectID)
+	if projectID == "" {
+		return "", notConfigured
+	}
+	proj, err := q.GetProject(ctx, sqlc.GetProjectParams{WorkspaceID: wsID, ID: projectID})
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return "", notConfigured
+		}
+		return "", newError(httpStatusInternal, "get_project", err.Error())
+	}
+	verifierID := derefStr(proj.VerifierAgentID)
+	if verifierID == "" {
+		return "", notConfigured
+	}
+	return verifierID, nil
+}
+
 // RecordGateVerdict 由被指派的 Verifier agent 回写第二路结论：
 // 「可合并 / 修后可合并 / 不可合并」+ 最高发现级别 + 理由。结论与请求的 head_sha 绑定，
 // 同时回流三处：请求行（服务端状态）、原 issue 评论与 issue_context 决策（留痕）、
 // 事件脊柱（审计与回放时间线）。
+// Verifier 返修 P1-5：打回类结论（merge_after_fixes / not_mergeable）在服务端直接
+// 把 run 退回 queued 并落返工上下文——实现 agent 从自己的队列接活，不经过人转告。
 func (s *Service) RecordGateVerdict(ctx context.Context, sub authz.Subject, requestID string, in GateVerdictInput) (sqlc.GateReviewRequest, error) {
 	wsID, err := s.requireScope(sub)
 	if err != nil {
@@ -214,6 +282,34 @@ func (s *Service) RecordGateVerdict(ctx context.Context, sub authz.Subject, requ
 	}
 	var out sqlc.GateReviewRequest
 	err = s.wsTx(ctx, wsID, func(tx pgx.Tx, q *sqlc.Queries) error {
+		// 锁序与合并/请求路径一致：pr → run → gate_request。先无锁探一次拿归属 pr，
+		// 锁完 pr/run 后再 FOR UPDATE 重读——反向锁序会与并发合并死锁。
+		probe, err := q.GetGateRequest(ctx, sqlc.GetGateRequestParams{WorkspaceID: wsID, ID: requestID})
+		if err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return errNotFound("gate_request", requestID)
+			}
+			return newError(httpStatusInternal, "get_gate_request", err.Error())
+		}
+		pr, err := q.GetPRRefForUpdate(ctx, sqlc.GetPRRefForUpdateParams{WorkspaceID: wsID, ID: probe.PrID})
+		if err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return errNotFound("pr", probe.PrID)
+			}
+			return newError(httpStatusInternal, "get_pr", err.Error())
+		}
+		var run sqlc.Run
+		haveRun := false
+		if pr.RunID != nil {
+			run, err = s.lockRunTx(ctx, q, wsID, *pr.RunID)
+			if err != nil {
+				return err
+			}
+			if err := guardRun(ctx, q, wsID, sub, run); err != nil {
+				return err
+			}
+			haveRun = true
+		}
 		req, err := q.GetGateRequestForUpdate(ctx, sqlc.GetGateRequestForUpdateParams{WorkspaceID: wsID, ID: requestID})
 		if err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
@@ -243,20 +339,76 @@ func (s *Service) RecordGateVerdict(ctx context.Context, sub authz.Subject, requ
 		if err := s.recordGateVerdictContextTx(ctx, tx, q, wsID, sub, req, updated.State, finding, reason); err != nil {
 			return err
 		}
+		// 打回类结论 → 服务端自动返工派发（见函数注释）。业务拒绝记进审计可见，
+		// 500 类故障直接反滚整笔结论（宁可 Verifier 重提，不可"结论有、返工无"）。
+		reworkNote := "not_required"
+		if in.Verdict != domain.GateVerdictMergeable {
+			if !haveRun {
+				reworkNote = "skipped:pr_unbound"
+			} else if run.State != domain.RunReview {
+				reworkNote = "skipped:state_" + run.State
+			} else if note, derr := s.dispatchGateRework(ctx, tx, q, wsID, sub, run, req, reason); derr != nil {
+				return derr
+			} else {
+				reworkNote = note
+			}
+		}
 		if _, err := s.appendAudit(ctx, tx, wsID, sub, auditGateVerdict, "gate_request", updated.ID, req.RunID, reason,
 			map[string]any{
 				"verdict": updated.State, "finding": finding, "head_sha": updated.HeadSha,
 				"pr_id": updated.PrID, "requester_agent_id": updated.RequesterID,
+				"rework_dispatch": reworkNote,
 			}); err != nil {
 			return err
 		}
-		if err := s.gateCommentTx(ctx, tx, q, wsID, sub, req.IssueID, gateVerdictTrace(updated, finding)); err != nil {
+		if err := s.gateCommentTx(ctx, tx, q, wsID, sub, req.IssueID, gateVerdictTrace(updated, finding, reworkNote)); err != nil {
 			return err
 		}
 		out = updated
 		return nil
 	})
 	return out, err
+}
+
+// dispatchGateRework 把被验收门打回的 run 退回 queued 并落返工上下文
+// （镜像 ReviewRun 的 reject 主体，评审人记 Verifier）。返回给审计的状态串。
+func (s *Service) dispatchGateRework(ctx context.Context, tx pgx.Tx, q *sqlc.Queries, wsID string, sub authz.Subject,
+	run sqlc.Run, req sqlc.GateReviewRequest, reason string) (string, error) {
+	headSHA := derefStr(run.EvidenceHeadSha)
+	res, err := s.applyRunTransition(ctx, tx, q, wsID, sub, run, TransitionInput{
+		To: domain.RunQueued, Reason: reason, Retryable: true, GateRejectAuthorized: true,
+	})
+	if err != nil {
+		var se *Error
+		if errors.As(err, &se) && se.Status < httpStatusInternal {
+			// 业务拒绝（如 attempt 超限落 blocked 的路径之外还有 guard 拒绝）：
+			// 结论仍成立，失败必须显形——审计 payload + 日志，不静默吞。
+			s.logf("gate: 自动返工派发被拒 run=%s err=%v", run.ID, err)
+			return "failed:" + se.Code, nil
+		}
+		return "", err
+	}
+	if res.rejected != nil {
+		s.logf("gate: 自动返工迁移被拒 run=%s code=%s", run.ID, res.rejected.Code)
+		return "failed:" + res.rejected.Code, nil
+	}
+	if _, err := q.CreateReviewDecision(ctx, sqlc.CreateReviewDecisionParams{
+		ID: ids.New(), WorkspaceID: wsID, RunID: run.ID, ReviewerID: sub.ActorID,
+		Decision: "reject", Reason: reason, HeadSha: headSHA,
+		CiRef: optStr(evidenceCIRef(run)),
+	}); err != nil {
+		return "", newError(httpStatusInternal, "review_decision", err.Error())
+	}
+	if err := s.recordReworkTx(ctx, tx, q, wsID, sub, run.IssueID, "gate", reason, ContextRework{
+		RunID: run.ID, Attempt: int(run.Attempt) + 1, Source: "gate",
+		Reason: reason, HeadSHA: headSHA,
+	}); err != nil {
+		return "", err
+	}
+	if err := s.notifyRunTx(ctx, q, wsID, sub, run, domain.NotifyRejected, reason); err != nil {
+		return "", err
+	}
+	return "queued", nil
 }
 
 // GateStatus 是某 PR 验收门状态快照（CLI/Web/实现方自查）。
@@ -302,25 +454,29 @@ func (s *Service) GetGateStatus(ctx context.Context, sub authz.Subject, prID str
 // classifyPRGateAtRegister 在 PR 登记/更新时向 VCS 取变更清单，按 CriticalPathCatalog
 // 落判定快照。拿不到清单不是"免检"，是 unknown（合并门按 critical fail closed）——
 // 判定失败要能被看见：原因进返回值（调用方写进 pr.create 审计）与日志。
+// Verifier 返修 P1-1 的两条口径：
+//   - 走 ChangeFilesProvider（含 rename 旧路径），不是只看新路径的 DiffProvider——
+//     `git mv internal/authz/gate.go internal/whatever/x.go` 只读新路径会判成 standard；
+//   - 清单被截断（GitLab changes overflow / Gitee 分页触顶）时按 unknown fail closed，
+//     巨型 diff 恰恰是最该盯的情形。
 func (s *Service) classifyPRGateAtRegister(ctx context.Context, q *sqlc.Queries, wsID string, repo sqlc.Repo, pr sqlc.PrRef) (class string, categories []string, note string) {
 	class = domain.GateClassUnknown
 	if s.vcs == nil {
 		note = "vcs_unassembled"
-	} else if dp, ok := s.vcs.(vcs.DiffProvider); !ok {
-		note = "host_diff_unsupported"
+	} else if dp, ok := s.vcs.(vcs.ChangeFilesProvider); !ok {
+		note = "host_changefiles_unsupported"
 	} else {
 		ref, rerr := s.vcsRefFor(ctx, q, repo)
 		if rerr != nil {
 			note = "repo_ref_unresolved"
-		} else if files, derr := dp.MergeRequestDiff(ctx, ref, pr.Number); derr != nil {
+		} else if changes, derr := dp.MergeRequestChangeFiles(ctx, ref, pr.Number); derr != nil {
 			note = "diff_fetch_failed"
-			s.logf("gate: PR diff 取回失败，按 unknown 分级 fail closed pr=%s err=%v", pr.ID, derr)
+			s.logf("gate: PR 变更清单取回失败，按 unknown 分级 fail closed pr=%s err=%v", pr.ID, derr)
+		} else if !changes.Complete {
+			note = "diff_incomplete"
+			s.logf("gate: PR 变更清单被截断（overflow/分页触顶），按 unknown 分级 fail closed pr=%s", pr.ID)
 		} else {
-			paths := make([]string, 0, len(files))
-			for _, f := range files {
-				paths = append(paths, f.Path)
-			}
-			class, categories = domain.ClassGateFromPaths(paths)
+			class, categories = domain.ClassGateFromPaths(changes.Paths)
 		}
 	}
 	classifiedAt := s.now()
@@ -369,18 +525,30 @@ func (s *Service) evaluateGateForAgentMerge(ctx context.Context, tx pgx.Tx, q *s
 			return "", errConflict("gate_verdict_blocked", "第二路评审未通过，不能进终态").
 				withDetails("verdict", r.State, "finding", derefStr(r.Finding))
 		case "downgraded":
-			// 已降级过一次（例如下载中断后重试合并）：留痕已在链上，允许幂等重入。
+			// 降级留痕同样绑定 head（Verifier 返修 P1-2 同源问题）：旧 head 降级过
+			// 不能替新 head 免评审；同 head 的重试合并才幂等重入。
+			if r.HeadSha != pr.HeadSha {
+				continue
+			}
 			return gateModeDowngrade, nil
 		}
 	}
 	if pending != nil {
+		// Verifier 返修 P1-2：降级窗口属于登记时的 head。pending 绑的 head 与 PR
+		// 当前 head 不一致（绕过 RegisterPR 的陈旧行兜底）→ 旧窗口作废，必须对新
+		// head 重开请求、重新计时。绝不复用旧 requested_at 给新 head 降级。
+		if pending.HeadSha != pr.HeadSha {
+			return "", errConflict("gate_request_stale",
+				"待处理的评审请求绑定的是旧 head，新 head 需重新发起 gate 请求").
+				withDetails("request_head_sha", pending.HeadSha, "pr_head_sha", pr.HeadSha)
+		}
 		elapsed := s.now().Sub(pending.RequestedAt)
 		if elapsed < s.gateWindow {
 			return "", errConflict("gate_pending", "关键路径 PR 等待 Verifier 结论中，降级窗口未到").
 				withDetails("requested_at", pending.RequestedAt.UTC().Format(time.RFC3339),
 					"remaining_seconds", int64((s.gateWindow-elapsed)/time.Second))
 		}
-		// 逃生门：降级合并 + 留痕（请求置 downgraded、返工单、PR 评论、issue 评论）。
+		// 逃生门：降级合并 + 留痕（请求置 downgraded、返工单、PR 评论入队、issue 评论）。
 		return s.applyGateDowngrade(ctx, tx, q, wsID, sub, pr, run, pending, elapsed, reason)
 	}
 	// "未评审就合并"的正向防线：没有请求就没有降级计时，任何 agent 合并都被拒。
@@ -420,10 +588,17 @@ func (s *Service) applyGateDowngrade(ctx context.Context, tx pgx.Tx, q *sqlc.Que
 	if err != nil {
 		return "", err
 	}
-	// 2) 托管侧 PR 评论：尽力而为；失败如实记进审计 payload，不静默、也不反滚合并。
-	prComment := s.postGatePRComment(ctx, q, pr, fmt.Sprintf(
+	// 2) 托管侧 PR 评论（Verifier 返修 P2-4）：不再在合并事务里同步外呼——
+	//    VCS merge 失败回滚后评论会留下"已合并"的假留痕。改为同事务落 gate_pr_delivery
+	//    投递行，合并事务提交成功后由投递循环发送；失败退避重试、触顶 failed 留痕。
+	prBody := fmt.Sprintf(
 		"[SuperADE] 未经独立评审 + 已跑证据（验收门降级合并，ADR-019）。关键路径变更等待 Verifier 结论超 %d 分钟，"+
-			"实现方按逃生门合并；返工单 #%d 已自动创建，补评审后关闭。head_sha=%s。", minutes, rework.Number, pr.HeadSha))
+			"实现方按逃生门合并；返工单 #%d 已自动创建，补评审后关闭。head_sha=%s。", minutes, rework.Number, pr.HeadSha)
+	if err := q.InsertGateDelivery(ctx, sqlc.InsertGateDeliveryParams{
+		ID: ids.New(), WorkspaceID: wsID, GateRequestID: req.ID, PrID: pr.ID, Body: prBody,
+	}); err != nil {
+		return "", newError(httpStatusInternal, "queue_gate_delivery", err.Error())
+	}
 	// 3) 请求置 downgraded（计时与返工单指回）。
 	downgradedAt := s.now()
 	updated, err := q.SetGateRequestDowngraded(ctx, sqlc.SetGateRequestDowngradedParams{
@@ -437,8 +612,8 @@ func (s *Service) applyGateDowngrade(ctx context.Context, tx pgx.Tx, q *sqlc.Que
 	// 4) 原 issue 评论留痕（降级在协作面可见，不只是库里一行）。
 	trace := fmt.Sprintf(
 		"验收门降级合并（ADR-019）：关键路径 PR !%d 等待第二路评审 %d 分钟无结论，实现方已合并，标注「未经独立评审 + 已跑证据」。"+
-			"返工单 #%d 已自动创建指派 Verifier；托管侧 PR 评论状态：%s。",
-		pr.Number, minutes, rework.Number, prComment)
+			"返工单 #%d 已自动创建指派 Verifier；托管侧 PR 评论已入投递队列（异步送达，失败会重试并留痕）。",
+		pr.Number, minutes, rework.Number)
 	if err := s.gateCommentTx(ctx, tx, q, wsID, sub, req.IssueID, trace); err != nil {
 		return "", err
 	}
@@ -447,7 +622,7 @@ func (s *Service) applyGateDowngrade(ctx context.Context, tx pgx.Tx, q *sqlc.Que
 			"pr_id": pr.ID, "pr_number": pr.Number, "head_sha": pr.HeadSha,
 			"request_id": req.ID, "waited_minutes": minutes,
 			"rework_issue_id": rework.ID, "rework_issue_number": rework.Number,
-			"verifier_agent_id": req.VerifierAgentID, "pr_comment": prComment,
+			"verifier_agent_id": req.VerifierAgentID, "pr_comment": "queued",
 			"evidence": map[string]any{
 				"head_sha_verified": pr.HeadShaVerified,
 				"verified_by":       derefStr(run.EvidenceVerifiedBy),
@@ -458,29 +633,140 @@ func (s *Service) applyGateDowngrade(ctx context.Context, tx pgx.Tx, q *sqlc.Que
 	return gateModeDowngrade, nil
 }
 
-// postGatePRComment 尽力向托管侧 PR 写降级说明评论；返回可入审计的状态串。
-func (s *Service) postGatePRComment(ctx context.Context, q *sqlc.Queries, pr sqlc.PrRef, body string) string {
+// 降级 PR 留痕的投递预算：5 次尝试、指数退避封顶 2h；"host 不支持评论"这类
+// 配置性问题不烧重试预算（长 hold 等修复），与 feishu_outbound 的 Hold 口径一致。
+const (
+	gateDeliveryMaxAttempts = 5
+	gateDeliveryHoldSecs    = 600
+	gateDeliveryStaleGrace  = 10 * time.Minute
+)
+
+// DrainGatePRDeliveries 执行一轮降级 PR 留痕的认领与发送（事务外；导出给测试
+// 确定性驱动，返回本轮结算行数）。发送失败绝不反滚已提交的合并——留痕晚到
+// 好于留痕说谎；attempts 触顶落 failed，last_error 可查。
+func (s *Service) DrainGatePRDeliveries(ctx context.Context, limit int) (int, error) {
 	if s.vcs == nil {
-		return "skipped:vcs_unassembled"
+		return 0, nil // VCS 未装配：行留在库里等装配（不清算，不烧预算）
 	}
-	c, ok := s.vcs.(vcs.MergeRequestCommenter)
+	q := s.q()
+	if _, err := q.ReclaimStaleGateDelivery(ctx, int32(gateDeliveryStaleGrace/time.Second)); err != nil {
+		return 0, newError(httpStatusInternal, "gate_delivery_reclaim", err.Error())
+	}
+	wsIDs, err := q.ListDueGateDeliveryWorkspaces(ctx)
+	if err != nil {
+		return 0, newError(httpStatusInternal, "gate_delivery_list_ws", err.Error())
+	}
+	if limit <= 0 {
+		limit = 20
+	}
+	settled := 0
+	for _, wsID := range wsIDs {
+		rows, err := q.ClaimGateDeliveryBatch(ctx, sqlc.ClaimGateDeliveryBatchParams{
+			WorkspaceID: wsID, BatchLimit: int32(limit),
+		})
+		if err != nil {
+			s.logf("gate-delivery: claim ws=%s err=%v", wsID, err)
+			continue
+		}
+		for _, row := range rows {
+			if s.deliverGatePRComment(ctx, q, row) {
+				settled++
+			}
+		}
+	}
+	return settled, nil
+}
+
+// deliverGatePRComment 发送单条留痕评论并结算状态；返回是否已出结果
+// （sent/failed 为 true，仍留在队列的重试为 false）。
+func (s *Service) deliverGatePRComment(ctx context.Context, q *sqlc.Queries, row sqlc.GatePrDelivery) bool {
+	commenter, ok := s.vcs.(vcs.MergeRequestCommenter)
 	if !ok {
-		return "skipped:host_comment_unsupported"
+		// host 整体不支持评论：长 hold 等配置/版本升级，不烧 5 次预算。
+		if _, err := q.DeferGateDelivery(ctx, sqlc.DeferGateDeliveryParams{
+			ID: row.ID, MaxAttempts: gateDeliveryMaxAttempts * 1000,
+			BackoffSecs: gateDeliveryHoldSecs, LastError: strPtr("host_comment_unsupported"),
+		}); err != nil {
+			s.logf("gate-delivery: defer id=%s err=%v", row.ID, err)
+		}
+		return false
+	}
+	pr, err := q.GetPRRef(ctx, sqlc.GetPRRefParams{WorkspaceID: row.WorkspaceID, ID: row.PrID})
+	if err != nil {
+		s.settleGateDeliveryFail(ctx, q, row, truncateErr(err))
+		return true
 	}
 	repo, err := q.GetRepo(ctx, sqlc.GetRepoParams{WorkspaceID: pr.WorkspaceID, ID: pr.RepoID})
 	if err != nil {
-		s.logf("gate: PR 评论取仓库失败 pr=%s err=%v", pr.ID, err)
-		return "failed:repo_unresolved"
+		s.settleGateDeliveryFail(ctx, q, row, truncateErr(err))
+		return true
 	}
-	ref, rerr := s.vcsRefFor(ctx, q, repo)
-	if rerr != nil {
-		return "failed:repo_ref_unresolved"
+	ref, err := s.vcsRefFor(ctx, q, repo)
+	if err != nil {
+		s.settleGateDeliveryFail(ctx, q, row, truncateErr(err))
+		return true
 	}
-	if cerr := c.CommentMergeRequest(ctx, ref, pr.Number, body); cerr != nil {
-		s.logf("gate: PR 降级评论失败（不阻断合并，已记审计）pr=%s err=%v", pr.ID, cerr)
-		return "failed:vcs_error"
+	if cerr := commenter.CommentMergeRequest(ctx, ref, pr.Number, row.Body); cerr != nil {
+		backoff := gateDeliveryBackoff(row.Attempts)
+		if _, err := q.DeferGateDelivery(ctx, sqlc.DeferGateDeliveryParams{
+			ID: row.ID, MaxAttempts: gateDeliveryMaxAttempts,
+			BackoffSecs: backoff, LastError: strPtr(truncateErr(cerr)),
+		}); err != nil {
+			s.logf("gate-delivery: defer id=%s err=%v", row.ID, err)
+		}
+		s.logf("gate-delivery: PR 评论发送失败（退避重试）id=%s pr=%s attempts=%d err=%v",
+			row.ID, pr.ID, row.Attempts, cerr)
+		return false
 	}
-	return "ok"
+	if _, err := q.MarkGateDeliverySent(ctx, row.ID); err != nil {
+		s.logf("gate-delivery: 结算 sent 失败 id=%s err=%v", row.ID, err)
+		return false
+	}
+	return true
+}
+
+// settleGateDeliveryFail 用于不可恢复的解析类失败（PR/仓库行都没了，重试无意义）：
+// max_attempts=0 让本轮 defer 直接落 failed 终态，last_error 留原因。
+func (s *Service) settleGateDeliveryFail(ctx context.Context, q *sqlc.Queries, row sqlc.GatePrDelivery, reason string) {
+	if _, err := q.DeferGateDelivery(ctx, sqlc.DeferGateDeliveryParams{
+		ID: row.ID, MaxAttempts: 0, BackoffSecs: gateDeliveryHoldSecs, LastError: strPtr(reason),
+	}); err != nil {
+		// 连失败留痕都写不进，只剩日志这一条通道——必须大声。
+		s.logf("gate-delivery: 失败结算写入失败 id=%s reason=%s err=%v", row.ID, reason, err)
+	}
+}
+
+// gateDeliveryBackoff 指数退避 30s*2^(n-1)，封顶 2h（与 SPEC 的有界重试口径一致）。
+func gateDeliveryBackoff(attempts int32) int32 {
+	secs := int64(30) << min(int(attempts-1), 12)
+	if secs > 7200 {
+		secs = 7200
+	}
+	return int32(secs)
+}
+
+// RunGateDeliveryLoop 随进程 ctx 收尾的周期投递（cmd/server 装载，同 feishu sender）。
+func (s *Service) RunGateDeliveryLoop(ctx context.Context, poll time.Duration) {
+	t := time.NewTicker(poll)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			if _, err := s.DrainGatePRDeliveries(ctx, 20); err != nil {
+				s.logf("gate-delivery: pump: %v", err)
+			}
+		}
+	}
+}
+
+func truncateErr(err error) string {
+	msg := err.Error()
+	if len(msg) > 200 {
+		msg = msg[:200]
+	}
+	return msg
 }
 
 // recordGateVerdictContextTx 把 Verifier 结论作为服务端权威决策写进 issue_context。
@@ -523,7 +809,7 @@ func gateRequestTrace(pr sqlc.PrRef, req sqlc.GateReviewRequest, categories []st
 		pr.Number, shortSHA(req.HeadSha), strings.Join(categories, ","), req.VerifierAgentID)
 }
 
-func gateVerdictTrace(req sqlc.GateReviewRequest, finding string) string {
+func gateVerdictTrace(req sqlc.GateReviewRequest, finding, reworkNote string) string {
 	label := map[string]string{
 		domain.GateVerdictMergeable:       "可合并",
 		domain.GateVerdictMergeAfterFixes: "修后可合并",
@@ -532,7 +818,17 @@ func gateVerdictTrace(req sqlc.GateReviewRequest, finding string) string {
 	if label == "" {
 		label = req.State
 	}
-	return fmt.Sprintf("第二路评审结论：%s（最高发现 %s，head %s）。%s", label, finding, shortSHA(req.HeadSha), req.Reason)
+	suffix := ""
+	switch reworkNote {
+	case "queued":
+		suffix = " 已自动把 run 退回队列并登记返工要求，实现 agent 将从队列接活（无需人工转告）。"
+	case "not_required":
+	default:
+		if reworkNote != "" {
+			suffix = "（返工派发：" + reworkNote + "）"
+		}
+	}
+	return fmt.Sprintf("第二路评审结论：%s（最高发现 %s，head %s）。%s%s", label, finding, shortSHA(req.HeadSha), req.Reason, suffix)
 }
 
 // gateCategoriesOf 读 pr_ref 快照 JSONB；坏值按空处理（分类快照不是安全边界，

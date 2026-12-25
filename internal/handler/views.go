@@ -48,19 +48,21 @@ func toWorkspace(w sqlc.Workspace) workspaceView {
 }
 
 type projectView struct {
-	ID          string  `json:"id"`
-	WorkspaceID string  `json:"workspace_id"`
-	Name        string  `json:"name"`
-	Slug        string  `json:"slug"`
-	Visibility  string  `json:"visibility"`
-	CreatedBy   string  `json:"created_by,omitempty"`
-	CreatedAt   *string `json:"created_at,omitempty"`
+	ID              string  `json:"id"`
+	WorkspaceID     string  `json:"workspace_id"`
+	Name            string  `json:"name"`
+	Slug            string  `json:"slug"`
+	Visibility      string  `json:"visibility"`
+	CreatedBy       string  `json:"created_by,omitempty"`
+	CreatedAt       *string `json:"created_at,omitempty"`
+	VerifierAgentID string  `json:"verifier_agent_id,omitempty"`
 }
 
 func toProject(p sqlc.Project) projectView {
 	return projectView{
 		ID: p.ID, WorkspaceID: p.WorkspaceID, Name: p.Name, Slug: p.Slug,
 		Visibility: p.Visibility, CreatedBy: nz(p.CreatedBy), CreatedAt: ts(p.CreatedAt),
+		VerifierAgentID: nz(p.VerifierAgentID),
 	}
 }
 

@@ -166,11 +166,12 @@ var (
 	// gate = ADR-019 第二路评审结论（服务端流程专用，见 acceptance.go）。
 	ctxDecisionSources = map[string]bool{"manual": true, "override": true, "merge": true, "gate": true, "": true}
 	ctxVerdicts        = map[string]bool{"pending": true, "met": true, "unmet": true}
-	ctxReworkSources   = map[string]bool{"review": true, "evidence": true, "manual": true}
-	ctxArtifactKinds   = map[string]bool{"pr": true, "commit": true}
-	ctxArtifactStates  = map[string]bool{"open": true, "updated": true, "merged": true}
-	ctxQuestionStatus  = map[string]bool{"open": true, "answered": true}
-	ctxAnswerSources   = map[string]bool{"resume": true, "comment": true, "manual": true, "": true}
+	// gate = 验收门打回结论的自动返修派发（MISON-39 返修，服务端流程专用）。
+	ctxReworkSources  = map[string]bool{"review": true, "evidence": true, "manual": true, "gate": true}
+	ctxArtifactKinds  = map[string]bool{"pr": true, "commit": true}
+	ctxArtifactStates = map[string]bool{"open": true, "updated": true, "merged": true}
+	ctxQuestionStatus = map[string]bool{"open": true, "answered": true}
+	ctxAnswerSources  = map[string]bool{"resume": true, "comment": true, "manual": true, "": true}
 )
 
 // ------------------------------------------------------------- 解析与校验
@@ -401,7 +402,7 @@ func validateContextState(st *IssueContextState) error {
 			return ctxTooLong("rework", ctxMaxReworkReason)
 		}
 		if !ctxReworkSources[rw.Source] {
-			return ctxBadField("rework", fmt.Sprintf("第 %d 项 source 只能是 review|evidence|manual", i+1))
+			return ctxBadField("rework", fmt.Sprintf("第 %d 项 source 只能是 review|evidence|manual|gate", i+1))
 		}
 		if len(rw.Requirements) > ctxMaxRequirements {
 			return ctxTooMany("rework.requirements", ctxMaxRequirements)

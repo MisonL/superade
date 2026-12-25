@@ -324,8 +324,11 @@ func (s *Service) ListProjects(ctx context.Context, sub authz.Subject, limit, of
 	return rows, nil
 }
 
-// UpdateProject 改项目名/可见性。
-func (s *Service) UpdateProject(ctx context.Context, sub authz.Subject, id string, name, visibility *string) (sqlc.Project, error) {
+// UpdateProject 改项目名/可见性/Verifier 指派。verifier 三态：nil=不动，
+// 指向空串=清除，指向 agent id=设置（须是本空间现存 agent）。
+// MISON-39 返修（Verifier P1-3）：project.verifier_agent_id 是验收门评审人的
+// 唯一合法来源，请求侧不再接受调用方自带 verifier。
+func (s *Service) UpdateProject(ctx context.Context, sub authz.Subject, id string, name, visibility, verifier *string) (sqlc.Project, error) {
 	wsID, err := s.requireScope(sub)
 	if err != nil {
 		return sqlc.Project{}, err
@@ -333,7 +336,7 @@ func (s *Service) UpdateProject(ctx context.Context, sub authz.Subject, id strin
 	if err := s.authorize(ctx, sub, "update", "project", id); err != nil {
 		return sqlc.Project{}, err
 	}
-	if name == nil && visibility == nil {
+	if name == nil && visibility == nil && verifier == nil {
 		return sqlc.Project{}, errInvalid("empty_update", "没有要改的字段")
 	}
 	var out sqlc.Project
@@ -357,6 +360,21 @@ func (s *Service) UpdateProject(ctx context.Context, sub authz.Subject, id strin
 			}
 			p.Visibility = &v
 		}
+		if verifier != nil {
+			v := strings.TrimSpace(*verifier)
+			p.SetVerifier = &[]bool{true}[0]
+			if v == "" {
+				p.VerifierAgentID = nil // 清除指派
+			} else {
+				if _, err := q.GetAgent(ctx, sqlc.GetAgentParams{WorkspaceID: wsID, ID: v}); err != nil {
+					if errors.Is(err, pgx.ErrNoRows) {
+						return errInvalid("verifier_agent_unknown", "verifier_agent_id 不是本空间现存 agent")
+					}
+					return newError(httpStatusInternal, "get_agent", err.Error())
+				}
+				p.VerifierAgentID = &v
+			}
+		}
 		pr, err := q.UpdateProject(ctx, p)
 		if err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
@@ -366,7 +384,8 @@ func (s *Service) UpdateProject(ctx context.Context, sub authz.Subject, id strin
 		}
 		if _, err := s.appendAudit(ctx, tx, wsID, sub,
 			"project.update", "project", pr.ID, "", "",
-			map[string]any{"name": pr.Name, "visibility": pr.Visibility}); err != nil {
+			map[string]any{"name": pr.Name, "visibility": pr.Visibility,
+				"verifier_agent_id": derefStr(pr.VerifierAgentID)}); err != nil {
 			return err
 		}
 		out = pr

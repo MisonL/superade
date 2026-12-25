@@ -1,11 +1,17 @@
 package service
 
-// MISON-39（ADR-019）：验收门分级的 PG 集成用例——issue 验收三条逐条钉死：
+// MISON-39（ADR-019）：验收门分级的 PG 集成用例——issue 验收三条 + 返修五条逐条钉死：
 //  1. 伪造"未评审就合并"被拒（critical/unknown 分级下实现 agent 无请求直接 409）；
-//  2. 降级路径触发返工 issue 且留痕可见（请求行 / 返工单 / issue 评论 / PR 评论 /
-//     事件脊柱 / 回放时间线六处都能查到）；
+//  2. 降级路径触发返工 issue 且留痕可见（请求行 / 返工单 / issue 评论 / PR 留痕投递 /
+//     事件脊柱 / 回放时间线都能查到）；
 //  3. 口径细节进断言：60 分钟窗口、P0/P1 阻断、结论绑定 head、幂等重放、
 //     实现方本人合并、人终审不受门（人是最高判定）。
+// 返修（Verifier 修后可合并轮）：
+//  - 分级清单走 ChangeFilesProvider：rename 旧路径参与判定、截断清单 fail closed；
+//  - 降级窗口绑定 head：head 推进旧 pending 作废，旧窗口不许替新 head 降级；
+//  - Verifier 绑定项目配置 + harness 异构核验（未配置/同 harness/自指一律拒）；
+//  - PR 留痕改为合并提交成功后的持久投递（outbox），合并失败不留假痕迹；
+//  - 打回类结论自动把 run 退回队列并落返工上下文（不经人手）。
 
 import (
 	"context"
@@ -19,14 +25,15 @@ import (
 	"github.com/superade/superade/internal/vcs"
 )
 
-// gateVCS 在 pr 测试替身上加两个 ADR-019 能力：按 iid 可编程的变更文件清单
-// （分级输入）与 PR 评论记录（降级留痕的托管侧落点）。
+// gateVCS 在 pr 测试替身上加三个 ADR-019 能力：变更文件清单（分级输入，含 rename
+// 旧路径与 overflow 截断语义）、PR 评论记录（降级留痕的托管侧落点）。
 type gateVCS struct {
 	*fakeVCS
-	files      map[int64][]vcs.DiffFile
-	diffErr    error
-	comments   map[int64][]string
-	commentErr error
+	files           map[int64][]vcs.DiffFile
+	changesOverride map[int64]vcs.ChangeFiles
+	diffErr         error
+	comments        map[int64][]string
+	commentErr      error
 }
 
 func (g *gateVCS) MergeRequestDiff(_ context.Context, _ vcs.RepoRef, iid int64) ([]vcs.DiffFile, error) {
@@ -34,6 +41,28 @@ func (g *gateVCS) MergeRequestDiff(_ context.Context, _ vcs.RepoRef, iid int64) 
 		return nil, g.diffErr
 	}
 	return g.files[iid], nil
+}
+
+// MergeRequestChangeFiles 按真实适配器的口径返回清单：rename 的旧路径也在 Paths 里，
+// Complete 反映 overflow；changesOverride 可直接投放截断/异常形状。
+func (g *gateVCS) MergeRequestChangeFiles(_ context.Context, _ vcs.RepoRef, iid int64) (vcs.ChangeFiles, error) {
+	if g.diffErr != nil {
+		return vcs.ChangeFiles{}, g.diffErr
+	}
+	if c, ok := g.changesOverride[iid]; ok {
+		return c, nil
+	}
+	seen := map[string]bool{}
+	var paths []string
+	for _, f := range g.files[iid] {
+		for _, p := range []string{f.Path, f.OldPath} {
+			if p != "" && !seen[p] {
+				seen[p] = true
+				paths = append(paths, p)
+			}
+		}
+	}
+	return vcs.ChangeFiles{Paths: paths, Complete: true}, nil
 }
 
 func (g *gateVCS) CommentMergeRequest(_ context.Context, _ vcs.RepoRef, iid int64, body string) error {
@@ -49,11 +78,14 @@ type gateHarness struct {
 	g *gateVCS
 }
 
+// newGateHarness 默认把项目 Verifier 配成 agent-2（codex），实现 agent-1 配
+// claude-code——异构成立，正路可直接走；反例用例显式改绑/清配置。
 func newGateHarness(t *testing.T) *gateHarness {
 	t.Helper()
 	h := newHarness(t)
 	base := newFakeVCS()
-	g := &gateVCS{fakeVCS: base, files: map[int64][]vcs.DiffFile{}, comments: map[int64][]string{}}
+	g := &gateVCS{fakeVCS: base, files: map[int64][]vcs.DiffFile{},
+		changesOverride: map[int64]vcs.ChangeFiles{}, comments: map[int64][]string{}}
 	svc, err := New(h.pool, h.appender(), Options{
 		VCS: g, LeaseTTL: 45 * time.Second, Now: h.clock.Now,
 	})
@@ -61,7 +93,36 @@ func newGateHarness(t *testing.T) *gateHarness {
 		t.Fatalf("gate service: %v", err)
 	}
 	h.svc = svc
-	return &gateHarness{p: &prHarness{harness: h, fake: base}, g: g}
+	gh := &gateHarness{p: &prHarness{harness: h, fake: base}, g: g}
+	gh.p.pid = h.project().ID // 预建项目：Verifier 绑定要有落点
+	gh.bindVerifier("agent-2")
+	gh.setHarness("agent-1", "claude-code")
+	gh.setHarness("agent-2", "codex")
+	return gh
+}
+
+func (gh *gateHarness) bindVerifier(agentID string) {
+	gh.p.t.Helper()
+	var v any
+	if agentID != "" {
+		v = agentID
+	}
+	if _, err := gh.p.pool.Exec(context.Background(),
+		`UPDATE project SET verifier_agent_id=$1 WHERE workspace_id=$2 AND id=$3`, v, gh.p.ws, gh.p.pid); err != nil {
+		gh.p.t.Fatalf("bind verifier: %v", err)
+	}
+}
+
+func (gh *gateHarness) setHarness(agentID, harness string) {
+	gh.p.t.Helper()
+	var v any
+	if harness != "" {
+		v = harness
+	}
+	if _, err := gh.p.pool.Exec(context.Background(),
+		`UPDATE agent SET harness=$1 WHERE workspace_id=$2 AND id=$3`, v, gh.p.ws, agentID); err != nil {
+		gh.p.t.Fatalf("set harness: %v", err)
+	}
 }
 
 var (
@@ -99,6 +160,28 @@ func (gh *gateHarness) requests(prID string) []sqlc.GateReviewRequest {
 		gh.p.t.Fatalf("gate status: %v", err)
 	}
 	return st.Requests
+}
+
+func (gh *gateHarness) requestRow(id string) sqlc.GateReviewRequest {
+	gh.p.t.Helper()
+	row, err := gh.p.q.GetGateRequest(context.Background(), sqlc.GetGateRequestParams{
+		WorkspaceID: gh.p.ws, ID: id,
+	})
+	if err != nil {
+		gh.p.t.Fatalf("gate request %s: %v", id, err)
+	}
+	return row
+}
+
+func (gh *gateHarness) deliveryRow(gateRequestID string) (sqlc.GatePrDelivery, bool) {
+	gh.p.t.Helper()
+	row, err := gh.p.q.GetGateDeliveryByRequest(context.Background(), sqlc.GetGateDeliveryByRequestParams{
+		WorkspaceID: gh.p.ws, GateRequestID: gateRequestID,
+	})
+	if err != nil {
+		return sqlc.GatePrDelivery{}, false
+	}
+	return row, true
 }
 
 func (gh *gateHarness) commentTexts(issueID string) []string {
@@ -172,6 +255,56 @@ func TestMison39GateClassSnapshot(t *testing.T) {
 			!domain.ContainsCategory(cats, domain.CategoryAuthzTenancy) {
 			t.Fatalf("categories = %v", cats)
 		}
+	})
+
+	// 返修 P1-1 绕过场景 ①：把 authz 文件改名成无害路径——只看 new_path 会判 standard，
+	// 分级必须同时读 rename 旧路径。
+	t.Run("rename 旧路径参与分级（绕过被拒）", func(t *testing.T) {
+		gh := newGateHarness(t)
+		_, _, pr := gh.toReview([]vcs.DiffFile{{
+			Path: "internal/handler/cleaned.go", OldPath: "internal/authz/gate.go", RenamedFile: true,
+		}})
+		row := gh.gateRow(pr.ID)
+		if derefStr(row.GateClass) != domain.GateClassCritical {
+			t.Fatalf("rename 绕过未被识别: class=%v", row.GateClass)
+		}
+		var cats []string
+		if err := json.Unmarshal(row.GateCategories, &cats); err != nil {
+			t.Fatalf("categories JSON: %v", err)
+		}
+		if !domain.ContainsCategory(cats, domain.CategoryAuthzTenancy) {
+			t.Fatalf("categories = %v", cats)
+		}
+		// 关键路径未被识别的话这里就能自合并——用拒绝结果反证分级正确。
+		if _, _, err := gh.p.svc.MergePR(context.Background(), gh.p.agent1, pr.ID, MergePRInput{}); err == nil {
+			t.Fatal("rename 到 authz 的变更未走第二路评审就合并了")
+		}
+	})
+
+	// 返修 P1-1 绕过场景 ②：巨型 diff 被截断（GitLab overflow / Gitee 分页触顶）——
+	// 部分清单不能当"完整清单里没有关键文件"用，按 unknown fail closed。
+	t.Run("清单截断按 unknown fail closed", func(t *testing.T) {
+		gh := newGateHarness(t)
+		iss, run := gh.p.startRun("")
+		epoch := gh.p.toWorking(run.ID)
+		gh.g.changesOverride[7] = vcs.ChangeFiles{Paths: []string{"web/app/page.tsx"}, Complete: false}
+		gh.p.seedMR(7, prTestHead, "opened")
+		pr, _ := gh.p.registerPR(run.ID, PRInput{Reason: "超大 diff"})
+		if derefStr(gh.gateRow(pr.ID).GateClass) != domain.GateClassUnknown {
+			t.Fatalf("截断清单应落 unknown: %v", gh.gateRow(pr.ID).GateClass)
+		}
+		gh.p.seedPipeline(prTestHead, "success")
+		ev := goodEvidence()
+		ev.HeadSHA = prTestHead
+		if _, err := gh.p.done(gh.p.agent1, run.ID, epoch, ev); err != nil {
+			t.Fatalf("done: %v", err)
+		}
+		if _, _, err := gh.p.svc.MergePR(context.Background(), gh.p.agent1, pr.ID, MergePRInput{}); err == nil {
+			t.Fatal("截断清单下 agent 竟可自合并")
+		} else if se := mustSvcErr(t, err); se.Code != "gate_verdict_missing" {
+			t.Fatalf("截断拦截: %s", se.Code)
+		}
+		_ = iss
 	})
 
 	t.Run("拿不到 diff 落 unknown（fail closed）", func(t *testing.T) {
@@ -283,6 +416,14 @@ func TestMison39CriticalMergeWithoutReviewRejected(t *testing.T) {
 		t.Fatalf("inbound 面: %s", se.Code)
 	}
 
+	// 真实门实现文件（返修 P1-1 点名）：service/run.go / service/pr.go 属状态机与
+	// 合并门实现面，必须落 critical，不接受"目录前缀没命中就 standard"。
+	gh4 := newGateHarness(t)
+	_, _, pr4 := gh4.toReview([]vcs.DiffFile{{Path: "internal/service/run.go"}, {Path: "internal/service/pr.go"}})
+	if derefStr(gh4.gateRow(pr4.ID).GateClass) != domain.GateClassCritical {
+		t.Fatalf("门实现文件应落 critical: %v", gh4.gateRow(pr4.ID).GateClass)
+	}
+
 	// 人类终审口不受门：人可以在没有 Verifier 结论时直合（人是最高判定）。
 	mergedPR, mergedRun, err := p.svc.MergePR(ctx, p.user, pr.ID, MergePRInput{Reason: "人终审"})
 	if err != nil {
@@ -297,6 +438,78 @@ func TestMison39CriticalMergeWithoutReviewRejected(t *testing.T) {
 	}
 }
 
+// ---------------------------------------------------------------- Verifier 绑定（返修 P1-3）
+
+func TestMison39VerifierBinding(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("项目未配置 Verifier：请求被拒", func(t *testing.T) {
+		gh := newGateHarness(t)
+		_, _, pr := gh.toReview(m39CriticalFiles)
+		gh.bindVerifier("")
+		if _, _, err := gh.p.svc.RequestGateReview(ctx, gh.p.agent1, pr.ID, GateRequestInput{}); err == nil {
+			t.Fatal("未配置 Verifier 也能发起评审请求")
+		} else if se := mustSvcErr(t, err); se.Status != 409 || se.Code != "verifier_not_configured" {
+			t.Fatalf("未配置: %d/%s", se.Status, se.Code)
+		}
+	})
+
+	t.Run("调用方自带 Verifier：与项目配置不符被拒", func(t *testing.T) {
+		gh := newGateHarness(t) // 项目配 agent-2
+		_, _, pr := gh.toReview(m39CriticalFiles)
+		if _, _, err := gh.p.svc.RequestGateReview(ctx, gh.p.agent1, pr.ID,
+			GateRequestInput{VerifierAgentID: "agent-3"}); err == nil {
+			t.Fatal("可绕过项目配置指派别的 verifier")
+		} else if se := mustSvcErr(t, err); se.Status != 400 || se.Code != "verifier_mismatch" {
+			t.Fatalf("自指 verifier: %d/%s", se.Status, se.Code)
+		}
+	})
+
+	t.Run("harness 未配置：无法证明异构，请求被拒", func(t *testing.T) {
+		gh := newGateHarness(t)
+		_, _, pr := gh.toReview(m39CriticalFiles)
+		gh.setHarness("agent-2", "")
+		if _, _, err := gh.p.svc.RequestGateReview(ctx, gh.p.agent1, pr.ID, GateRequestInput{}); err == nil {
+			t.Fatal("空 harness 也能开第二路评审")
+		} else if se := mustSvcErr(t, err); se.Status != 409 || se.Code != "verifier_harness_unverified" {
+			t.Fatalf("空 harness: %d/%s", se.Status, se.Code)
+		}
+		gh.setHarness("agent-1", "")
+		gh.setHarness("agent-2", "codex")
+		if _, _, err := gh.p.svc.RequestGateReview(ctx, gh.p.agent1, pr.ID, GateRequestInput{}); err == nil {
+			t.Fatal("实现方空 harness 也能开请求")
+		} else if se := mustSvcErr(t, err); se.Code != "verifier_harness_unverified" {
+			t.Fatalf("实现方空 harness: %s", se.Code)
+		}
+	})
+
+	t.Run("同 harness：不构成第二视角，被拒", func(t *testing.T) {
+		gh := newGateHarness(t)
+		_, _, pr := gh.toReview(m39CriticalFiles)
+		gh.setHarness("agent-2", "claude-code")
+		if _, _, err := gh.p.svc.RequestGateReview(ctx, gh.p.agent1, pr.ID, GateRequestInput{}); err == nil {
+			t.Fatal("同 harness 评审通过写入侧")
+		} else if se := mustSvcErr(t, err); se.Status != 400 || se.Code != "verifier_same_harness" {
+			t.Fatalf("同 harness: %d/%s", se.Status, se.Code)
+		}
+	})
+
+	t.Run("Verifier 不能悬空（DB 外键钉死）", func(t *testing.T) {
+		gh := newGateHarness(t)
+		_, _, pr := gh.toReview(m39CriticalFiles)
+		// 项目 Verifier 外键（0018）杜绝脏配置：指到不存在 agent 直接落库失败。
+		if _, err := gh.p.pool.Exec(ctx,
+			`UPDATE project SET verifier_agent_id='agent-ghost' WHERE workspace_id=$1 AND id=$2`,
+			gh.p.ws, gh.p.pid); err == nil {
+			t.Fatal("外键未拦住不存在的 verifier_agent_id")
+		}
+		// 原配置（agent-2）仍在，请求照旧可开。
+		if _, _, err := gh.p.svc.RequestGateReview(ctx, gh.p.agent1, pr.ID, GateRequestInput{}); err != nil {
+			t.Fatalf("外键回滚后请求应正常: %v", err)
+		}
+	})
+}
+
 // ---------------------------------------------------------------- 请求与结论回流
 
 func TestMison39VerifierVerdictFlow(t *testing.T) {
@@ -306,37 +519,28 @@ func TestMison39VerifierVerdictFlow(t *testing.T) {
 	iss, run, pr := gh.toReview(m39CriticalFiles)
 
 	// 非实现 agent 不能替人开请求。
-	if _, _, err := p.svc.RequestGateReview(ctx, p.agent2, pr.ID, GateRequestInput{VerifierAgentID: "agent-2"}); err == nil {
+	if _, _, err := p.svc.RequestGateReview(ctx, p.agent2, pr.ID, GateRequestInput{}); err == nil {
 		t.Fatal("他人 agent 可冒名发起评审请求")
 	} else if se := mustSvcErr(t, err); se.Status != 403 || se.Code != "not_implementer" {
 		t.Fatalf("他人发起: %d/%s", se.Status, se.Code)
 	}
-	// 指派自己 / 指派实现 agent：同源盲区在写入侧就拦。
-	if _, _, err := p.svc.RequestGateReview(ctx, p.agent1, pr.ID, GateRequestInput{VerifierAgentID: "agent-1"}); err == nil {
-		t.Fatal("实现 agent 可自评")
-	} else if se := mustSvcErr(t, err); se.Code != "self_verification" {
-		t.Fatalf("自评拦截: %s", se.Code)
-	}
-	if _, _, err := p.svc.RequestGateReview(ctx, p.user, pr.ID, GateRequestInput{VerifierAgentID: run.AgentID}); err == nil {
-		t.Fatal("Verifier 可指派实现 agent 自己")
+	// 项目把自己配成 Verifier：同源盲区在写入侧就拦。
+	gh.bindVerifier("agent-1")
+	if _, _, err := p.svc.RequestGateReview(ctx, p.agent1, pr.ID, GateRequestInput{}); err == nil {
+		t.Fatal("Verifier 可实现 agent 自己")
 	} else if se := mustSvcErr(t, err); se.Code != "self_verification" {
 		t.Fatalf("指派实现 agent: %s", se.Code)
 	}
-	// 指派不存在的 agent。
-	if _, _, err := p.svc.RequestGateReview(ctx, p.agent1, pr.ID, GateRequestInput{VerifierAgentID: "agent-ghost"}); err == nil {
-		t.Fatal("可指派不存在的 verifier")
-	} else if se := mustSvcErr(t, err); se.Status != 404 {
-		t.Fatalf("ghost verifier: %d", se.Status)
-	}
+	gh.bindVerifier("agent-2")
 
-	// 正路：实现方开请求。
+	// 正路：实现方开请求（不带 verifier，服务端取项目配置）。
 	req, replayed, err := p.svc.RequestGateReview(ctx, p.agent1, pr.ID, GateRequestInput{
-		VerifierAgentID: "agent-2", Reason: "改了迁移，请第二路评审",
+		Reason: "改了迁移，请第二路评审",
 	})
 	if err != nil {
 		t.Fatalf("request: %v", err)
 	}
-	if replayed || req.State != "pending" || req.HeadSha != prTestHead {
+	if replayed || req.State != "pending" || req.HeadSha != prTestHead || req.VerifierAgentID != "agent-2" {
 		t.Fatalf("请求行不符: %+v", req)
 	}
 	// 幂等重放：同 head 再开返回既有行。
@@ -399,7 +603,7 @@ func TestMison39VerifierVerdictFlow(t *testing.T) {
 	}
 
 	// 被拒的尝试不得消耗请求：请求仍是 pending。
-	if got := gh.requests(pr.ID)[0]; got.State != "pending" {
+	if got := gh.requestRow(req.ID); got.State != "pending" {
 		t.Fatalf("请求态被污染: %s", got.State)
 	}
 
@@ -413,6 +617,10 @@ func TestMison39VerifierVerdictFlow(t *testing.T) {
 	}
 	if vd.State != domain.GateVerdictMergeable || derefStr(vd.Finding) != domain.GateFindingP2 {
 		t.Fatalf("结论行: %+v", vd)
+	}
+	// mergeable 不动 run：仍停在 review 等待实现方按结论合并。
+	if p.mustRun(run.ID).State != domain.RunReview {
+		t.Fatalf("mergeable 结论误改 run 状态: %s", p.mustRun(run.ID).State)
 	}
 	// 回流原 issue + 上下文 + 审计。
 	if !containsSubstring(gh.commentTexts(iss.ID), "第二路评审结论：可合并") {
@@ -461,47 +669,135 @@ func TestMison39VerifierVerdictFlow(t *testing.T) {
 	}
 }
 
-// ---------------------------------------------------------------- 阻断结论与重开
+// ---------------------------------------------------------------- 阻断结论与自动返工（返修 P1-5）
 
-func TestMison39BlockedVerdictAndReopen(t *testing.T) {
+func TestMison39BlockedVerdictAutoRework(t *testing.T) {
 	ctx := context.Background()
 	gh := newGateHarness(t)
 	p := gh.p
-	_, _, pr := gh.toReview(m39CriticalFiles)
+	iss, run, pr := gh.toReview(m39CriticalFiles)
 
-	req, _, err := p.svc.RequestGateReview(ctx, p.agent1, pr.ID, GateRequestInput{VerifierAgentID: "agent-2"})
+	req, _, err := p.svc.RequestGateReview(ctx, p.agent1, pr.ID, GateRequestInput{})
 	if err != nil {
 		t.Fatalf("request: %v", err)
 	}
 	if _, err := p.svc.RecordGateVerdict(ctx, p.agent2, req.ID, GateVerdictInput{
-		Verdict: domain.GateVerdictMergeAfterFixes, Finding: domain.GateFindingP2, Reason: "回填缺分批，修完再来",
+		Verdict: domain.GateVerdictMergeAfterFixes, Finding: domain.GateFindingP1, Reason: "回填缺分批，修完再来",
 	}); err != nil {
 		t.Fatalf("verdict: %v", err)
 	}
-	if _, _, err := p.svc.MergePR(ctx, p.agent1, pr.ID, MergePRInput{}); err == nil {
-		t.Fatal("修后可合并仍能直接合")
-	} else if se := mustSvcErr(t, err); se.Status != 409 || se.Code != "gate_verdict_blocked" {
-		t.Fatalf("阻断结论: %d/%s", se.Status, se.Code)
+
+	// 返修 P1-5：打回不再等人转告——run 自动退回 queued，attempt+1，
+	// 返工要求进 issue_context，review_decision 落下 reject（评审人=Verifier）。
+	after := p.mustRun(run.ID)
+	if after.State != domain.RunQueued {
+		t.Fatalf("打回后 run 未回队列: %s", after.State)
+	}
+	if after.Attempt != run.Attempt+1 {
+		t.Fatalf("attempt 未推进: %d -> %d", run.Attempt, after.Attempt)
+	}
+	stCtx, cerr := p.svc.GetIssueContext(ctx, p.user, iss.ID)
+	if cerr != nil {
+		t.Fatalf("context: %v", cerr)
+	}
+	reworkSeen := false
+	for _, rw := range stCtx.State.Rework {
+		if rw.Source == "gate" && rw.RunID == run.ID && indexOfStr(rw.Reason, "回填缺分批") >= 0 {
+			reworkSeen = true
+		}
+	}
+	if !reworkSeen {
+		t.Fatalf("issue_context 缺 gate 返工要求: %+v", stCtx.State.Rework)
+	}
+	decisions, derr := p.q.ListReviewDecisionsByRun(ctx, sqlc.ListReviewDecisionsByRunParams{
+		WorkspaceID: p.ws, RunID: run.ID,
+	})
+	if derr != nil || len(decisions) != 1 || decisions[0].Decision != "reject" || decisions[0].ReviewerID != "agent-2" {
+		t.Fatalf("review_decision 未按打回落库: %+v err=%v", decisions, derr)
+	}
+	if !containsSubstring(gh.commentTexts(iss.ID), "已自动把 run 退回队列") {
+		t.Fatalf("issue 评论缺自动返工说明: %v", gh.commentTexts(iss.ID))
+	}
+	vp := eventPayload(t, lastEvent(t, p.events(p.ws), auditGateVerdict))
+	if vp["rework_dispatch"] != "queued" {
+		t.Fatalf("verdict 审计缺返工派发状态: %v", vp)
 	}
 
-	// 重开：旧 pending 已决，新请求直接可开（同 head 历史不占 pending 唯一位）。
-	req2, _, err := p.svc.RequestGateReview(ctx, p.agent1, pr.ID, GateRequestInput{VerifierAgentID: "agent-2", Reason: "修好了"})
+	// run 已离开 review：实现 agent 直接合并被状态机拦（不是门被绕过）。
+	if _, _, err := p.svc.MergePR(ctx, p.agent1, pr.ID, MergePRInput{}); err == nil {
+		t.Fatal("打回后仍能直接合并")
+	} else if se := mustSvcErr(t, err); se.Code != "not_in_review" {
+		t.Fatalf("打回后合并: %s", se.Code)
+	}
+
+	// 修复推新 head：重新走证据门进 review，重开请求绑定新 head。
+	if _, _, err := p.svc.RegisterPR(ctx, p.agent1, run.ID,
+		PRInput{URL: prTestURL, HeadSHA: "sha-fix", Reason: "补分批"}); err != nil {
+		t.Fatalf("head 更新: %v", err)
+	}
+	epoch := p.toWorking(run.ID)
+	p.seedMR(7, "sha-fix", "opened")
+	p.seedPipeline("sha-fix", "success")
+	ev := goodEvidence()
+	ev.HeadSHA = "sha-fix"
+	if _, err := p.done(p.agent1, run.ID, epoch, ev); err != nil {
+		t.Fatalf("re-done: %v", err)
+	}
+	req2, _, err := p.svc.RequestGateReview(ctx, p.agent1, pr.ID, GateRequestInput{Reason: "修好了"})
 	if err != nil {
 		t.Fatalf("重开请求: %v", err)
 	}
-	if req2.ID == req.ID || req2.State != "pending" {
+	if req2.ID == req.ID || req2.State != "pending" || req2.HeadSha != "sha-fix" {
 		t.Fatalf("重开行不符: %+v", req2)
 	}
-	// 打回式结论同样阻断。
+
+	// 打回式结论同样自动返工 + 阻断该 head 的合并。
 	if _, err := p.svc.RecordGateVerdict(ctx, p.agent2, req2.ID, GateVerdictInput{
 		Verdict: domain.GateVerdictNotMergeable, Finding: domain.GateFindingP0, Reason: "DDL 会锁全表，不可合并",
 	}); err != nil {
 		t.Fatalf("not_mergeable: %v", err)
 	}
+	if p.mustRun(run.ID).State != domain.RunQueued {
+		t.Fatalf("not_mergeable 未自动返工: %s", p.mustRun(run.ID).State)
+	}
+
+	// run 已再次回到 queued：新一轮请求要等新证据进 review 之后才能开。
+	if _, _, err := p.svc.RequestGateReview(ctx, p.agent1, pr.ID, GateRequestInput{}); err == nil {
+		t.Fatal("打回返工期间还能开新评审请求")
+	} else if se := mustSvcErr(t, err); se.Status != 409 || se.Code != "not_in_review" {
+		t.Fatalf("返工后开请求: %d/%s", se.Status, se.Code)
+	}
+}
+
+// 门判定层的阻断语义：结论未过时即便请求齐备也不得进终态。
+func TestMison39VerdictHeadBindingBlocksStale(t *testing.T) {
+	ctx := context.Background()
+	gh := newGateHarness(t)
+	p := gh.p
+	_, run, pr := gh.toReview(m39CriticalFiles)
+	req, _, err := p.svc.RequestGateReview(ctx, p.agent1, pr.ID, GateRequestInput{})
+	if err != nil {
+		t.Fatalf("request: %v", err)
+	}
+	// 直接改库把结论置成 mergeable（模拟并发路径写坏/回放脏数据），再把 PR head 推进：
+	// 合并门必须因 head 不符拒绝，"评审旧提交、合并新提交"走不通。
+	if _, err := p.pool.Exec(ctx,
+		`UPDATE gate_review_request SET state='mergeable', decided_at=now() WHERE workspace_id=$1 AND id=$2`,
+		p.ws, req.ID); err != nil {
+		t.Fatalf("force verdict: %v", err)
+	}
+	if _, err := p.pool.Exec(ctx,
+		`UPDATE pr_ref SET head_sha='sha-sneak' WHERE workspace_id=$1 AND id=$2`, p.ws, pr.ID); err != nil {
+		t.Fatalf("force head: %v", err)
+	}
+	if _, err := p.pool.Exec(ctx,
+		`UPDATE run SET evidence_head_sha='sha-sneak' WHERE workspace_id=$1 AND id=$2`, p.ws, run.ID); err != nil {
+		t.Fatalf("force evidence: %v", err)
+	}
 	if _, _, err := p.svc.MergePR(ctx, p.agent1, pr.ID, MergePRInput{}); err == nil {
-		t.Fatal("不可合并仍放行")
-	} else if se := mustSvcErr(t, err); se.Code != "gate_verdict_blocked" {
-		t.Fatalf("打回拦截: %s", se.Code)
+		t.Fatal("旧 head 的「可合并」结论被用来合并新 head")
+	} else if se := mustSvcErr(t, err); se.Status != 409 || se.Code != "gate_verdict_stale" {
+		t.Fatalf("stale verdict 拦截: %d/%s", se.Status, se.Code)
 	}
 }
 
@@ -513,7 +809,7 @@ func TestMison39DowngradeAfterWindow(t *testing.T) {
 	p := gh.p
 	iss, run, pr := gh.toReview(m39CriticalFiles)
 
-	req, _, err := p.svc.RequestGateReview(ctx, p.agent1, pr.ID, GateRequestInput{VerifierAgentID: "agent-2", Reason: "紧急收口"})
+	req, _, err := p.svc.RequestGateReview(ctx, p.agent1, pr.ID, GateRequestInput{Reason: "紧急收口"})
 	if err != nil {
 		t.Fatalf("request: %v", err)
 	}
@@ -535,14 +831,8 @@ func TestMison39DowngradeAfterWindow(t *testing.T) {
 	}
 
 	// 痕迹 1：请求行 downgraded + 返工单指回。
-	rows := gh.requests(pr.ID)
-	var down *sqlc.GateReviewRequest
-	for i := range rows {
-		if rows[i].ID == req.ID {
-			down = &rows[i]
-		}
-	}
-	if down == nil || down.State != "downgraded" || down.DowngradedAt == nil || down.ReworkIssueID == nil {
+	down := gh.requestRow(req.ID)
+	if down.State != "downgraded" || down.DowngradedAt == nil || down.ReworkIssueID == nil {
 		t.Fatalf("请求行未降级: %+v", down)
 	}
 
@@ -567,16 +857,22 @@ func TestMison39DowngradeAfterWindow(t *testing.T) {
 		t.Fatalf("issue 评论缺降级留痕: %v", gh.commentTexts(iss.ID))
 	}
 
-	// 痕迹 4：托管侧 PR 评论真发了。
+	// 痕迹 4：托管侧 PR 留痕走持久投递（返修 P2-4）——合并事务提交后由队列送走。
+	deliv, ok := gh.deliveryRow(req.ID)
+	if !ok {
+		t.Fatal("降级 PR 留痕没有入投递队列")
+	}
+	if deliv.State != "sent" {
+		t.Fatalf("留痕投递未结算: %+v", deliv)
+	}
 	if len(gh.g.comments[7]) != 1 || !containsSubstring(gh.g.comments[7], "未经独立评审 + 已跑证据") {
 		t.Fatalf("PR 评论: %v", gh.g.comments[7])
 	}
 
 	// 痕迹 5：事件脊柱 + run.merge gate_mode=downgraded；链仍完整。
 	evs := p.events(p.ws)
-	dg := lastEvent(t, evs, auditGateDowngrade)
-	dgp := eventPayload(t, dg)
-	if dgp["rework_issue_number"] != float64(rework.Number) || dgp["pr_comment"] != "ok" {
+	dgp := eventPayload(t, lastEvent(t, evs, auditGateDowngrade))
+	if dgp["rework_issue_number"] != float64(rework.Number) || dgp["pr_comment"] != "queued" {
 		t.Fatalf("降级审计: %v", dgp)
 	}
 	if dgp["waited_minutes"].(float64) < 60 {
@@ -597,27 +893,126 @@ func TestMison39DowngradeAfterWindow(t *testing.T) {
 	}
 }
 
-// 降级时 PR 评论失败不能阻断合并，但必须在审计里说实话。
-func TestMison39DowngradePRCommentFailureVisible(t *testing.T) {
+// 返修 P2-4：PR 留痕不再先于合并结果说谎。
+//   - VCS 合并失败 → 事务回滚，投递行不存在、评论零条（"已合并"的假留痕不可能出现）；
+//   - 合并成功但评论发送失败 → 留痕行留在队列退避重试，补投后送达。
+func TestMison39DowngradeDeliveryHonesty(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("合并失败无假留痕", func(t *testing.T) {
+		gh := newGateHarness(t)
+		p := gh.p
+		_, run, pr := gh.toReview(m39CriticalFiles)
+		if _, _, err := p.svc.RequestGateReview(ctx, p.agent1, pr.ID, GateRequestInput{}); err != nil {
+			t.Fatalf("request: %v", err)
+		}
+		p.fake.mergeErrs[7] = errBoom{}
+		p.clock.Advance(GateDowngradeWindowDefault + time.Minute)
+		if _, _, err := p.svc.MergePR(ctx, p.agent1, pr.ID, MergePRInput{}); err == nil {
+			t.Fatal("VCS 合并失败竟然成功")
+		} else if se := mustSvcErr(t, err); se.Code != "vcs_merge_failed" {
+			t.Fatalf("合并失败码: %s", se.Code)
+		}
+		if len(gh.g.comments[7]) != 0 {
+			t.Fatalf("合并失败却发出了 PR 评论: %v", gh.g.comments[7])
+		}
+		if _, ok := gh.deliveryRow(gh.requests(pr.ID)[0].ID); ok {
+			t.Fatal("合并失败却留下了投递行")
+		}
+		if gh.requestRow(gh.requests(pr.ID)[0].ID).State != "pending" {
+			t.Fatal("合并失败不应把请求置 downgraded")
+		}
+		if p.mustRun(run.ID).State != domain.RunReview || p.mustPR(pr.ID).Merged {
+			t.Fatal("失败合并污染了现场")
+		}
+	})
+
+	t.Run("评论失败退避补投", func(t *testing.T) {
+		gh := newGateHarness(t)
+		p := gh.p
+		_, _, pr := gh.toReview(m39CriticalFiles)
+		req, _, err := p.svc.RequestGateReview(ctx, p.agent1, pr.ID, GateRequestInput{})
+		if err != nil {
+			t.Fatalf("request: %v", err)
+		}
+		gh.g.commentErr = errBoom{}
+		p.clock.Advance(GateDowngradeWindowDefault + time.Minute)
+		if _, _, err := p.svc.MergePR(ctx, p.agent1, pr.ID, MergePRInput{Reason: "超时降级"}); err != nil {
+			t.Fatalf("评论失败不应阻断降级合并: %v", err)
+		}
+		// 合并已落地；留痕行还在队列里（发送失败，退避中）。
+		deliv, ok := gh.deliveryRow(req.ID)
+		if !ok {
+			t.Fatal("降级后留痕未入队")
+		}
+		if deliv.State == "sent" || len(gh.g.comments[7]) != 0 {
+			t.Fatalf("发送失败却标了送达: %+v %v", deliv, gh.g.comments[7])
+		}
+		if deliv.Attempts < 1 || derefStr(deliv.LastError) == "" {
+			t.Fatalf("失败未留痕: %+v", deliv)
+		}
+		dgp := eventPayload(t, lastEvent(t, p.events(p.ws), auditGateDowngrade))
+		if dgp["pr_comment"] != "queued" {
+			t.Fatalf("降级审计: %v", dgp)
+		}
+		// 修好 VCS 后到点补投。退避基准是库侧 now()（与 feishu_outbound 同口径），
+		// 用例直接把 available_at 拨到过去模拟"退避期已过"。
+		gh.g.commentErr = nil
+		if _, err := p.pool.Exec(ctx,
+			`UPDATE gate_pr_delivery SET available_at = available_at - interval '2 hours'
+			 WHERE workspace_id=$1 AND gate_request_id=$2`, p.ws, req.ID); err != nil {
+			t.Fatalf("backdate delivery: %v", err)
+		}
+		if n, err := p.svc.DrainGatePRDeliveries(ctx, 10); err != nil {
+			t.Fatalf("drain: %v", err)
+		} else if n < 1 {
+			t.Fatal("补投没有结算任何行")
+		}
+		if len(gh.g.comments[7]) != 1 || !containsSubstring(gh.g.comments[7], "未经独立评审 + 已跑证据") {
+			t.Fatalf("补投后 PR 评论: %v", gh.g.comments[7])
+		}
+		if row, _ := gh.deliveryRow(req.ID); row.State != "sent" {
+			t.Fatalf("投递行未置 sent: %+v", row)
+		}
+	})
+}
+
+// ---------------------------------------------------------------- head 与窗口绑定（返修 P1-2）
+
+// 降级窗口属于登记时的 head：head 推进后（这里模拟绕过 RegisterPR 的库内推进，
+// 如 webhook 直接更新），旧 pending 的 60 分钟不得替新 head 降级合并。
+func TestMison39StaleWindowCannotDowngradeNewHead(t *testing.T) {
 	ctx := context.Background()
 	gh := newGateHarness(t)
 	p := gh.p
 	_, run, pr := gh.toReview(m39CriticalFiles)
-	if _, _, err := p.svc.RequestGateReview(ctx, p.agent1, pr.ID, GateRequestInput{VerifierAgentID: "agent-2"}); err != nil {
+	req, _, err := p.svc.RequestGateReview(ctx, p.agent1, pr.ID, GateRequestInput{})
+	if err != nil {
 		t.Fatalf("request: %v", err)
 	}
-	gh.g.commentErr = errBoom{}
-	p.clock.Advance(GateDowngradeWindowDefault + time.Minute)
-	if _, _, err := p.svc.MergePR(ctx, p.agent1, pr.ID, MergePRInput{Reason: "超时降级"}); err != nil {
-		t.Fatalf("评论失败仍应允许降级: %v", err)
+	if _, err := p.pool.Exec(ctx,
+		`UPDATE pr_ref SET head_sha='sha-late' WHERE workspace_id=$1 AND id=$2`, p.ws, pr.ID); err != nil {
+		t.Fatalf("force head: %v", err)
 	}
-	dgp := eventPayload(t, lastEvent(t, p.events(p.ws), auditGateDowngrade))
-	if dgp["pr_comment"] != "failed:vcs_error" {
-		t.Fatalf("评论失败未留痕: %v", dgp)
+	if _, err := p.pool.Exec(ctx,
+		`UPDATE run SET evidence_head_sha='sha-late' WHERE workspace_id=$1 AND id=$2`, p.ws, run.ID); err != nil {
+		t.Fatalf("force evidence: %v", err)
 	}
-	rep, err := p.svc.RunReplay(ctx, p.user, run.ID, 0)
-	if err != nil || !hasMarker(rep, MarkerGateDowngrade) {
-		t.Fatalf("回放缺降级节点: %v err=%v", markerList(rep), err)
+	p.clock.Advance(GateDowngradeWindowDefault + 10*time.Minute)
+	if _, _, err := p.svc.MergePR(ctx, p.agent1, pr.ID, MergePRInput{}); err == nil {
+		t.Fatal("旧 head 的降级窗口给新 head 开了后门")
+	} else if se := mustSvcErr(t, err); se.Status != 409 || se.Code != "gate_request_stale" {
+		t.Fatalf("stale 窗口拦截: %d/%s", se.Status, se.Code)
+	}
+	// 且没留下任何降级产物。
+	if _, ok := gh.deliveryRow(req.ID); ok {
+		t.Fatal("被拒合并竟入队了 PR 留痕")
+	}
+	if gh.requestRow(req.ID).State != "pending" {
+		t.Fatal("被拒合并污染了请求行")
+	}
+	if p.mustPR(pr.ID).Merged {
+		t.Fatal("PR 被标 merged")
 	}
 }
 
@@ -633,7 +1028,7 @@ func TestMison39RequestTimingGuards(t *testing.T) {
 	gh.g.files[7] = m39CriticalFiles
 	p.seedMR(7, prTestHead, "opened")
 	pr, _ := p.registerPR(run.ID, PRInput{Reason: "半成品"})
-	if _, _, err := p.svc.RequestGateReview(ctx, p.agent1, pr.ID, GateRequestInput{VerifierAgentID: "agent-2"}); err == nil {
+	if _, _, err := p.svc.RequestGateReview(ctx, p.agent1, pr.ID, GateRequestInput{}); err == nil {
 		t.Fatal("未过证据门就能开第二路评审")
 	} else if se := mustSvcErr(t, err); se.Status != 409 || se.Code != "not_in_review" {
 		t.Fatalf("working 开请求: %d/%s", se.Status, se.Code)
@@ -645,38 +1040,33 @@ func TestMison39RequestTimingGuards(t *testing.T) {
 	if _, err := p.done(p.agent1, run.ID, epoch, ev); err != nil {
 		t.Fatalf("done: %v", err)
 	}
-	req, _, err := p.svc.RequestGateReview(ctx, p.agent1, pr.ID, GateRequestInput{VerifierAgentID: "agent-2"})
+	req, _, err := p.svc.RequestGateReview(ctx, p.agent1, pr.ID, GateRequestInput{})
 	if err != nil {
 		t.Fatalf("review 后开请求: %v", err)
 	}
-	// head 推进后重开：旧 pending 置 stale，新 pending 绑定新 head。
+	// 返修 P1-2：head 经 RegisterPR 推进——旧 pending 在同一次登记里自动置 stale。
 	if _, _, err := p.svc.RegisterPR(ctx, p.agent1, run.ID,
 		PRInput{URL: prTestURL, HeadSHA: "sha-fix", Reason: "补提交"}); err != nil {
 		t.Fatalf("head 更新: %v", err)
 	}
-	req2, replayed, err := p.svc.RequestGateReview(ctx, p.agent1, pr.ID, GateRequestInput{VerifierAgentID: "agent-2"})
+	if got := gh.requestRow(req.ID); got.State != "stale" {
+		t.Fatalf("登记新 head 后旧 pending 未自动作废: %s", got.State)
+	}
+	upd := lastEvent(t, p.events(p.ws), "pr.create")
+	if pl := eventPayload(t, upd); pl["staled_gate_requests"] != float64(1) {
+		t.Fatalf("pr.create 审计缺 stale 计数: %v", pl)
+	}
+	// 新 head 重开：绑定新 head，全新计时。
+	req2, replayed, err := p.svc.RequestGateReview(ctx, p.agent1, pr.ID, GateRequestInput{})
 	if err != nil || replayed {
 		t.Fatalf("重开: %v %+v", err, req2)
 	}
-	if req2.HeadSha != "sha-fix" {
+	if req2.HeadSha != "sha-fix" || req2.State != "pending" {
 		t.Fatalf("新请求没绑定新 head: %+v", req2)
 	}
 	rows := gh.requests(pr.ID)
-	// 同 fakeClock 时间戳下排序不保证，按 ID 找行。
-	var first, second *sqlc.GateReviewRequest
-	for i := range rows {
-		switch rows[i].ID {
-		case req.ID:
-			first = &rows[i]
-		case req2.ID:
-			second = &rows[i]
-		}
-	}
-	if len(rows) != 2 || first == nil || second == nil {
+	if len(rows) != 2 {
 		t.Fatalf("重开历史条数: %+v", rows)
-	}
-	if first.State != "stale" || second.State != "pending" {
-		t.Fatalf("重开状态: first=%s second=%s", first.State, second.State)
 	}
 }
 

@@ -32,21 +32,21 @@ func cmdGate(args []string, stdout, stderr io.Writer) int {
 }
 
 func gateRequest(fs *flag.FlagSet) func(*api, []string) *cliError {
-	verifier := fs.String("verifier", "", "指派评审的 Verifier agent id（必填，不能是实现方自己）")
+	verifier := fs.String("verifier", "", "可选断言：期望的 Verifier（必须等于项目配置的 project.verifier_agent_id；缺省由服务端取项目配置）")
 	reason := fs.String("reason", "", "评审请求说明")
 	reasonFile := fs.String("reason-file", "", "从文件读取评审请求说明")
 	return func(a *api, pos []string) *cliError {
 		if len(pos) != 1 {
-			return invalidArgs("用法: superade gate request <pr-id> --verifier <agent-id> [--reason ...]")
-		}
-		if *verifier == "" {
-			return invalidArgs("gate request: 必须 --verifier 指派第二路评审的 agent")
+			return invalidArgs("用法: superade gate request <pr-id> [--verifier <agent-id>] [--reason ...]")
 		}
 		text, e := gateReason(*reason, *reasonFile)
 		if e != nil {
 			return e
 		}
-		body := map[string]any{"verifier_agent_id": *verifier}
+		body := map[string]any{}
+		if *verifier != "" {
+			body["verifier_agent_id"] = *verifier
+		}
 		setBodyIf(body, "reason", text)
 		data, e := a.call("POST", "/prs/"+url.PathEscape(pos[0])+"/gate/requests", nil, body)
 		if e != nil {

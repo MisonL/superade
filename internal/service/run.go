@@ -369,6 +369,9 @@ type TransitionInput struct {
 	// GateSatisfied = ADR-019 验收门判定通过（mergePRTx 在服务层算好后传入），
 	// 仅影响 agent 的 review->merged 边；进库前的最终判定仍由 domain.Guard 收口。
 	GateSatisfied bool
+	// GateRejectAuthorized = 第二路评审阻断结论后的服务端自动返修派发
+	// （RecordGateVerdict 内部路径专用，请求体拿不到）。
+	GateRejectAuthorized bool
 }
 
 // TransitionRun 强制服务端状态机：不在 SPEC-P1-03 §3 边集上的迁移一律 409。
@@ -458,12 +461,13 @@ func (s *Service) applyRunTransition(
 	// 这里把 HasEvidence 置真，只为跳过边判定，证据本身在第 4 步核验。
 	guard := domain.Guard(domain.GuardInput{
 		From: from, To: to,
-		ActorType:     domain.ActorType(sub.ActorType),
-		Attempt:       int(run.Attempt),
-		MaxAttempts:   int(run.MaxAttempts),
-		Retryable:     in.Retryable,
-		HasEvidence:   true,
-		GateSatisfied: in.GateSatisfied,
+		ActorType:            domain.ActorType(sub.ActorType),
+		Attempt:              int(run.Attempt),
+		MaxAttempts:          int(run.MaxAttempts),
+		Retryable:            in.Retryable,
+		HasEvidence:          true,
+		GateSatisfied:        in.GateSatisfied,
+		GateRejectAuthorized: in.GateRejectAuthorized,
 	})
 	if guard != nil {
 		code, msg := "illegal_transition", guard.Error()
