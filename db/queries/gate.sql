@@ -58,3 +58,63 @@ SET gate_class = $3,
     gate_categories = $4,
     gate_classified_at = $5
 WHERE workspace_id = $1 AND id = $2;
+
+-- MISON-39 返修：head 推进作废 pending + 降级 PR 留痕的持久投递（outbox）。
+
+-- name: StalePendingGateRequestsByPR :many
+-- PR 登记发现 head 已推进：该 PR 全部旧 pending 同事务置 stale。
+-- 评审窗口只属于登记时的 head——新 head 必须重开请求、重新计时。
+UPDATE gate_review_request
+SET state = 'stale'
+WHERE workspace_id = $1 AND pr_id = $2 AND state = 'pending'
+RETURNING *;
+
+-- name: InsertGateDelivery :exec
+-- 降级 PR 留痕与降级状态同事务入队；唯一索引保证一个请求至多一条（幂等重放）。
+INSERT INTO gate_pr_delivery (id, workspace_id, gate_request_id, pr_id, body)
+VALUES ($1, $2, $3, $4, $5)
+ON CONFLICT (gate_request_id) DO NOTHING;
+
+-- name: GetGateDeliveryByRequest :one
+SELECT * FROM gate_pr_delivery WHERE workspace_id = $1 AND gate_request_id = $2;
+
+-- name: ClaimGateDeliveryBatch :many
+-- 投递循环认领：到点 pending 整批置 inflight、attempts+1（复制 feishu_outbound 口径）。
+WITH picked AS (
+  SELECT id FROM gate_pr_delivery
+  WHERE state = 'pending' AND gate_pr_delivery.workspace_id = sqlc.arg('workspace_id') AND available_at <= now()
+  ORDER BY available_at, id
+  LIMIT sqlc.arg('batch_limit')
+  FOR UPDATE SKIP LOCKED
+)
+UPDATE gate_pr_delivery d
+SET state = 'inflight', attempts = d.attempts + 1, updated_at = now()
+FROM picked
+WHERE d.id = picked.id
+RETURNING d.*;
+
+-- name: ReclaimStaleGateDelivery :execresult
+-- 崩溃恢复：inflight 超宽限期重回 pending（attempts 已计数，不突破重试上限）。
+UPDATE gate_pr_delivery
+SET state = 'pending', updated_at = now(),
+    last_error = COALESCE(last_error, 'claim_timeout')
+WHERE state = 'inflight' AND updated_at < now() - make_interval(secs => sqlc.arg('stale_secs')::int);
+
+-- name: MarkGateDeliverySent :execresult
+UPDATE gate_pr_delivery
+SET state = 'sent', sent_at = now(), last_error = NULL, updated_at = now()
+WHERE state = 'inflight' AND gate_pr_delivery.id = sqlc.arg('id');
+
+-- name: DeferGateDelivery :execresult
+-- 发送失败：退避重试；attempts 达上限落 failed 终态留 last_error（可观测，不静默）。
+UPDATE gate_pr_delivery
+SET state = CASE WHEN attempts >= sqlc.arg('max_attempts')::int THEN 'failed' ELSE 'pending' END,
+    available_at = now() + make_interval(secs => sqlc.arg('backoff_secs')::int),
+    last_error = sqlc.arg('last_error'),
+    updated_at = now()
+WHERE state = 'inflight' AND gate_pr_delivery.id = sqlc.arg('id');
+
+-- name: ListDueGateDeliveryWorkspaces :many
+-- 投递循环先取"有到点行"的空间集，再按空间认领（复制 feishu 循环的空间维度）。
+SELECT DISTINCT workspace_id FROM gate_pr_delivery
+WHERE state = 'pending' AND available_at <= now();

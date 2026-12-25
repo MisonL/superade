@@ -6,8 +6,16 @@ SELECT * FROM agent
 WHERE workspace_id = $1 AND id = $2 AND deleted_at IS NULL;
 
 -- name: CreateAgent :one
-INSERT INTO agent (id, workspace_id, name, runtime_id, model, instructions, visibility)
-VALUES ($1, $2, $3, sqlc.narg('runtime_id'), sqlc.narg('model'), $4, $5)
+-- MISON-39 返修：harness 是"这个数字员工跑在哪套 agent CLI 上"的配置值
+-- （claude-code / codex / qoder-cli …），验收门异构评审判定的依据。
+INSERT INTO agent (id, workspace_id, name, runtime_id, model, instructions, visibility, harness)
+VALUES ($1, $2, $3, sqlc.narg('runtime_id'), sqlc.narg('model'), $4, $5, sqlc.narg('harness'))
+RETURNING *;
+
+-- name: SetAgentHarness :one
+-- harness 配置变更（含清除：传 NULL）。空 harness 的 agent 不能担任 Verifier。
+UPDATE agent SET harness = sqlc.narg('harness')
+WHERE workspace_id = $1 AND id = $2 AND deleted_at IS NULL
 RETURNING *;
 
 -- name: GetRuntime :one
@@ -57,7 +65,7 @@ RETURNING *;
 
 -- name: ListAgentCandidates :many
 -- mention-candidates（SPEC-P1-03 §5）：当前空间可见 agent 的候选集，模糊过滤在 service 层做。
-SELECT id, name, runtime_id FROM agent
+SELECT id, name, runtime_id, harness FROM agent
 WHERE workspace_id = $1 AND deleted_at IS NULL
 ORDER BY name
 LIMIT 50;

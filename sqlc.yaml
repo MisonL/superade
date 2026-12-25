@@ -18,6 +18,7 @@ sql:
       - "migrations/0015_feishu_inbound.up.sql"
       - "migrations/0016_feishu_outbound.up.sql"
       - "migrations/0017_acceptance_gate.up.sql"
+      - "migrations/0018_verifier_binding.up.sql"
     queries: "db/queries"
     gen:
       go:

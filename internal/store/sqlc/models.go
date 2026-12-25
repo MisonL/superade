@@ -19,6 +19,7 @@ type Agent struct {
 	InvokeAcl    []byte     `json:"invoke_acl"`
 	CreatedAt    time.Time  `json:"created_at"`
 	DeletedAt    *time.Time `json:"deleted_at"`
+	Harness      *string    `json:"harness"`
 }
 
 type AgentReachPolicy struct {
@@ -192,6 +193,21 @@ type FeishuOutbound struct {
 	UpdatedAt   time.Time  `json:"updated_at"`
 }
 
+type GatePrDelivery struct {
+	ID            string     `json:"id"`
+	WorkspaceID   string     `json:"workspace_id"`
+	GateRequestID string     `json:"gate_request_id"`
+	PrID          string     `json:"pr_id"`
+	Body          string     `json:"body"`
+	State         string     `json:"state"`
+	Attempts      int32      `json:"attempts"`
+	AvailableAt   time.Time  `json:"available_at"`
+	LastError     *string    `json:"last_error"`
+	SentAt        *time.Time `json:"sent_at"`
+	CreatedAt     time.Time  `json:"created_at"`
+	UpdatedAt     time.Time  `json:"updated_at"`
+}
+
 type GateReviewRequest struct {
 	ID              string     `json:"id"`
 	WorkspaceID     string     `json:"workspace_id"`
@@ -363,14 +379,15 @@ type PrRef struct {
 }
 
 type Project struct {
-	ID          string     `json:"id"`
-	WorkspaceID string     `json:"workspace_id"`
-	Name        string     `json:"name"`
-	Visibility  string     `json:"visibility"`
-	CreatedAt   time.Time  `json:"created_at"`
-	DeletedAt   *time.Time `json:"deleted_at"`
-	Slug        string     `json:"slug"`
-	CreatedBy   *string    `json:"created_by"`
+	ID              string     `json:"id"`
+	WorkspaceID     string     `json:"workspace_id"`
+	Name            string     `json:"name"`
+	Visibility      string     `json:"visibility"`
+	CreatedAt       time.Time  `json:"created_at"`
+	DeletedAt       *time.Time `json:"deleted_at"`
+	Slug            string     `json:"slug"`
+	CreatedBy       *string    `json:"created_by"`
+	VerifierAgentID *string    `json:"verifier_agent_id"`
 }
 
 type ProjectMember struct {

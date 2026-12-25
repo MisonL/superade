@@ -12,7 +12,7 @@ import (
 const createProject = `-- name: CreateProject :one
 INSERT INTO project (id, workspace_id, name, slug, visibility, created_by)
 VALUES ($1, $2, $3, $4, $5, $6)
-RETURNING id, workspace_id, name, visibility, created_at, deleted_at, slug, created_by
+RETURNING id, workspace_id, name, visibility, created_at, deleted_at, slug, created_by, verifier_agent_id
 `
 
 type CreateProjectParams struct {
@@ -43,6 +43,7 @@ func (q *Queries) CreateProject(ctx context.Context, arg CreateProjectParams) (P
 		&i.DeletedAt,
 		&i.Slug,
 		&i.CreatedBy,
+		&i.VerifierAgentID,
 	)
 	return i, err
 }
@@ -84,7 +85,7 @@ func (q *Queries) CreateWorkspace(ctx context.Context, arg CreateWorkspaceParams
 }
 
 const getProject = `-- name: GetProject :one
-SELECT id, workspace_id, name, visibility, created_at, deleted_at, slug, created_by FROM project
+SELECT id, workspace_id, name, visibility, created_at, deleted_at, slug, created_by, verifier_agent_id FROM project
 WHERE workspace_id = $1 AND id = $2 AND deleted_at IS NULL
 `
 
@@ -105,12 +106,13 @@ func (q *Queries) GetProject(ctx context.Context, arg GetProjectParams) (Project
 		&i.DeletedAt,
 		&i.Slug,
 		&i.CreatedBy,
+		&i.VerifierAgentID,
 	)
 	return i, err
 }
 
 const getProjectBySlug = `-- name: GetProjectBySlug :one
-SELECT id, workspace_id, name, visibility, created_at, deleted_at, slug, created_by FROM project
+SELECT id, workspace_id, name, visibility, created_at, deleted_at, slug, created_by, verifier_agent_id FROM project
 WHERE workspace_id = $1 AND slug = $2 AND deleted_at IS NULL
 `
 
@@ -131,6 +133,7 @@ func (q *Queries) GetProjectBySlug(ctx context.Context, arg GetProjectBySlugPara
 		&i.DeletedAt,
 		&i.Slug,
 		&i.CreatedBy,
+		&i.VerifierAgentID,
 	)
 	return i, err
 }
@@ -172,7 +175,7 @@ func (q *Queries) GetWorkspaceBySlug(ctx context.Context, slug string) (Workspac
 }
 
 const listProjects = `-- name: ListProjects :many
-SELECT id, workspace_id, name, visibility, created_at, deleted_at, slug, created_by FROM project p
+SELECT id, workspace_id, name, visibility, created_at, deleted_at, slug, created_by, verifier_agent_id FROM project p
 WHERE p.workspace_id = $1 AND p.deleted_at IS NULL
   AND (p.visibility = 'workspace'
        OR $4::bool IS TRUE
@@ -220,6 +223,7 @@ func (q *Queries) ListProjects(ctx context.Context, arg ListProjectsParams) ([]P
 			&i.DeletedAt,
 			&i.Slug,
 			&i.CreatedBy,
+			&i.VerifierAgentID,
 		); err != nil {
 			return nil, err
 		}
@@ -235,7 +239,7 @@ const softDeleteProject = `-- name: SoftDeleteProject :one
 UPDATE project
 SET deleted_at = now()
 WHERE workspace_id = $1 AND id = $2 AND deleted_at IS NULL
-RETURNING id, workspace_id, name, visibility, created_at, deleted_at, slug, created_by
+RETURNING id, workspace_id, name, visibility, created_at, deleted_at, slug, created_by, verifier_agent_id
 `
 
 type SoftDeleteProjectParams struct {
@@ -255,6 +259,7 @@ func (q *Queries) SoftDeleteProject(ctx context.Context, arg SoftDeleteProjectPa
 		&i.DeletedAt,
 		&i.Slug,
 		&i.CreatedBy,
+		&i.VerifierAgentID,
 	)
 	return i, err
 }
@@ -283,24 +288,33 @@ func (q *Queries) SoftDeleteWorkspace(ctx context.Context, id string) (Workspace
 const updateProject = `-- name: UpdateProject :one
 UPDATE project
 SET name       = COALESCE($3, name),
-    visibility = COALESCE($4, visibility)
+    visibility = COALESCE($4, visibility),
+    verifier_agent_id = CASE WHEN $5::bool IS TRUE
+                             THEN $6
+                             ELSE verifier_agent_id END
 WHERE workspace_id = $1 AND id = $2 AND deleted_at IS NULL
-RETURNING id, workspace_id, name, visibility, created_at, deleted_at, slug, created_by
+RETURNING id, workspace_id, name, visibility, created_at, deleted_at, slug, created_by, verifier_agent_id
 `
 
 type UpdateProjectParams struct {
-	WorkspaceID string  `json:"workspace_id"`
-	ID          string  `json:"id"`
-	Name        *string `json:"name"`
-	Visibility  *string `json:"visibility"`
+	WorkspaceID     string  `json:"workspace_id"`
+	ID              string  `json:"id"`
+	Name            *string `json:"name"`
+	Visibility      *string `json:"visibility"`
+	SetVerifier     *bool   `json:"set_verifier"`
+	VerifierAgentID *string `json:"verifier_agent_id"`
 }
 
+// MISON-39 返修：verifier_agent_id 用 set_verifier 显式开关——不传=不动，
+// 传 true + 值=设置，传 true + NULL=清除（COALESCE 表达不了"置空"）。
 func (q *Queries) UpdateProject(ctx context.Context, arg UpdateProjectParams) (Project, error) {
 	row := q.db.QueryRow(ctx, updateProject,
 		arg.WorkspaceID,
 		arg.ID,
 		arg.Name,
 		arg.Visibility,
+		arg.SetVerifier,
+		arg.VerifierAgentID,
 	)
 	var i Project
 	err := row.Scan(
@@ -312,6 +326,7 @@ func (q *Queries) UpdateProject(ctx context.Context, arg UpdateProjectParams) (P
 		&i.DeletedAt,
 		&i.Slug,
 		&i.CreatedBy,
+		&i.VerifierAgentID,
 	)
 	return i, err
 }

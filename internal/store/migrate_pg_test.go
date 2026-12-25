@@ -18,10 +18,10 @@ import (
 // const wantTables 是迁移全量后的建表总数（0001 建 45 + 0002 的 auth_session；
 // 0007 补 budget/budget_alert；0009 再补 run_cost_check = 49；0006/0008 只加列/约束
 // 不建表；0016 补 feishu_outbound 出站队列 = 50；0017 补 gate_review_request 第二路
-// 评审请求 = 51）。加表是刻意动作：改这里的数字要
+// 评审请求 = 51；0018 补 gate_pr_delivery 留痕投递 = 52）。加表是刻意动作：改这里的数字要
 // 与对应迁移同 PR，评审时对照。
 // 新增迁移时同步更新，与 SPEC-P1-04 的 DDL 清单对账。
-const wantTables = 51
+const wantTables = 52
 
 // TestMigrationRoundTripPostgres 在真实 PostgreSQL 上验证 up -> down -> up 往返，
 // 并顺带验证 sqlc 生成代码对 jsonb/bytea/timestamptz 的映射。

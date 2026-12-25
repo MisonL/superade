@@ -8,7 +8,63 @@ package sqlc
 import (
 	"context"
 	"time"
+
+	"github.com/jackc/pgx/v5/pgconn"
 )
+
+const claimGateDeliveryBatch = `-- name: ClaimGateDeliveryBatch :many
+WITH picked AS (
+  SELECT id FROM gate_pr_delivery
+  WHERE state = 'pending' AND gate_pr_delivery.workspace_id = $1 AND available_at <= now()
+  ORDER BY available_at, id
+  LIMIT $2
+  FOR UPDATE SKIP LOCKED
+)
+UPDATE gate_pr_delivery d
+SET state = 'inflight', attempts = d.attempts + 1, updated_at = now()
+FROM picked
+WHERE d.id = picked.id
+RETURNING d.id, d.workspace_id, d.gate_request_id, d.pr_id, d.body, d.state, d.attempts, d.available_at, d.last_error, d.sent_at, d.created_at, d.updated_at
+`
+
+type ClaimGateDeliveryBatchParams struct {
+	WorkspaceID string `json:"workspace_id"`
+	BatchLimit  int32  `json:"batch_limit"`
+}
+
+// 投递循环认领：到点 pending 整批置 inflight、attempts+1（复制 feishu_outbound 口径）。
+func (q *Queries) ClaimGateDeliveryBatch(ctx context.Context, arg ClaimGateDeliveryBatchParams) ([]GatePrDelivery, error) {
+	rows, err := q.db.Query(ctx, claimGateDeliveryBatch, arg.WorkspaceID, arg.BatchLimit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []GatePrDelivery{}
+	for rows.Next() {
+		var i GatePrDelivery
+		if err := rows.Scan(
+			&i.ID,
+			&i.WorkspaceID,
+			&i.GateRequestID,
+			&i.PrID,
+			&i.Body,
+			&i.State,
+			&i.Attempts,
+			&i.AvailableAt,
+			&i.LastError,
+			&i.SentAt,
+			&i.CreatedAt,
+			&i.UpdatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
 
 const createGateRequest = `-- name: CreateGateRequest :one
 
@@ -72,6 +128,61 @@ func (q *Queries) CreateGateRequest(ctx context.Context, arg CreateGateRequestPa
 		&i.DecidedAt,
 		&i.DowngradedAt,
 		&i.ReworkIssueID,
+	)
+	return i, err
+}
+
+const deferGateDelivery = `-- name: DeferGateDelivery :execresult
+UPDATE gate_pr_delivery
+SET state = CASE WHEN attempts >= $1::int THEN 'failed' ELSE 'pending' END,
+    available_at = now() + make_interval(secs => $2::int),
+    last_error = $3,
+    updated_at = now()
+WHERE state = 'inflight' AND gate_pr_delivery.id = $4
+`
+
+type DeferGateDeliveryParams struct {
+	MaxAttempts int32   `json:"max_attempts"`
+	BackoffSecs int32   `json:"backoff_secs"`
+	LastError   *string `json:"last_error"`
+	ID          string  `json:"id"`
+}
+
+// 发送失败：退避重试；attempts 达上限落 failed 终态留 last_error（可观测，不静默）。
+func (q *Queries) DeferGateDelivery(ctx context.Context, arg DeferGateDeliveryParams) (pgconn.CommandTag, error) {
+	return q.db.Exec(ctx, deferGateDelivery,
+		arg.MaxAttempts,
+		arg.BackoffSecs,
+		arg.LastError,
+		arg.ID,
+	)
+}
+
+const getGateDeliveryByRequest = `-- name: GetGateDeliveryByRequest :one
+SELECT id, workspace_id, gate_request_id, pr_id, body, state, attempts, available_at, last_error, sent_at, created_at, updated_at FROM gate_pr_delivery WHERE workspace_id = $1 AND gate_request_id = $2
+`
+
+type GetGateDeliveryByRequestParams struct {
+	WorkspaceID   string `json:"workspace_id"`
+	GateRequestID string `json:"gate_request_id"`
+}
+
+func (q *Queries) GetGateDeliveryByRequest(ctx context.Context, arg GetGateDeliveryByRequestParams) (GatePrDelivery, error) {
+	row := q.db.QueryRow(ctx, getGateDeliveryByRequest, arg.WorkspaceID, arg.GateRequestID)
+	var i GatePrDelivery
+	err := row.Scan(
+		&i.ID,
+		&i.WorkspaceID,
+		&i.GateRequestID,
+		&i.PrID,
+		&i.Body,
+		&i.State,
+		&i.Attempts,
+		&i.AvailableAt,
+		&i.LastError,
+		&i.SentAt,
+		&i.CreatedAt,
+		&i.UpdatedAt,
 	)
 	return i, err
 }
@@ -181,6 +292,58 @@ func (q *Queries) GetPendingGateRequest(ctx context.Context, arg GetPendingGateR
 	return i, err
 }
 
+const insertGateDelivery = `-- name: InsertGateDelivery :exec
+INSERT INTO gate_pr_delivery (id, workspace_id, gate_request_id, pr_id, body)
+VALUES ($1, $2, $3, $4, $5)
+ON CONFLICT (gate_request_id) DO NOTHING
+`
+
+type InsertGateDeliveryParams struct {
+	ID            string `json:"id"`
+	WorkspaceID   string `json:"workspace_id"`
+	GateRequestID string `json:"gate_request_id"`
+	PrID          string `json:"pr_id"`
+	Body          string `json:"body"`
+}
+
+// 降级 PR 留痕与降级状态同事务入队；唯一索引保证一个请求至多一条（幂等重放）。
+func (q *Queries) InsertGateDelivery(ctx context.Context, arg InsertGateDeliveryParams) error {
+	_, err := q.db.Exec(ctx, insertGateDelivery,
+		arg.ID,
+		arg.WorkspaceID,
+		arg.GateRequestID,
+		arg.PrID,
+		arg.Body,
+	)
+	return err
+}
+
+const listDueGateDeliveryWorkspaces = `-- name: ListDueGateDeliveryWorkspaces :many
+SELECT DISTINCT workspace_id FROM gate_pr_delivery
+WHERE state = 'pending' AND available_at <= now()
+`
+
+// 投递循环先取"有到点行"的空间集，再按空间认领（复制 feishu 循环的空间维度）。
+func (q *Queries) ListDueGateDeliveryWorkspaces(ctx context.Context) ([]string, error) {
+	rows, err := q.db.Query(ctx, listDueGateDeliveryWorkspaces)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []string{}
+	for rows.Next() {
+		var workspace_id string
+		if err := rows.Scan(&workspace_id); err != nil {
+			return nil, err
+		}
+		items = append(items, workspace_id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listGateRequestsByPR = `-- name: ListGateRequestsByPR :many
 SELECT id, workspace_id, pr_id, run_id, issue_id, requester_type, requester_id, verifier_agent_id, head_sha, categories, state, finding, reason, requested_at, decided_at, downgraded_at, rework_issue_id FROM gate_review_request
 WHERE workspace_id = $1 AND pr_id = $2
@@ -230,6 +393,16 @@ func (q *Queries) ListGateRequestsByPR(ctx context.Context, arg ListGateRequests
 	return items, nil
 }
 
+const markGateDeliverySent = `-- name: MarkGateDeliverySent :execresult
+UPDATE gate_pr_delivery
+SET state = 'sent', sent_at = now(), last_error = NULL, updated_at = now()
+WHERE state = 'inflight' AND gate_pr_delivery.id = $1
+`
+
+func (q *Queries) MarkGateDeliverySent(ctx context.Context, id string) (pgconn.CommandTag, error) {
+	return q.db.Exec(ctx, markGateDeliverySent, id)
+}
+
 const markGateRequestStale = `-- name: MarkGateRequestStale :exec
 UPDATE gate_review_request
 SET state = 'stale'
@@ -245,6 +418,18 @@ type MarkGateRequestStaleParams struct {
 func (q *Queries) MarkGateRequestStale(ctx context.Context, arg MarkGateRequestStaleParams) error {
 	_, err := q.db.Exec(ctx, markGateRequestStale, arg.WorkspaceID, arg.ID)
 	return err
+}
+
+const reclaimStaleGateDelivery = `-- name: ReclaimStaleGateDelivery :execresult
+UPDATE gate_pr_delivery
+SET state = 'pending', updated_at = now(),
+    last_error = COALESCE(last_error, 'claim_timeout')
+WHERE state = 'inflight' AND updated_at < now() - make_interval(secs => $1::int)
+`
+
+// 崩溃恢复：inflight 超宽限期重回 pending（attempts 已计数，不突破重试上限）。
+func (q *Queries) ReclaimStaleGateDelivery(ctx context.Context, staleSecs int32) (pgconn.CommandTag, error) {
+	return q.db.Exec(ctx, reclaimStaleGateDelivery, staleSecs)
 }
 
 const setGateRequestDowngraded = `-- name: SetGateRequestDowngraded :one
@@ -373,4 +558,58 @@ func (q *Queries) SetPRGateClass(ctx context.Context, arg SetPRGateClassParams) 
 		arg.GateClassifiedAt,
 	)
 	return err
+}
+
+const stalePendingGateRequestsByPR = `-- name: StalePendingGateRequestsByPR :many
+
+UPDATE gate_review_request
+SET state = 'stale'
+WHERE workspace_id = $1 AND pr_id = $2 AND state = 'pending'
+RETURNING id, workspace_id, pr_id, run_id, issue_id, requester_type, requester_id, verifier_agent_id, head_sha, categories, state, finding, reason, requested_at, decided_at, downgraded_at, rework_issue_id
+`
+
+type StalePendingGateRequestsByPRParams struct {
+	WorkspaceID string `json:"workspace_id"`
+	PrID        string `json:"pr_id"`
+}
+
+// MISON-39 返修：head 推进作废 pending + 降级 PR 留痕的持久投递（outbox）。
+// PR 登记发现 head 已推进：该 PR 全部旧 pending 同事务置 stale。
+// 评审窗口只属于登记时的 head——新 head 必须重开请求、重新计时。
+func (q *Queries) StalePendingGateRequestsByPR(ctx context.Context, arg StalePendingGateRequestsByPRParams) ([]GateReviewRequest, error) {
+	rows, err := q.db.Query(ctx, stalePendingGateRequestsByPR, arg.WorkspaceID, arg.PrID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []GateReviewRequest{}
+	for rows.Next() {
+		var i GateReviewRequest
+		if err := rows.Scan(
+			&i.ID,
+			&i.WorkspaceID,
+			&i.PrID,
+			&i.RunID,
+			&i.IssueID,
+			&i.RequesterType,
+			&i.RequesterID,
+			&i.VerifierAgentID,
+			&i.HeadSha,
+			&i.Categories,
+			&i.State,
+			&i.Finding,
+			&i.Reason,
+			&i.RequestedAt,
+			&i.DecidedAt,
+			&i.DowngradedAt,
+			&i.ReworkIssueID,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
