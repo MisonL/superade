@@ -46,7 +46,7 @@ func (q *Queries) CountUnitsByRun(ctx context.Context, arg CountUnitsByRunParams
 const createPRRef = `-- name: CreatePRRef :one
 INSERT INTO pr_ref (id, workspace_id, repo_id, run_id, number, url, head_sha, base_sha, review_state, merged)
 VALUES ($1, $2, $3, $7, $4, $5, $6, $8, 'open', false)
-RETURNING id, workspace_id, repo_id, number, url, head_sha, base_sha, review_state, merged, created_at, run_id, merged_at, merged_by, head_sha_verified
+RETURNING id, workspace_id, repo_id, number, url, head_sha, base_sha, review_state, merged, created_at, run_id, merged_at, merged_by, head_sha_verified, gate_class, gate_categories, gate_classified_at
 `
 
 type CreatePRRefParams struct {
@@ -87,6 +87,9 @@ func (q *Queries) CreatePRRef(ctx context.Context, arg CreatePRRefParams) (PrRef
 		&i.MergedAt,
 		&i.MergedBy,
 		&i.HeadShaVerified,
+		&i.GateClass,
+		&i.GateCategories,
+		&i.GateClassifiedAt,
 	)
 	return i, err
 }
@@ -254,7 +257,7 @@ func (q *Queries) GetFirstProjectRepo(ctx context.Context, arg GetFirstProjectRe
 }
 
 const getLatestOpenPRRefByRun = `-- name: GetLatestOpenPRRefByRun :one
-SELECT id, workspace_id, repo_id, number, url, head_sha, base_sha, review_state, merged, created_at, run_id, merged_at, merged_by, head_sha_verified FROM pr_ref
+SELECT id, workspace_id, repo_id, number, url, head_sha, base_sha, review_state, merged, created_at, run_id, merged_at, merged_by, head_sha_verified, gate_class, gate_categories, gate_classified_at FROM pr_ref
 WHERE workspace_id = $1 AND run_id = $2 AND merged = false
 ORDER BY created_at DESC
 LIMIT 1
@@ -284,12 +287,15 @@ func (q *Queries) GetLatestOpenPRRefByRun(ctx context.Context, arg GetLatestOpen
 		&i.MergedAt,
 		&i.MergedBy,
 		&i.HeadShaVerified,
+		&i.GateClass,
+		&i.GateCategories,
+		&i.GateClassifiedAt,
 	)
 	return i, err
 }
 
 const getPRRef = `-- name: GetPRRef :one
-SELECT id, workspace_id, repo_id, number, url, head_sha, base_sha, review_state, merged, created_at, run_id, merged_at, merged_by, head_sha_verified FROM pr_ref WHERE workspace_id = $1 AND id = $2
+SELECT id, workspace_id, repo_id, number, url, head_sha, base_sha, review_state, merged, created_at, run_id, merged_at, merged_by, head_sha_verified, gate_class, gate_categories, gate_classified_at FROM pr_ref WHERE workspace_id = $1 AND id = $2
 `
 
 type GetPRRefParams struct {
@@ -315,12 +321,15 @@ func (q *Queries) GetPRRef(ctx context.Context, arg GetPRRefParams) (PrRef, erro
 		&i.MergedAt,
 		&i.MergedBy,
 		&i.HeadShaVerified,
+		&i.GateClass,
+		&i.GateCategories,
+		&i.GateClassifiedAt,
 	)
 	return i, err
 }
 
 const getPRRefByRepoNumber = `-- name: GetPRRefByRepoNumber :one
-SELECT id, workspace_id, repo_id, number, url, head_sha, base_sha, review_state, merged, created_at, run_id, merged_at, merged_by, head_sha_verified FROM pr_ref WHERE workspace_id = $1 AND repo_id = $2 AND number = $3
+SELECT id, workspace_id, repo_id, number, url, head_sha, base_sha, review_state, merged, created_at, run_id, merged_at, merged_by, head_sha_verified, gate_class, gate_categories, gate_classified_at FROM pr_ref WHERE workspace_id = $1 AND repo_id = $2 AND number = $3
 `
 
 type GetPRRefByRepoNumberParams struct {
@@ -347,12 +356,15 @@ func (q *Queries) GetPRRefByRepoNumber(ctx context.Context, arg GetPRRefByRepoNu
 		&i.MergedAt,
 		&i.MergedBy,
 		&i.HeadShaVerified,
+		&i.GateClass,
+		&i.GateCategories,
+		&i.GateClassifiedAt,
 	)
 	return i, err
 }
 
 const getPRRefForUpdate = `-- name: GetPRRefForUpdate :one
-SELECT id, workspace_id, repo_id, number, url, head_sha, base_sha, review_state, merged, created_at, run_id, merged_at, merged_by, head_sha_verified FROM pr_ref WHERE workspace_id = $1 AND id = $2 FOR UPDATE
+SELECT id, workspace_id, repo_id, number, url, head_sha, base_sha, review_state, merged, created_at, run_id, merged_at, merged_by, head_sha_verified, gate_class, gate_categories, gate_classified_at FROM pr_ref WHERE workspace_id = $1 AND id = $2 FOR UPDATE
 `
 
 type GetPRRefForUpdateParams struct {
@@ -378,6 +390,9 @@ func (q *Queries) GetPRRefForUpdate(ctx context.Context, arg GetPRRefForUpdatePa
 		&i.MergedAt,
 		&i.MergedBy,
 		&i.HeadShaVerified,
+		&i.GateClass,
+		&i.GateCategories,
+		&i.GateClassifiedAt,
 	)
 	return i, err
 }
@@ -466,7 +481,7 @@ func (q *Queries) GetWorkspaceUnit(ctx context.Context, arg GetWorkspaceUnitPara
 }
 
 const listPRRefsByRun = `-- name: ListPRRefsByRun :many
-SELECT id, workspace_id, repo_id, number, url, head_sha, base_sha, review_state, merged, created_at, run_id, merged_at, merged_by, head_sha_verified FROM pr_ref WHERE workspace_id = $1 AND run_id = $2 ORDER BY created_at DESC
+SELECT id, workspace_id, repo_id, number, url, head_sha, base_sha, review_state, merged, created_at, run_id, merged_at, merged_by, head_sha_verified, gate_class, gate_categories, gate_classified_at FROM pr_ref WHERE workspace_id = $1 AND run_id = $2 ORDER BY created_at DESC
 `
 
 type ListPRRefsByRunParams struct {
@@ -498,6 +513,9 @@ func (q *Queries) ListPRRefsByRun(ctx context.Context, arg ListPRRefsByRunParams
 			&i.MergedAt,
 			&i.MergedBy,
 			&i.HeadShaVerified,
+			&i.GateClass,
+			&i.GateCategories,
+			&i.GateClassifiedAt,
 		); err != nil {
 			return nil, err
 		}
@@ -605,7 +623,7 @@ const markPRRefHeadVerified = `-- name: MarkPRRefHeadVerified :one
 UPDATE pr_ref
 SET head_sha_verified = true
 WHERE workspace_id = $1 AND id = $2
-RETURNING id, workspace_id, repo_id, number, url, head_sha, base_sha, review_state, merged, created_at, run_id, merged_at, merged_by, head_sha_verified
+RETURNING id, workspace_id, repo_id, number, url, head_sha, base_sha, review_state, merged, created_at, run_id, merged_at, merged_by, head_sha_verified, gate_class, gate_categories, gate_classified_at
 `
 
 type MarkPRRefHeadVerifiedParams struct {
@@ -631,6 +649,9 @@ func (q *Queries) MarkPRRefHeadVerified(ctx context.Context, arg MarkPRRefHeadVe
 		&i.MergedAt,
 		&i.MergedBy,
 		&i.HeadShaVerified,
+		&i.GateClass,
+		&i.GateCategories,
+		&i.GateClassifiedAt,
 	)
 	return i, err
 }
@@ -643,7 +664,7 @@ SET merged = true,
     merged_by = $4,
     head_sha_verified = true
 WHERE workspace_id = $1 AND id = $2
-RETURNING id, workspace_id, repo_id, number, url, head_sha, base_sha, review_state, merged, created_at, run_id, merged_at, merged_by, head_sha_verified
+RETURNING id, workspace_id, repo_id, number, url, head_sha, base_sha, review_state, merged, created_at, run_id, merged_at, merged_by, head_sha_verified, gate_class, gate_categories, gate_classified_at
 `
 
 type MarkPRRefMergedParams struct {
@@ -676,6 +697,9 @@ func (q *Queries) MarkPRRefMerged(ctx context.Context, arg MarkPRRefMergedParams
 		&i.MergedAt,
 		&i.MergedBy,
 		&i.HeadShaVerified,
+		&i.GateClass,
+		&i.GateCategories,
+		&i.GateClassifiedAt,
 	)
 	return i, err
 }
@@ -779,7 +803,7 @@ SET url = $3,
     base_sha = $5,
     head_sha_verified = false
 WHERE workspace_id = $1 AND id = $2
-RETURNING id, workspace_id, repo_id, number, url, head_sha, base_sha, review_state, merged, created_at, run_id, merged_at, merged_by, head_sha_verified
+RETURNING id, workspace_id, repo_id, number, url, head_sha, base_sha, review_state, merged, created_at, run_id, merged_at, merged_by, head_sha_verified, gate_class, gate_categories, gate_classified_at
 `
 
 type UpdatePRRefHeadParams struct {
@@ -815,6 +839,9 @@ func (q *Queries) UpdatePRRefHead(ctx context.Context, arg UpdatePRRefHeadParams
 		&i.MergedAt,
 		&i.MergedBy,
 		&i.HeadShaVerified,
+		&i.GateClass,
+		&i.GateCategories,
+		&i.GateClassifiedAt,
 	)
 	return i, err
 }

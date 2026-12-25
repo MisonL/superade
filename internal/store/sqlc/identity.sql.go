@@ -228,7 +228,7 @@ func (q *Queries) DeleteMembership(ctx context.Context, arg DeleteMembershipPara
 }
 
 const getAgentInWorkspace = `-- name: GetAgentInWorkspace :one
-SELECT id, workspace_id, name, runtime_id, model, instructions, visibility, invoke_acl, created_at, deleted_at FROM agent
+SELECT id, workspace_id, name, runtime_id, model, instructions, visibility, invoke_acl, created_at, deleted_at, harness FROM agent
 WHERE id = $1 AND workspace_id = $2 AND deleted_at IS NULL
 `
 
@@ -251,6 +251,7 @@ func (q *Queries) GetAgentInWorkspace(ctx context.Context, arg GetAgentInWorkspa
 		&i.InvokeAcl,
 		&i.CreatedAt,
 		&i.DeletedAt,
+		&i.Harness,
 	)
 	return i, err
 }

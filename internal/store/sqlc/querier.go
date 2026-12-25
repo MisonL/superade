@@ -40,6 +40,8 @@ type Querier interface {
 	// FOR UPDATE SKIP LOCKED 保证多副本各领各的，不重复发送。
 	// workspace 过滤在调用侧完成（只为已配置 active 集成的空间认领，未配置的行不占重试预算）。
 	ClaimFeishuOutboundBatch(ctx context.Context, arg ClaimFeishuOutboundBatchParams) ([]FeishuOutbound, error)
+	// 投递循环认领：到点 pending 整批置 inflight、attempts+1（复制 feishu_outbound 口径）。
+	ClaimGateDeliveryBatch(ctx context.Context, arg ClaimGateDeliveryBatchParams) ([]GatePrDelivery, error)
 	// 不变量：同 agent 同 issue 串行。入队前检查是否已有未终态 run。
 	CountActiveRunsByAgentIssue(ctx context.Context, arg CountActiveRunsByAgentIssueParams) (int64, error)
 	// 队列水位 gauge 的取数（投递循环每轮附带）。
@@ -53,6 +55,8 @@ type Querier interface {
 	CountUnitsByRun(ctx context.Context, arg CountUnitsByRunParams) (int64, error)
 	CountUnreadNotifications(ctx context.Context, arg CountUnreadNotificationsParams) (int64, error)
 	CountUsers(ctx context.Context) (int64, error)
+	// MISON-39 返修：harness 是"这个数字员工跑在哪套 agent CLI 上"的配置值
+	// （claude-code / codex / qoder-cli …），验收门异构评审判定的依据。
 	CreateAgent(ctx context.Context, arg CreateAgentParams) (Agent, error)
 	// refresh 会话（0002）。token_hash = sha256(明文 token)；明文不落库。
 	// 旋转：每次 refresh 撤旧发新、family 保持；family 内发现已撤销 token 被重放 => 整族撤销。
@@ -62,6 +66,9 @@ type Querier interface {
 	// 信封加密最小集（SPEC-P1-03 §9：密钥只存 secret_ref + 信封加密）。
 	// key 材料在 keystore（文件/环境变量），encryption_key 表只存版本元数据。
 	CreateEncryptionKey(ctx context.Context, arg CreateEncryptionKeyParams) (EncryptionKey, error)
+	// MISON-39（ADR-019）：验收门分级的查询集。
+	// 命名沿用 pr_unit.sql 风格（ws 维度过滤 + FOR UPDATE 供事务内判定）。
+	CreateGateRequest(ctx context.Context, arg CreateGateRequestParams) (GateReviewRequest, error)
 	CreateInvitation(ctx context.Context, arg CreateInvitationParams) (Invitation, error)
 	CreateIssue(ctx context.Context, arg CreateIssueParams) (Issue, error)
 	CreateIssueContext(ctx context.Context, arg CreateIssueContextParams) (IssueContext, error)
@@ -99,6 +106,8 @@ type Querier interface {
 	CreateWorkspaceUnit(ctx context.Context, arg CreateWorkspaceUnitParams) (WorkspaceUnit, error)
 	// 发送失败：退避后重试；attempts 已达上限的行落 failed 终态留痕（last_error 保留）。
 	DeferFeishuOutbound(ctx context.Context, arg DeferFeishuOutboundParams) (pgconn.CommandTag, error)
+	// 发送失败：退避重试；attempts 达上限落 failed 终态留 last_error（可观测，不静默）。
+	DeferGateDelivery(ctx context.Context, arg DeferGateDeliveryParams) (pgconn.CommandTag, error)
 	// 整组替换第一步（调用方在同一事务里，失败一起回滚）。
 	DeleteAgentSkills(ctx context.Context, arg DeleteAgentSkillsParams) error
 	DeleteBudget(ctx context.Context, arg DeleteBudgetParams) (pgconn.CommandTag, error)
@@ -141,6 +150,9 @@ type Querier interface {
 	// 投递时按前缀判型；verified_at 非空才算已绑定（pending_claim 未认领的行不发）。
 	GetFeishuExternalIDByUser(ctx context.Context, arg GetFeishuExternalIDByUserParams) (string, error)
 	GetFirstProjectRepo(ctx context.Context, arg GetFirstProjectRepoParams) (Repo, error)
+	GetGateDeliveryByRequest(ctx context.Context, arg GetGateDeliveryByRequestParams) (GatePrDelivery, error)
+	GetGateRequest(ctx context.Context, arg GetGateRequestParams) (GateReviewRequest, error)
+	GetGateRequestForUpdate(ctx context.Context, arg GetGateRequestForUpdateParams) (GateReviewRequest, error)
 	// MISON-35（M3-E）飞书入站：integration 配置面与入站通道绑定。
 	// WS 侧按连接归属的 integration id 复核（行可能在运行期被删/改）。
 	GetIntegrationByID(ctx context.Context, id string) (Integration, error)
@@ -180,6 +192,8 @@ type Querier interface {
 	GetPasswordCredential(ctx context.Context, userID string) (Credential, error)
 	GetPendingClaim(ctx context.Context, arg GetPendingClaimParams) (PendingClaim, error)
 	GetPendingClaimByID(ctx context.Context, arg GetPendingClaimByIDParams) (PendingClaim, error)
+	// 同一 PR 至多一条 pending（部分唯一索引 gate_request_pending_once 兜底）。
+	GetPendingGateRequest(ctx context.Context, arg GetPendingGateRequestParams) (GateReviewRequest, error)
 	GetProject(ctx context.Context, arg GetProjectParams) (Project, error)
 	// 私有项目 RBAC（MISON-14）：project_member / project_repo 的读写与可见性判定。
 	// 约定（SPEC-P1-02 §1/§3、ADR-014 §2）：
@@ -231,6 +245,8 @@ type Querier interface {
 	// 入站回调三要件（MISON-12 / SPEC-P1-03 §0）：去重、外部身份映射、未绑定认领、webhook 配置。
 	InsertEventDedup(ctx context.Context, arg InsertEventDedupParams) (ExternalEventDedup, error)
 	InsertFeishuOutbound(ctx context.Context, arg InsertFeishuOutboundParams) (FeishuOutbound, error)
+	// 降级 PR 留痕与降级状态同事务入队；唯一索引保证一个请求至多一条（幂等重放）。
+	InsertGateDelivery(ctx context.Context, arg InsertGateDeliveryParams) error
 	InsertPendingClaim(ctx context.Context, arg InsertPendingClaimParams) (PendingClaim, error)
 	IssueRequestReview(ctx context.Context, arg IssueRequestReviewParams) (Issue, error)
 	// 出站长连接监督器轮询用：只取已验证（active）的配置行。
@@ -277,9 +293,12 @@ type Querier interface {
 	//   自身不留痕，服务层同时把 last_error_code 补写为 inquire_awaiting_human，
 	//   本信号只兜住存量旧行）。可见性谓词不动：私有项目行整体不可见，扩列不放大范围。
 	ListDashboardRuns(ctx context.Context, arg ListDashboardRunsParams) ([]ListDashboardRunsRow, error)
+	// 投递循环先取"有到点行"的空间集，再按空间认领（复制 feishu 循环的空间维度）。
+	ListDueGateDeliveryWorkspaces(ctx context.Context) ([]string, error)
 	// 个人提醒判定（channel=feishu）：只有显式开启的行生效（默认关，未配置=不发）。
 	// '*' 通配整渠道。与 inapp 的"默认开、列静音"相反——新渠道必须用户主动 opt-in。
 	ListEnabledFeishuKinds(ctx context.Context, arg ListEnabledFeishuKindsParams) ([]string, error)
+	ListGateRequestsByPR(ctx context.Context, arg ListGateRequestsByPRParams) ([]GateReviewRequest, error)
 	// MISON-36（M3-F）飞书回推：入队侧读判定 + 投递态 outbox 的认领与结算。
 	// 规矩与 MISON-17 一致：入队写发生在业务事务内（调用方传 tx 绑定的 Queries），
 	// 失败整体回滚；外呼永远在事务外，状态结算只走本文件的有界更新。
@@ -352,6 +371,9 @@ type Querier interface {
 	MarkAllNotificationsRead(ctx context.Context, arg MarkAllNotificationsReadParams) (pgconn.CommandTag, error)
 	// 整批共享一条已发出的消息：批内全部行置 sent（合并投递的每条事件都已随消息到达）。
 	MarkFeishuOutboundSent(ctx context.Context, ids []string) (pgconn.CommandTag, error)
+	MarkGateDeliverySent(ctx context.Context, id string) (pgconn.CommandTag, error)
+	// 重开评审（修复后推了新 head）时旧 pending 同事务置 stale，不静默丢结论请求。
+	MarkGateRequestStale(ctx context.Context, arg MarkGateRequestStaleParams) error
 	MarkIntegrationVerified(ctx context.Context, arg MarkIntegrationVerifiedParams) (Integration, error)
 	// 只动自己的未读行；已读重复调用 0 行受影响，天然幂等。
 	MarkNotificationRead(ctx context.Context, arg MarkNotificationReadParams) error
@@ -404,6 +426,8 @@ type Querier interface {
 	// 崩溃恢复：inflight 停留超过宽限期（进程认领后没结算就死了）重回 pending。
 	// attempts 已计数，恢复不会突破重试上限。
 	ReclaimStaleFeishuOutbound(ctx context.Context, staleSecs int32) (pgconn.CommandTag, error)
+	// 崩溃恢复：inflight 超宽限期重回 pending（attempts 已计数，不突破重试上限）。
+	ReclaimStaleGateDelivery(ctx context.Context, staleSecs int32) (pgconn.CommandTag, error)
 	// 释放不删行：保留 epoch，让重新认领走 ReacquireLease 递增。删行的话新租约又回到
 	// epoch=1，断线的旧 daemon 拿旧代次就能冒充在任持有者，SPEC-P1-03 §7 的 fencing 失效。
 	ReleaseLease(ctx context.Context, arg ReleaseLeaseParams) error
@@ -411,6 +435,12 @@ type Querier interface {
 	RenewLease(ctx context.Context, arg RenewLeaseParams) (Lease, error)
 	RevokeAuthSession(ctx context.Context, id string) error
 	RevokeAuthSessionFamily(ctx context.Context, family string) error
+	// harness 配置变更（含清除：传 NULL）。空 harness 的 agent 不能担任 Verifier。
+	SetAgentHarness(ctx context.Context, arg SetAgentHarnessParams) (Agent, error)
+	SetGateRequestDowngraded(ctx context.Context, arg SetGateRequestDowngradedParams) (GateReviewRequest, error)
+	SetGateRequestVerdict(ctx context.Context, arg SetGateRequestVerdictParams) (GateReviewRequest, error)
+	// 登记/更新 PR 时重写判定快照（head 变了类别可能变）。
+	SetPRGateClass(ctx context.Context, arg SetPRGateClassParams) error
 	SetRunEvidenceOverride(ctx context.Context, arg SetRunEvidenceOverrideParams) (Run, error)
 	SetRunUnitID(ctx context.Context, arg SetRunUnitIDParams) (Run, error)
 	// 终态核验成功（一致或已按价目重算出权威值）后清除 unknown 标记；
@@ -428,6 +458,10 @@ type Querier interface {
 	SoftDeleteIssue(ctx context.Context, arg SoftDeleteIssueParams) (Issue, error)
 	SoftDeleteProject(ctx context.Context, arg SoftDeleteProjectParams) (Project, error)
 	SoftDeleteWorkspace(ctx context.Context, id string) (Workspace, error)
+	// MISON-39 返修：head 推进作废 pending + 降级 PR 留痕的持久投递（outbox）。
+	// PR 登记发现 head 已推进：该 PR 全部旧 pending 同事务置 stale。
+	// 评审窗口只属于登记时的 head——新 head 必须重开请求、重新计时。
+	StalePendingGateRequestsByPR(ctx context.Context, arg StalePendingGateRequestsByPRParams) ([]GateReviewRequest, error)
 	// 合法不再投递（issue 已软删、身份已解绑等终局判定）：置 suppressed 留痕。
 	SuppressFeishuOutbound(ctx context.Context, arg SuppressFeishuOutboundParams) (pgconn.CommandTag, error)
 	TouchRuntimeHeartbeat(ctx context.Context, arg TouchRuntimeHeartbeatParams) (Runtime, error)
@@ -447,6 +481,8 @@ type Querier interface {
 	UpdateModelProvider(ctx context.Context, arg UpdateModelProviderParams) (ModelProvider, error)
 	// PR 更新推送：head/base/url 变更新，旧的 head_sha_verified 作废。
 	UpdatePRRefHead(ctx context.Context, arg UpdatePRRefHeadParams) (PrRef, error)
+	// MISON-39 返修：verifier_agent_id 用 set_verifier 显式开关——不传=不动，
+	// 传 true + 值=设置，传 true + NULL=清除（COALESCE 表达不了"置空"）。
 	UpdateProject(ctx context.Context, arg UpdateProjectParams) (Project, error)
 	// BYO API key 轮换：原地覆盖同一 secret 行的密文与 key 引用；明文只在参数里过境，
 	// 任何读出口都不返回它。created_at 不动（行身份连续）。

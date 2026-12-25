@@ -120,6 +120,8 @@ type projectReq struct {
 	Name       string  `json:"name"`
 	Slug       string  `json:"slug"`
 	Visibility *string `json:"visibility"`
+	// VerifierAgentID 三态（MISON-39 返修）：缺省=不动；"" =清除指派；id=设置。
+	VerifierAgentID *string `json:"verifier_agent_id"`
 }
 
 func (h *Handler) createProject(w http.ResponseWriter, r *http.Request, _ context.Context, p *identity.Principal) {
@@ -167,7 +169,7 @@ func (h *Handler) updateProject(w http.ResponseWriter, r *http.Request, _ contex
 		return
 	}
 	proj, err := h.domain.UpdateProject(r.Context(), sub, r.PathValue("id"),
-		nameOrEmpty(req.Name), req.Visibility)
+		nameOrEmpty(req.Name), req.Visibility, req.VerifierAgentID)
 	if err != nil {
 		h.mapDomainError(r.Context(), w, err)
 		return

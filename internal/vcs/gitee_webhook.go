@@ -242,8 +242,26 @@ func (g *Gitee) getJSON(ctx context.Context, repo RepoRef, endpoint string, out 
 	return json.Unmarshal(raw, out)
 }
 
+// giteeFilesPerPage / giteeFilesMaxPages：Gitee files 接口分页读取上限。
+// 触顶仍未读完时如实报 Complete=false（fail closed），不假装清单完整。
+const (
+	giteeFilesPerPage  = 100
+	giteeFilesMaxPages = 20
+)
+
+type giteeFilesPage struct {
+	TotalCount int64 `json:"total_count"`
+	Files      []struct {
+		Filename         string `json:"filename"`
+		PreviousFilename string `json:"previous_filename"`
+		Patch            string `json:"patch"`
+		Status           string `json:"status"`
+	} `json:"files"`
+}
+
 // MergeRequestDiff 实现 GET /api/v5/repos/{owner}/{repo}/pulls/{number}/files。
-// Gitee 的文件项是 GitHub 风格：filename + patch + status(added|removed|modified|renamed)。
+// Gitee 的文件项是 GitHub 风格：filename + patch + status(added|removed|modified|renamed)，
+// rename 时 previous_filename 承载旧路径。
 func (g *Gitee) MergeRequestDiff(ctx context.Context, repo RepoRef, iid int64) ([]DiffFile, error) {
 	if err := g.checkArgs(repo); err != nil {
 		return nil, err
@@ -251,36 +269,77 @@ func (g *Gitee) MergeRequestDiff(ctx context.Context, repo RepoRef, iid int64) (
 	if iid <= 0 {
 		return nil, errors.New("vcs: diff 需要 base_url/project_id/iid")
 	}
-	endpoint, err := giteeRepoEndpoint(repo.BaseURL, repo.ProjectID, fmt.Sprintf("/pulls/%d/files", iid))
+	base, err := giteeRepoEndpoint(repo.BaseURL, repo.ProjectID, fmt.Sprintf("/pulls/%d/files", iid))
 	if err != nil {
 		return nil, err
 	}
-	var out struct {
-		TotalCount int64 `json:"total_count"`
-		Files      []struct {
-			Filename string `json:"filename"`
-			Patch    string `json:"patch"`
-			Status   string `json:"status"`
-		} `json:"files"`
+	var files []DiffFile
+	for page := 1; page <= giteeFilesMaxPages; page++ {
+		endpoint := fmt.Sprintf("%s?per_page=%d&page=%d", base, giteeFilesPerPage, page)
+		var out giteeFilesPage
+		if err := g.getJSON(ctx, repo, endpoint, &out); err != nil {
+			return nil, err
+		}
+		for _, fl := range out.Files {
+			files = append(files, DiffFile{
+				Path:        fl.Filename,
+				OldPath:     fl.PreviousFilename,
+				Diff:        fl.Patch,
+				NewFile:     strings.EqualFold(fl.Status, "added"),
+				DeletedFile: strings.EqualFold(fl.Status, "removed"),
+				RenamedFile: strings.EqualFold(fl.Status, "renamed"),
+			})
+		}
+		if len(out.Files) < giteeFilesPerPage || int64(len(files)) >= out.TotalCount {
+			return files, nil
+		}
 	}
-	if err := g.getJSON(ctx, repo, endpoint, &out); err != nil {
-		return nil, err
+	return nil, fmt.Errorf("vcs: gitee pull %d 文件数超过 %d 上限，diff 清单不完整", iid, giteeFilesPerPage*giteeFilesMaxPages)
+}
+
+// MergeRequestChangeFiles 分页拉全文件清单，rename 的旧路径一并返回；
+// 触分页上限仍未读完时报 Complete=false，交由调用方 fail closed。
+func (g *Gitee) MergeRequestChangeFiles(ctx context.Context, repo RepoRef, iid int64) (ChangeFiles, error) {
+	if err := g.checkArgs(repo); err != nil {
+		return ChangeFiles{}, err
 	}
-	files := make([]DiffFile, 0, len(out.Files))
-	for _, fl := range out.Files {
-		files = append(files, DiffFile{
-			Path:        fl.Filename,
-			Diff:        fl.Patch,
-			NewFile:     strings.EqualFold(fl.Status, "added"),
-			DeletedFile: strings.EqualFold(fl.Status, "removed"),
-			RenamedFile: strings.EqualFold(fl.Status, "renamed"),
-		})
+	if iid <= 0 {
+		return ChangeFiles{}, errors.New("vcs: change files 需要 base_url/project_id/iid")
 	}
-	return files, nil
+	base, err := giteeRepoEndpoint(repo.BaseURL, repo.ProjectID, fmt.Sprintf("/pulls/%d/files", iid))
+	if err != nil {
+		return ChangeFiles{}, err
+	}
+	seen := map[string]bool{}
+	var paths []string
+	read := 0
+	complete := false
+	for page := 1; page <= giteeFilesMaxPages; page++ {
+		endpoint := fmt.Sprintf("%s?per_page=%d&page=%d", base, giteeFilesPerPage, page)
+		var out giteeFilesPage
+		if err := g.getJSON(ctx, repo, endpoint, &out); err != nil {
+			return ChangeFiles{}, err
+		}
+		for _, fl := range out.Files {
+			for _, p := range []string{fl.Filename, fl.PreviousFilename} {
+				if p != "" && !seen[p] {
+					seen[p] = true
+					paths = append(paths, p)
+				}
+			}
+		}
+		read += len(out.Files)
+		if len(out.Files) < giteeFilesPerPage || int64(read) >= out.TotalCount {
+			complete = true
+			break
+		}
+	}
+	return ChangeFiles{Paths: paths, Complete: complete}, nil
 }
 
 var (
-	_ Pinger             = (*Gitee)(nil)
-	_ WebhookProvisioner = (*Gitee)(nil)
-	_ DiffProvider       = (*Gitee)(nil)
+	_ Pinger              = (*Gitee)(nil)
+	_ WebhookProvisioner  = (*Gitee)(nil)
+	_ DiffProvider        = (*Gitee)(nil)
+	_ ChangeFilesProvider = (*Gitee)(nil)
 )

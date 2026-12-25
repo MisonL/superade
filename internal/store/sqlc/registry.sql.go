@@ -13,7 +13,7 @@ import (
 const bindAgentRuntime = `-- name: BindAgentRuntime :one
 UPDATE agent SET runtime_id = $3
 WHERE workspace_id = $1 AND id = $2 AND deleted_at IS NULL
-RETURNING id, workspace_id, name, runtime_id, model, instructions, visibility, invoke_acl, created_at, deleted_at
+RETURNING id, workspace_id, name, runtime_id, model, instructions, visibility, invoke_acl, created_at, deleted_at, harness
 `
 
 type BindAgentRuntimeParams struct {
@@ -38,14 +38,15 @@ func (q *Queries) BindAgentRuntime(ctx context.Context, arg BindAgentRuntimePara
 		&i.InvokeAcl,
 		&i.CreatedAt,
 		&i.DeletedAt,
+		&i.Harness,
 	)
 	return i, err
 }
 
 const createAgent = `-- name: CreateAgent :one
-INSERT INTO agent (id, workspace_id, name, runtime_id, model, instructions, visibility)
-VALUES ($1, $2, $3, $6, $7, $4, $5)
-RETURNING id, workspace_id, name, runtime_id, model, instructions, visibility, invoke_acl, created_at, deleted_at
+INSERT INTO agent (id, workspace_id, name, runtime_id, model, instructions, visibility, harness)
+VALUES ($1, $2, $3, $6, $7, $4, $5, $8)
+RETURNING id, workspace_id, name, runtime_id, model, instructions, visibility, invoke_acl, created_at, deleted_at, harness
 `
 
 type CreateAgentParams struct {
@@ -56,8 +57,11 @@ type CreateAgentParams struct {
 	Visibility   string  `json:"visibility"`
 	RuntimeID    *string `json:"runtime_id"`
 	Model        *string `json:"model"`
+	Harness      *string `json:"harness"`
 }
 
+// MISON-39 返修：harness 是"这个数字员工跑在哪套 agent CLI 上"的配置值
+// （claude-code / codex / qoder-cli …），验收门异构评审判定的依据。
 func (q *Queries) CreateAgent(ctx context.Context, arg CreateAgentParams) (Agent, error) {
 	row := q.db.QueryRow(ctx, createAgent,
 		arg.ID,
@@ -67,6 +71,7 @@ func (q *Queries) CreateAgent(ctx context.Context, arg CreateAgentParams) (Agent
 		arg.Visibility,
 		arg.RuntimeID,
 		arg.Model,
+		arg.Harness,
 	)
 	var i Agent
 	err := row.Scan(
@@ -80,6 +85,7 @@ func (q *Queries) CreateAgent(ctx context.Context, arg CreateAgentParams) (Agent
 		&i.InvokeAcl,
 		&i.CreatedAt,
 		&i.DeletedAt,
+		&i.Harness,
 	)
 	return i, err
 }
@@ -124,7 +130,7 @@ func (q *Queries) CreateRuntime(ctx context.Context, arg CreateRuntimeParams) (R
 
 const getAgent = `-- name: GetAgent :one
 
-SELECT id, workspace_id, name, runtime_id, model, instructions, visibility, invoke_acl, created_at, deleted_at FROM agent
+SELECT id, workspace_id, name, runtime_id, model, instructions, visibility, invoke_acl, created_at, deleted_at, harness FROM agent
 WHERE workspace_id = $1 AND id = $2 AND deleted_at IS NULL
 `
 
@@ -149,6 +155,7 @@ func (q *Queries) GetAgent(ctx context.Context, arg GetAgentParams) (Agent, erro
 		&i.InvokeAcl,
 		&i.CreatedAt,
 		&i.DeletedAt,
+		&i.Harness,
 	)
 	return i, err
 }
@@ -180,7 +187,7 @@ func (q *Queries) GetRuntime(ctx context.Context, arg GetRuntimeParams) (Runtime
 }
 
 const listAgentCandidates = `-- name: ListAgentCandidates :many
-SELECT id, name, runtime_id FROM agent
+SELECT id, name, runtime_id, harness FROM agent
 WHERE workspace_id = $1 AND deleted_at IS NULL
 ORDER BY name
 LIMIT 50
@@ -190,6 +197,7 @@ type ListAgentCandidatesRow struct {
 	ID        string  `json:"id"`
 	Name      string  `json:"name"`
 	RuntimeID *string `json:"runtime_id"`
+	Harness   *string `json:"harness"`
 }
 
 // mention-candidates（SPEC-P1-03 §5）：当前空间可见 agent 的候选集，模糊过滤在 service 层做。
@@ -202,7 +210,12 @@ func (q *Queries) ListAgentCandidates(ctx context.Context, workspaceID string) (
 	items := []ListAgentCandidatesRow{}
 	for rows.Next() {
 		var i ListAgentCandidatesRow
-		if err := rows.Scan(&i.ID, &i.Name, &i.RuntimeID); err != nil {
+		if err := rows.Scan(
+			&i.ID,
+			&i.Name,
+			&i.RuntimeID,
+			&i.Harness,
+		); err != nil {
 			return nil, err
 		}
 		items = append(items, i)
@@ -293,6 +306,38 @@ func (q *Queries) ListUserCandidates(ctx context.Context, workspaceID string) ([
 		return nil, err
 	}
 	return items, nil
+}
+
+const setAgentHarness = `-- name: SetAgentHarness :one
+UPDATE agent SET harness = $3
+WHERE workspace_id = $1 AND id = $2 AND deleted_at IS NULL
+RETURNING id, workspace_id, name, runtime_id, model, instructions, visibility, invoke_acl, created_at, deleted_at, harness
+`
+
+type SetAgentHarnessParams struct {
+	WorkspaceID string  `json:"workspace_id"`
+	ID          string  `json:"id"`
+	Harness     *string `json:"harness"`
+}
+
+// harness 配置变更（含清除：传 NULL）。空 harness 的 agent 不能担任 Verifier。
+func (q *Queries) SetAgentHarness(ctx context.Context, arg SetAgentHarnessParams) (Agent, error) {
+	row := q.db.QueryRow(ctx, setAgentHarness, arg.WorkspaceID, arg.ID, arg.Harness)
+	var i Agent
+	err := row.Scan(
+		&i.ID,
+		&i.WorkspaceID,
+		&i.Name,
+		&i.RuntimeID,
+		&i.Model,
+		&i.Instructions,
+		&i.Visibility,
+		&i.InvokeAcl,
+		&i.CreatedAt,
+		&i.DeletedAt,
+		&i.Harness,
+	)
+	return i, err
 }
 
 const setRuntimeOffline = `-- name: SetRuntimeOffline :one

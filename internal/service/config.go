@@ -6,6 +6,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"strings"
 
 	"github.com/jackc/pgx/v5"
@@ -21,6 +22,7 @@ type CreateAgentInput struct {
 	Model        string
 	Instructions string
 	Visibility   string // workspace | private（默认 workspace）
+	Harness      string // claude-code | codex | qoder-cli …（MISON-39 验收门异构判定依据；空=未配置）
 }
 
 // CreateAgent 落一个 agent 行；重名 409（agent 名在空间内唯一）。
@@ -31,6 +33,13 @@ func (s *Service) CreateAgent(ctx context.Context, sub authz.Subject, in CreateA
 	}
 	if err := s.authorize(ctx, sub, "create", "agent", ""); err != nil {
 		return sqlc.Agent{}, err
+	}
+	// harness 属于验收门信任根（见 SetAgentHarness）：带 harness 的创建同样收紧到
+	// owner/admin 真人，否则实现方可以新建一个「异构 harness」的 agent 来接自己的活。
+	if strings.TrimSpace(in.Harness) != "" {
+		if err := s.authorize(ctx, sub, authz.VerbGateTrust, "agent", ""); err != nil {
+			return sqlc.Agent{}, err
+		}
 	}
 	name := strings.TrimSpace(in.Name)
 	if name == "" || len(name) > 64 {
@@ -48,6 +57,7 @@ func (s *Service) CreateAgent(ctx context.Context, sub authz.Subject, in CreateA
 		a, err := q.CreateAgent(ctx, sqlc.CreateAgentParams{
 			ID: ids.New(), WorkspaceID: wsID, Name: name,
 			Model: optStr(in.Model), Instructions: in.Instructions, Visibility: vis,
+			Harness: optStr(strings.TrimSpace(in.Harness)),
 		})
 		if err != nil {
 			if isUniqueViolation(err) {
@@ -59,7 +69,7 @@ func (s *Service) CreateAgent(ctx context.Context, sub authz.Subject, in CreateA
 			return newError(httpStatusInternal, "create_agent", err.Error())
 		}
 		if _, err := s.appendAudit(ctx, tx, wsID, sub, "agent.create", "agent", a.ID, "", "",
-			map[string]any{"name": a.Name}); err != nil {
+			map[string]any{"name": a.Name, "harness": derefStr(a.Harness)}); err != nil {
 			return err
 		}
 		out = a
@@ -75,6 +85,7 @@ type AgentInfo struct {
 	Model     string `json:"model,omitempty"`
 	RuntimeID string `json:"runtime_id,omitempty"`
 	Online    bool   `json:"runtime_online"`
+	Harness   string `json:"harness,omitempty"`
 }
 
 // ListAgents 列当前空间 agent 及其 runtime 在线态。
@@ -143,4 +154,39 @@ func (s *Service) ListRuntimes(ctx context.Context, sub authz.Subject) ([]Runtim
 		out = append(out, info)
 	}
 	return out, nil
+}
+
+// SetAgentHarness 配置/清除 agent 的 harness 标识（MISON-39 返修：验收门异构评审
+// 的可验证身份）。harness 传空串=清除；清除后该 agent 不能再担任 Verifier。
+// harness 是验收门的信任根，按 authz.VerbGateTrust 收紧：只有 workspace
+// owner/admin 的真人可改，实现 agent 不得自己改写自己或他人的异构判定依据。
+func (s *Service) SetAgentHarness(ctx context.Context, sub authz.Subject, agentID, harness string) (sqlc.Agent, error) {
+	wsID, err := s.requireScope(sub)
+	if err != nil {
+		return sqlc.Agent{}, err
+	}
+	if err := s.authorize(ctx, sub, authz.VerbGateTrust, "agent", agentID); err != nil {
+		return sqlc.Agent{}, err
+	}
+	h := strings.TrimSpace(harness)
+	if len(h) > 64 {
+		return sqlc.Agent{}, errInvalid("harness_too_long", "harness 不超过 64 字符")
+	}
+	var out sqlc.Agent
+	err = s.wsTx(ctx, wsID, func(tx pgx.Tx, q *sqlc.Queries) error {
+		a, err := q.SetAgentHarness(ctx, sqlc.SetAgentHarnessParams{WorkspaceID: wsID, ID: agentID, Harness: optStr(h)})
+		if err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return errNotFound("agent", agentID)
+			}
+			return newError(httpStatusInternal, "set_agent_harness", err.Error())
+		}
+		if _, err := s.appendAudit(ctx, tx, wsID, sub, "agent.harness", "agent", a.ID, "", "",
+			map[string]any{"harness": derefStr(a.Harness)}); err != nil {
+			return err
+		}
+		out = a
+		return nil
+	})
+	return out, err
 }

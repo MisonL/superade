@@ -42,14 +42,26 @@ func mustDeny(t *testing.T, g Gate, s Subject, a Action) {
 	}
 }
 
-// 验收点：agent token 调 done/merge/review 必须 403（SPEC-P1-03 §1 端点级鉴权）。
+// 验收点（ADR-019 分级后口径）：agent token 调 done/review 仍必须 403（人类终审口不变）；
+// merge 对 agent 放开矩阵口——"实现方本人 + 证据可信源 + 关键路径验收门"三条由
+// service/mergePRTx 硬校验，矩阵只拦 actor 类型。
 func TestAgentDeniedTerminalVerbs(t *testing.T) {
 	g := RBAC{}
-	for _, v := range []string{VerbDone, VerbMerge, VerbReview, VerbOverride, VerbInvite, VerbDelete, VerbAgentToken, VerbRoleManage, VerbProjectMember, VerbProjectRepo, VerbModelConfig, VerbClaimRead, VerbClaimBind, VerbClaimDismiss, VerbIntegrationManage} {
+	for _, v := range []string{VerbDone, VerbReview, VerbOverride, VerbInvite, VerbDelete, VerbAgentToken, VerbRoleManage, VerbProjectMember, VerbProjectRepo, VerbModelConfig, VerbClaimRead, VerbClaimBind, VerbClaimDismiss, VerbIntegrationManage, VerbGateTrust} {
 		mustDeny(t, g, agentSub(), act(v))
 	}
 	mustAllow(t, g, agentSub(), act(VerbWrite))
 	mustAllow(t, g, agentSub(), act(VerbRead))
+	// MISON-39：merge 对实现 agent 开矩阵口；gate 两个动作 agent 均可（身份收口在服务层）。
+	mustAllow(t, g, agentSub(), act(VerbMerge))
+	mustAllow(t, g, agentSub(), act(VerbGateRequest))
+	// MISON-39 返修：gate.request 显式登记 actor，system 主体不该能开第二路评审请求
+	// （服务层实现方核验只看 ActorType == agent，system 会整段跳过）。
+	mustDeny(t, g, Subject{ActorType: "system", ActorID: "sys", WorkspaceID: "ws1"}, act(VerbGateRequest))
+	mustAllow(t, g, agentSub(), act(VerbGateVerdict))
+	// gate.verdict 是 Verifier agent 专用词表：人类终审走 review/done，不从这里进。
+	mustDeny(t, g, userSub("member"), act(VerbGateVerdict))
+	mustAllow(t, g, userSub("member"), act(VerbGateRequest))
 }
 
 // MISON-32：认领队列三动作 user-only；bind 放 member（本人认领），readonly 无写权，
@@ -72,6 +84,19 @@ func TestIntegrationManageGate(t *testing.T) {
 	mustDeny(t, g, userSub("readonly"), act(VerbIntegrationManage))
 	mustAllow(t, g, userSub("admin"), act(VerbIntegrationManage))
 	mustAllow(t, g, userSub("owner"), act(VerbIntegrationManage))
+}
+
+// MISON-39 返修二轮：验收门信任根配置（项目 Verifier 指派、agent harness）user-only 且
+// 收紧 owner/admin。矩阵必须显式列 actor——缺省 actorsFor 会放行 agent/system，
+// 实现方就能自己改写异构判定的依据。
+func TestGateTrustConfigGate(t *testing.T) {
+	g := RBAC{}
+	mustDeny(t, g, agentSub(), act(VerbGateTrust))
+	mustDeny(t, g, Subject{ActorType: "system", ActorID: "sys", WorkspaceID: "ws1"}, act(VerbGateTrust))
+	mustDeny(t, g, userSub("member"), act(VerbGateTrust))
+	mustDeny(t, g, userSub("readonly"), act(VerbGateTrust))
+	mustAllow(t, g, userSub("admin"), act(VerbGateTrust))
+	mustAllow(t, g, userSub("owner"), act(VerbGateTrust))
 }
 
 // MISON-14：项目成员/仓库管理仅 workspace owner/admin（user-only）。

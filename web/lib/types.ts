@@ -88,6 +88,9 @@ export interface BudgetView {
 export interface PRRef {
   id: string; repo_id: string; number: number; head_sha?: string; url?: string;
   review_state?: string; merged?: boolean; run_id?: string;
+  // MISON-39（ADR-019）：验收门分级快照（登记 PR 时服务端判定）。
+  gate_class?: "standard" | "critical" | "unknown";
+  gate_categories?: string[];
 }
 export interface DiffFile {
   path: string; diff: string; new_file: boolean; deleted_file: boolean; renamed_file: boolean;
@@ -113,7 +116,7 @@ export type ReplayMarker =
   | "steer" | "usage" | "claim" | "transition" | "cancel" | "fail" | "blocked"
   | "rework_queued" | "review_requested" | "merged" | "lease_lost" | "fenced_reject"
   | "override" | "cost_check" | "pr" | "review_approve" | "review_reject"
-  | "inquire" | "answered" | "rework";
+  | "inquire" | "answered" | "rework" | "gate_review" | "gate_downgrade";
 
 export interface ReplayUsageSeg {
   model?: string; provider_id?: string;

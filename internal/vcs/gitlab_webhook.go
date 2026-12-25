@@ -121,10 +121,45 @@ func (g *GitLab) MergeRequestDiff(ctx context.Context, repo RepoRef, iid int64) 
 		if path == "" {
 			path = c.OldPath
 		}
-		files = append(files, DiffFile{Path: path, Diff: c.Diff,
+		files = append(files, DiffFile{Path: path, OldPath: c.OldPath, Diff: c.Diff,
 			NewFile: c.NewFile, DeletedFile: c.DeletedFile, RenamedFile: c.RenamedFile})
 	}
 	return files, nil
 }
 
-var _ DiffProvider = (*GitLab)(nil)
+// MergeRequestChangeFiles 实现分级清单读取：overflow=true 时 GitLab 截断了
+// changes 集（diff 过大），如实报 Complete=false，由调用方 fail closed。
+func (g *GitLab) MergeRequestChangeFiles(ctx context.Context, repo RepoRef, iid int64) (ChangeFiles, error) {
+	if repo.BaseURL == "" || repo.ProjectID == "" || iid <= 0 {
+		return ChangeFiles{}, errors.New("vcs: change files 需要 base_url/project_id/iid")
+	}
+	var out struct {
+		Changes []struct {
+			NewPath string `json:"new_path"`
+			OldPath string `json:"old_path"`
+		} `json:"changes"`
+		Overflow bool `json:"overflow"`
+	}
+	endpoint := projectEndpoint(repo.BaseURL, repo.ProjectID, fmt.Sprintf("/merge_requests/%d/changes", iid))
+	if err := g.getJSON(ctx, repo, endpoint, &out); err != nil {
+		return ChangeFiles{}, err
+	}
+	seen := map[string]bool{}
+	paths := make([]string, 0, len(out.Changes)*2)
+	add := func(p string) {
+		if p != "" && !seen[p] {
+			seen[p] = true
+			paths = append(paths, p)
+		}
+	}
+	for _, c := range out.Changes {
+		add(c.NewPath)
+		add(c.OldPath) // rename 旧路径同样参与分级匹配
+	}
+	return ChangeFiles{Paths: paths, Complete: !out.Overflow}, nil
+}
+
+var (
+	_ DiffProvider        = (*GitLab)(nil)
+	_ ChangeFilesProvider = (*GitLab)(nil)
+)

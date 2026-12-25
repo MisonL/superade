@@ -467,7 +467,9 @@ func TestTenancyIsolation(t *testing.T) {
 
 // ---------------------------------------------------------------- agent 终态拒绝
 
-// 验收点：agent token 调 done/merge 被拒 403；人类 token 可过 enforcement 层。
+// 验收点：agent token 调 done 被拒 403；merge 自 ADR-019 起矩阵对 agent 放开
+// （条件收紧在服务层：实现方本人 + CI 可信源 + 验收门，见 mison39 gate 用例），
+// 本桩只证明 Require 接线与跨租户拦截仍然成立。
 func TestAgentTokenDeniedDoneMerge(t *testing.T) {
 	f := newFixture(t)
 	owner, _, wsID := f.bootstrap("o2@x.cn", "solo")
@@ -479,19 +481,22 @@ func TestAgentTokenDeniedDoneMerge(t *testing.T) {
 	if agentTok == "" {
 		t.Fatal("empty agent token")
 	}
-	for _, path := range []string{"/api/v1/runs/r1/done", "/api/v1/runs/r1/merge"} {
-		r = f.call("POST", path, agentTok, wsID, nil)
-		f.mustStatus(r, http.StatusForbidden)
-		if r.Err == nil || r.Err.Code != "forbidden" {
-			t.Fatalf("expected forbidden code on %s, got %+v", path, r.Err)
-		}
+	r = f.call("POST", "/api/v1/runs/r1/done", agentTok, wsID, nil)
+	f.mustStatus(r, http.StatusForbidden)
+	if r.Err == nil || r.Err.Code != "forbidden" {
+		t.Fatalf("expected forbidden code on done, got %+v", r.Err)
 	}
+	// ADR-019：merge 对 agent 开矩阵口（桩路由无服务层判定，直接 200 即接线正确）。
+	r = f.call("POST", "/api/v1/runs/r1/merge", agentTok, wsID, nil)
+	f.mustStatus(r, http.StatusOK)
 	// 人类 owner 可以（stub 路由 200）。
 	r = f.call("POST", "/api/v1/runs/r1/done", owner, wsID, nil)
 	f.mustStatus(r, http.StatusOK)
 
-	// agent 跨 workspace 的 token 请求：header 指向他区 => 403。
+	// agent 跨 workspace 的 token 请求：header 指向他区 => 403（merge 同口径）。
 	r = f.call("POST", "/api/v1/runs/r1/done", agentTok, "ws_foreign", nil)
+	f.mustStatus(r, http.StatusForbidden)
+	r = f.call("POST", "/api/v1/runs/r1/merge", agentTok, "ws_foreign", nil)
 	f.mustStatus(r, http.StatusForbidden)
 
 	// 软删 agent 后其 token 立即失效（401）。

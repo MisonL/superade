@@ -19,6 +19,7 @@ const markerTone: Partial<Record<ReplayMarker, string>> = {
   cancel: "warn", blocked: "bad", fail: "bad", rework_queued: "bad",
   review_reject: "bad", lease_lost: "bad", fenced_reject: "bad",
   override: "warn", cost_check: "warn",
+  gate_review: "info", gate_downgrade: "warn",
   inquire: "accent", answered: "ok", rework: "bad", pr: "accent",
 };
 

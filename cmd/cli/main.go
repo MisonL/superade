@@ -35,6 +35,7 @@ commands:
   sample                          一键建示例项目（项目+3 条带验收与意图示例的需求）
   run list|show|log               run：列（--issue/--active）/看/转录回放
   review list|approve|reject      人审：待评审清单/批准/打回（reject 必须 --reason）
+  gate request|verdict|show|merge 验收门（ADR-019）：关键路径第二路评审请求/Verifier 结论/状态/实现 agent 过门自合并
   claim list|bind|dismiss         外部身份待认领队列：列/绑定（--me 或 --user）/忽略
   daemon start                    前台启动本机 runtime（token 走 SUPERADE_AGENT_TOKEN）
   doctor                          三查：server 可达、凭据有效、runtime 在线
@@ -71,6 +72,8 @@ func runCLI(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return cmdRun(args[1:], stdout, stderr)
 	case "review":
 		return cmdReview(args[1:], stdout, stderr)
+	case "gate":
+		return cmdGate(args[1:], stdout, stderr)
 	case "claim":
 		return cmdClaim(args[1:], stdout, stderr)
 	case "daemon":
