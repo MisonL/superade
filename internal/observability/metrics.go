@@ -43,6 +43,8 @@ type Metrics struct {
 	budgetAlerts     *prometheus.CounterVec
 	wsConnected      *prometheus.GaugeVec
 	wsReconnects     *prometheus.CounterVec
+	feishuOutbound   *prometheus.CounterVec
+	feishuQueue      *prometheus.GaugeVec
 	auditAppendDur   prometheus.Histogram
 }
 
@@ -87,6 +89,14 @@ func NewMetrics() *Metrics {
 			Name: "superade_integration_ws_reconnects_total",
 			Help: "出站长连接重连触发计数，按 provider 与有界原因（endpoint_fail/dial_fail/read_error/heartbeat_timeout/closed）。",
 		}, []string{"provider", "reason"}),
+		feishuOutbound: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "superade_feishu_outbound_total",
+			Help: "飞书出站投递结算计数，按 target（chat=群回推/user=私聊提醒）与 result（sent/error/suppressed）；成功率 = sent/(sent+error)。",
+		}, []string{"target", "result"}),
+		feishuQueue: prometheus.NewGaugeVec(prometheus.GaugeOpts{
+			Name: "superade_feishu_outbound_queue",
+			Help: "飞书出站队列水位（每轮投递循环取数）：state=pending|inflight|failed 的行数。failed 增长说明出站持续故障。",
+		}, []string{"state"}),
 		auditAppendDur: prometheus.NewHistogram(prometheus.HistogramOpts{
 			Name:    "superade_audit_append_duration_seconds",
 			Help:    "审计链单条 append 耗时（含链头行锁等待），覆盖成功与失败路径。",
@@ -96,7 +106,7 @@ func NewMetrics() *Metrics {
 	for _, c := range []prometheus.Collector{
 		m.httpRequests, m.httpRequestDur, m.runTransitions, m.triggerOutcomes,
 		m.inboundCallbacks, m.leasesReclaimed, m.budgetAlerts,
-		m.wsConnected, m.wsReconnects, m.auditAppendDur,
+		m.wsConnected, m.wsReconnects, m.feishuOutbound, m.feishuQueue, m.auditAppendDur,
 		collectors.NewGoCollector(), collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}),
 	} {
 		// 注册失败只可能是收集器重名等装配 bug，直接爆出来而不是悄悄少一路指标。
@@ -193,6 +203,22 @@ func (m *Metrics) ObserveIntegrationWSReconnect(provider, reason string) {
 		return
 	}
 	m.wsReconnects.WithLabelValues(provider, reason).Inc()
+}
+
+// ObserveFeishuOutbound 记一条出站投递行的结算（target/result 均为服务端枚举）。
+func (m *Metrics) ObserveFeishuOutbound(target, result string) {
+	if m == nil {
+		return
+	}
+	m.feishuOutbound.WithLabelValues(target, result).Inc()
+}
+
+// SetFeishuOutboundQueue 设置出站队列水位（每轮投递循环刷新）。
+func (m *Metrics) SetFeishuOutboundQueue(state string, v float64) {
+	if m == nil {
+		return
+	}
+	m.feishuQueue.WithLabelValues(state).Set(v)
 }
 
 // Middleware 给 HTTP 路由记请求计数与时延直方图。

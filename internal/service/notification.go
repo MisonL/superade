@@ -9,7 +9,9 @@ package service
 // 受众（ADR-014"可见≠可调用"在通知方向的对应面：只发给有权限看到该 issue 的人）：
 // issue 发起人 + 项目成员（仅 member_type='user'，agent 不是站内收件人）；真人 actor
 // 自己触发的动作不再给自己发通知（打回/合并的人不需要被提醒）。
-// user_notify_pref（channel=inapp，kind 维度）在投递时判定，'*' 通配整渠道静音。
+// user_notify_pref（channel×kind 粒度）在投递时判定，'*' 通配整渠道静音：
+// channel=inapp 是"默认开、列静音"；channel=feishu（MISON-36 启用）是"默认关、
+// 显式 opt-in"，且投递只到 external_identity 已映射的人（无映射静默回落站内）。
 //
 // 读侧：收件箱是个人视图，服务方法强制 actor_type=user + workspace 作用域，行查询一律
 // (workspace_id, user_id) 双限定——跨人/跨空间按不存在处理，不泄露他人是否收到过。
@@ -50,6 +52,12 @@ func (s *Service) notifyRunTx(ctx context.Context, q *sqlc.Queries, wsID string,
 	if err != nil {
 		return err
 	}
+	// MISON-36：群回推是 issue 属性（有入站绑定才投），与受众集合无关——
+	// 评审人自己批准时 recipients 可能为空，但群里必须看得到"已合入"。
+	if err := s.enqueueFeishuChatTx(ctx, q, wsID, iss.ID, iss.Number, iss.Title,
+		run.ID, kind, reason); err != nil {
+		return err
+	}
 	if len(recipients) == 0 {
 		return nil
 	}
@@ -77,7 +85,10 @@ func (s *Service) notifyRunTx(ctx context.Context, q *sqlc.Queries, wsID string,
 			return newError(httpStatusInternal, "create_notification", err.Error())
 		}
 	}
-	return nil
+	// MISON-36：飞书私聊提醒与站内静音互不牵连（渠道判定独立），入队同事务；
+	// 未开启或无身份映射的收件人在 helper 内静默跳过（回落站内）。
+	return s.enqueueFeishuDMsTx(ctx, q, wsID, recipients, iss.ID, iss.Number, iss.Title,
+		run.ID, kind, reason)
 }
 
 // notifyRecipients 解析受众并去重：发起人优先，其后项目人成员；剔除真人 actor 自己。
@@ -251,8 +262,10 @@ type NotifyPrefInput struct {
 	Enabled bool
 }
 
-// SetNotifyPref 写一条偏好。P1 站内通知只接了 inapp 渠道：feishu/email 的开关在
-// 对应渠道接通前显式拒绝，不装样子（用户关了也不生效的开关是谎言）。
+// SetNotifyPref 写一条偏好。渠道判定按接通状态如实来（MISON-36）：
+// inapp/feishu 已接通可开关；email 本期未接通——开关写了也不生效，
+// 显式拒绝不装样子（后补计划见 CHANGELOG）。feishu 的"可用性"还有个人维度
+// （external_identity 映射），那是投递侧静默回落的事，不拦配置。
 func (s *Service) SetNotifyPref(ctx context.Context, sub authz.Subject, in NotifyPrefInput) (sqlc.UserNotifyPref, error) {
 	wsID, err := s.requireInboxScope(sub)
 	if err != nil {
@@ -262,9 +275,14 @@ func (s *Service) SetNotifyPref(ctx context.Context, sub authz.Subject, in Notif
 	if channel == "" {
 		channel = "inapp"
 	}
-	if channel != "inapp" {
+	switch channel {
+	case "inapp", "feishu":
+	case "email":
 		return sqlc.UserNotifyPref{}, errInvalid("channel_not_available",
-			"P1 只接通了站内(inapp)通知，其他渠道的开关尚无效")
+			"email 渠道本期未接通（P1b 只接通 inapp/feishu），开关暂不开放")
+	default:
+		return sqlc.UserNotifyPref{}, errInvalid("unknown_channel",
+			"渠道只能是 inapp|feishu（email 未接通）")
 	}
 	kind := strings.TrimSpace(in.Kind)
 	if !validNotifyKind(kind) {

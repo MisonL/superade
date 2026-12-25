@@ -279,6 +279,15 @@ func (s *Service) SetIssueStatus(ctx context.Context, sub authz.Subject, id, sta
 			map[string]any{"from": prev.Status, "to": iss.Status, "category": st.Category}); err != nil {
 			return err
 		}
+		// MISON-36：状态变更回推到原群（群派活的人要看得到下文）。只对存在
+		// direction='in' 绑定的 issue 生效，未绑定零行；snippet 存 from|to，
+		// 中文状态名由投递侧按 workspace 定义实时渲染。
+		if prev.Status != iss.Status {
+			if err := s.enqueueFeishuChatTx(ctx, q, wsID, iss.ID, iss.Number, iss.Title,
+				"", feishuOutboundKindStatus, prev.Status+"|"+iss.Status); err != nil {
+				return err
+			}
+		}
 		out = iss
 		return nil
 	})

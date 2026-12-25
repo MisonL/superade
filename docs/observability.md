@@ -41,12 +41,19 @@
 | `superade_inbound_callbacks_total` | Counter | `provider`（feishu/gitlab/...，repo webhook 记 `repo`）、`verdict`（`accept`/`reject`/`duplicate`/`dropped`/`pending_claim`/`limited`/`error`） | `handler.replyInbound`、限流与默认拒绝路径、`service.IngestFeishuEvent`（长连接入站，MISON-35） | 回调拒绝率、重放风暴、误配告警 |
 | `superade_integration_ws_connected` | Gauge | `provider`、`integration_id` | `integration/feishu.Client.serve` 连接建立/断开 | 出站长连接存活（飞书事件是否还在进来的第一信号） |
 | `superade_integration_ws_reconnects_total` | Counter | `provider`、`reason`（`endpoint_fail`/`dial_fail`/`read_error`/`heartbeat_timeout`/`closed`） | `integration/feishu.Client.Run` 重连前 | 重连风暴、凭据失效告警 |
+| `superade_feishu_outbound_total` | Counter | `target`（`chat`=群回推/`user`=私聊提醒）、`result`（`sent`/`error`/`suppressed`） | `service.FeishuSender.sendBatch/deferBatch`（MISON-36） | 回推成功率 = `sent/(sent+error)`；出站坏掉的第一信号 |
+| `superade_feishu_outbound_queue` | Gauge | `state`（`pending`/`inflight`/`failed`） | 投递循环每轮取数 | 队列积压（pending 持续涨=误配或飞书故障）；failed 涨=出站长期坏 |
 | `superade_leases_reclaimed_total` | Counter | `to`（queued/orphaned/cancelled） | `service.RecoverExpiredLeases` | daemon 掉线/卡死的最早信号 |
 | `superade_audit_append_duration_seconds` | Histogram | —（单值） | `audit.Appender.OnAppend` → main 装配 | 链头行锁竞争、事件脊柱写慢 |
 | `go_*` / `process_*` | 标准集 | — | client_golang collectors | goroutine 泄漏、内存、FD |
 
 状态迁移只在**真实落库成功**处计数（`TransitionRunState` 返回行才算），非法迁移
 被 409 拒绝不会污染计数。
+
+飞书出站（MISON-36）的结算只在 `feishu_outbound` 行状态真实写成处计数：一次失败退避
+给该行的本轮尝试计一次 `error`（5 次尝试全败共 5 个 `error`，最终行落 `failed`），
+`sent` 只在成功发出时计；合并并条的一批行分别计一次。成功率 =
+`sum(sent) / (sum(sent) + sum(error))`，按事件行口径统计。
 
 ## 3. 结构化日志
 
@@ -100,6 +107,8 @@ PromQL 为起步值，按自己流量校准；`<ws>` 等按需加过滤。
 | 回调拒绝率 | `sum(increase(superade_inbound_callbacks_total{verdict="reject"}[15m])) / sum(increase(superade_inbound_callbacks_total[15m]))` | > 0.2 且样本 ≥ 20 | 托管/IM 侧密钥轮换没跟上或被探测 |
 | 回调重放风暴 | `sum(increase(superade_inbound_callbacks_total{verdict="duplicate"}[15m]))` | > 50 | 对方重试风暴或有人在重放 |
 | 限流打满 | `sum(increase(superade_inbound_callbacks_total{verdict="limited"}[15m]))` | > 0 持续 | 容量不足或被刷，回调开始丢 |
+| 飞书回推失败率 | `sum(increase(superade_feishu_outbound_total{result="error"}[30m])) / sum(increase(superade_feishu_outbound_total[30m]))` | > 0.3 且样本 ≥ 10 | 出站坏掉：token/凭据失效、开放平台故障或应用被停用 |
+| 飞书出站积压 | `superade_feishu_outbound_queue{state="pending"}` | 持续 > 50 | 误配（集成非 active）或投递循环没跑；failed 同步增长则看 last_error |
 | 租约回收尖峰 | `sum(increase(superade_leases_reclaimed_total[10m]))` | > 5 | daemon 掉线/卡死集中出现 |
 | 审计链写慢 | `histogram_quantile(0.95, rate(superade_audit_append_duration_seconds_bucket[15m]))` | > 0.5s | 链头行锁竞争，事件脊柱成为吞吐瓶颈 |
 | 5xx 比例 | `sum(rate(superade_http_requests_total{status=~"5.."}[5m])) / sum(rate(superade_http_requests_total[5m]))` | > 0.01 | 服务面异常总闸 |

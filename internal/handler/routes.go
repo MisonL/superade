@@ -117,6 +117,8 @@ func (h *Handler) Register(mux *http.ServeMux) {
 	h.registerSkills(mux)
 	// MISON-35：飞书入站配置面（/integrations/feishu 的 GET/PUT/verify）。
 	h.registerFeishuIn(mux)
+	// MISON-36：飞书出站（test-message / notifications channels；内部自守卫 domain nil）。
+	h.registerFeishuOut(mux)
 }
 
 func (h *Handler) rate(next http.HandlerFunc) http.HandlerFunc {

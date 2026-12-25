@@ -55,6 +55,9 @@ type Service struct {
 	modelHosts []string
 	// feishuBaseURL 是飞书开放平台域名（MISON-35）；空 = feishu.DefaultBaseURL。
 	feishuBaseURL string
+	// feishuCoalesce 是飞书回推的合并窗口（MISON-36）：同 (目标, issue) 窗口内的
+	// 事件并成一条消息防刷屏；零值在 New 落默认 15s。
+	feishuCoalesce time.Duration
 }
 
 // Options 是可选依赖；缺省即安全默认（证据核验默认拒绝、租约 45s）。
@@ -83,6 +86,9 @@ type Options struct {
 	// FeishuBaseURL 指定飞书开放平台域名（MISON-35，Lark 国际版部署用）；
 	// 空 = https://open.feishu.cn。仅部署级配置，绝不由请求输入决定。
 	FeishuBaseURL string
+	// FeishuCoalesceWindow 覆盖飞书回推的合并窗口（MISON-36）；零值 = 15s。
+	// 测试注入小值以确定性驱动"窗口内并条"，生产默认不改。
+	FeishuCoalesceWindow time.Duration
 }
 
 // New 组装服务。pool 与 chain 必需：没有链密钥就写不出可验证的事件脊柱，
@@ -110,6 +116,10 @@ func New(pool *pgxpool.Pool, chain *audit.Appender, opts Options) (*Service, err
 		metrics:        opts.Metrics,
 		modelHosts:     opts.ModelProviderHosts,
 		feishuBaseURL:  opts.FeishuBaseURL,
+		feishuCoalesce: opts.FeishuCoalesceWindow,
+	}
+	if s.feishuCoalesce <= 0 {
+		s.feishuCoalesce = defaultFeishuCoalesceWindow
 	}
 	if s.gate == nil {
 		// 授权判定与 M4-C 同一套矩阵（authz.RBAC）：不在这里另立一套规则。

@@ -36,8 +36,14 @@ type Querier interface {
 	// 软删 issue 的用量照旧计入（花掉的钱是事实，口径与 UsageByAgent 一致）。
 	BudgetSpend(ctx context.Context, arg BudgetSpendParams) (BudgetSpendRow, error)
 	CanonicalJSON(ctx context.Context, dollar_1 []byte) (string, error)
+	// 投递循环认领：到点的 pending 行整批置 inflight、attempts+1。
+	// FOR UPDATE SKIP LOCKED 保证多副本各领各的，不重复发送。
+	// workspace 过滤在调用侧完成（只为已配置 active 集成的空间认领，未配置的行不占重试预算）。
+	ClaimFeishuOutboundBatch(ctx context.Context, arg ClaimFeishuOutboundBatchParams) ([]FeishuOutbound, error)
 	// 不变量：同 agent 同 issue 串行。入队前检查是否已有未终态 run。
 	CountActiveRunsByAgentIssue(ctx context.Context, arg CountActiveRunsByAgentIssueParams) (int64, error)
+	// 队列水位 gauge 的取数（投递循环每轮附带）。
+	CountFeishuOutboundByState(ctx context.Context) ([]CountFeishuOutboundByStateRow, error)
 	CountOwners(ctx context.Context, workspaceID string) (int64, error)
 	CountProjectRepos(ctx context.Context, arg CountProjectReposParams) (int64, error)
 	// 整组替换前的存在性校验：只数未软删的行，缺号即显式 400（不静默丢绑定）。
@@ -91,6 +97,8 @@ type Querier interface {
 	// MISON-11（M4-E）：workspace_unit / pr_ref / repo 的领域查询（均带 workspace_id）。
 	// ---------------------------------------------------------------- workspace_unit
 	CreateWorkspaceUnit(ctx context.Context, arg CreateWorkspaceUnitParams) (WorkspaceUnit, error)
+	// 发送失败：退避后重试；attempts 已达上限的行落 failed 终态留痕（last_error 保留）。
+	DeferFeishuOutbound(ctx context.Context, arg DeferFeishuOutboundParams) (pgconn.CommandTag, error)
 	// 整组替换第一步（调用方在同一事务里，失败一起回滚）。
 	DeleteAgentSkills(ctx context.Context, arg DeleteAgentSkillsParams) error
 	DeleteBudget(ctx context.Context, arg DeleteBudgetParams) (pgconn.CommandTag, error)
@@ -129,6 +137,9 @@ type Querier interface {
 	GetComment(ctx context.Context, arg GetCommentParams) (Comment, error)
 	GetEncryptionKey(ctx context.Context, arg GetEncryptionKeyParams) (EncryptionKey, error)
 	GetExternalIdentity(ctx context.Context, arg GetExternalIdentityParams) (ExternalIdentity, error)
+	// external_user_id 是入站身份键（union_id 优先、回落 open_id，见 MISON-35 注释），
+	// 投递时按前缀判型；verified_at 非空才算已绑定（pending_claim 未认领的行不发）。
+	GetFeishuExternalIDByUser(ctx context.Context, arg GetFeishuExternalIDByUserParams) (string, error)
 	GetFirstProjectRepo(ctx context.Context, arg GetFirstProjectRepoParams) (Repo, error)
 	// MISON-35（M3-E）飞书入站：integration 配置面与入站通道绑定。
 	// WS 侧按连接归属的 integration id 复核（行可能在运行期被删/改）。
@@ -205,6 +216,9 @@ type Querier interface {
 	GetWorkspace(ctx context.Context, id string) (Workspace, error)
 	GetWorkspaceBySlug(ctx context.Context, slug string) (Workspace, error)
 	GetWorkspaceUnit(ctx context.Context, arg GetWorkspaceUnitParams) (WorkspaceUnit, error)
+	// 集成未激活（禁用/删除中/凭据残缺）：整体后移，不消耗重试预算——
+	// 误配窗口过后行自然恢复投递，而不是被烧成 failed。
+	HoldFeishuOutbound(ctx context.Context, arg HoldFeishuOutboundParams) (pgconn.CommandTag, error)
 	// 整组替换第二步：空数组即"只删不增"（全解绑）。
 	InsertAgentSkillBindings(ctx context.Context, arg InsertAgentSkillBindingsParams) error
 	// 台账占位即去重：同 (budget, period, level) 只有第一次插入会影响 1 行，
@@ -216,6 +230,7 @@ type Querier interface {
 	InsertDaemonRunEvent(ctx context.Context, arg InsertDaemonRunEventParams) (RunEvent, error)
 	// 入站回调三要件（MISON-12 / SPEC-P1-03 §0）：去重、外部身份映射、未绑定认领、webhook 配置。
 	InsertEventDedup(ctx context.Context, arg InsertEventDedupParams) (ExternalEventDedup, error)
+	InsertFeishuOutbound(ctx context.Context, arg InsertFeishuOutboundParams) (FeishuOutbound, error)
 	InsertPendingClaim(ctx context.Context, arg InsertPendingClaimParams) (PendingClaim, error)
 	IssueRequestReview(ctx context.Context, arg IssueRequestReviewParams) (Issue, error)
 	// 出站长连接监督器轮询用：只取已验证（active）的配置行。
@@ -262,6 +277,15 @@ type Querier interface {
 	//   自身不留痕，服务层同时把 last_error_code 补写为 inquire_awaiting_human，
 	//   本信号只兜住存量旧行）。可见性谓词不动：私有项目行整体不可见，扩列不放大范围。
 	ListDashboardRuns(ctx context.Context, arg ListDashboardRunsParams) ([]ListDashboardRunsRow, error)
+	// 个人提醒判定（channel=feishu）：只有显式开启的行生效（默认关，未配置=不发）。
+	// '*' 通配整渠道。与 inapp 的"默认开、列静音"相反——新渠道必须用户主动 opt-in。
+	ListEnabledFeishuKinds(ctx context.Context, arg ListEnabledFeishuKindsParams) ([]string, error)
+	// MISON-36（M3-F）飞书回推：入队侧读判定 + 投递态 outbox 的认领与结算。
+	// 规矩与 MISON-17 一致：入队写发生在业务事务内（调用方传 tx 绑定的 Queries），
+	// 失败整体回滚；外呼永远在事务外，状态结算只走本文件的有界更新。
+	// 回推落点：该 issue 的原群绑定（M3-E 入站建单时落的 direction='in' 行）。
+	// 同一 issue 理论上可被多个群消息引用（当前入站路径一单一绑定，按时间序防御多行）。
+	ListInboundChatBindings(ctx context.Context, arg ListInboundChatBindingsParams) ([]ChannelBinding, error)
 	ListIntegrationsByProvider(ctx context.Context, provider string) ([]Integration, error)
 	ListIssueStatuses(ctx context.Context, workspaceID string) ([]IssueStatus, error)
 	// 可见性收紧（MISON-14）：挂在私有项目下、调用者既非 project_member 又非
@@ -326,6 +350,8 @@ type Querier interface {
 	LockBootstrapAdvisory(ctx context.Context) error
 	LockChainHead(ctx context.Context, workspaceID string) (ChainHead, error)
 	MarkAllNotificationsRead(ctx context.Context, arg MarkAllNotificationsReadParams) (pgconn.CommandTag, error)
+	// 整批共享一条已发出的消息：批内全部行置 sent（合并投递的每条事件都已随消息到达）。
+	MarkFeishuOutboundSent(ctx context.Context, ids []string) (pgconn.CommandTag, error)
 	MarkIntegrationVerified(ctx context.Context, arg MarkIntegrationVerifiedParams) (Integration, error)
 	// 只动自己的未读行；已读重复调用 0 行受影响，天然幂等。
 	MarkNotificationRead(ctx context.Context, arg MarkNotificationReadParams) error
@@ -375,6 +401,9 @@ type Querier interface {
 	PatchSkill(ctx context.Context, arg PatchSkillParams) (Skill, error)
 	// 抢占过期租约：只有 expires_at <= now() 才成立，epoch 单调 +1。
 	ReacquireLease(ctx context.Context, arg ReacquireLeaseParams) (Lease, error)
+	// 崩溃恢复：inflight 停留超过宽限期（进程认领后没结算就死了）重回 pending。
+	// attempts 已计数，恢复不会突破重试上限。
+	ReclaimStaleFeishuOutbound(ctx context.Context, staleSecs int32) (pgconn.CommandTag, error)
 	// 释放不删行：保留 epoch，让重新认领走 ReacquireLease 递增。删行的话新租约又回到
 	// epoch=1，断线的旧 daemon 拿旧代次就能冒充在任持有者，SPEC-P1-03 §7 的 fencing 失效。
 	ReleaseLease(ctx context.Context, arg ReleaseLeaseParams) error
@@ -399,6 +428,8 @@ type Querier interface {
 	SoftDeleteIssue(ctx context.Context, arg SoftDeleteIssueParams) (Issue, error)
 	SoftDeleteProject(ctx context.Context, arg SoftDeleteProjectParams) (Project, error)
 	SoftDeleteWorkspace(ctx context.Context, id string) (Workspace, error)
+	// 合法不再投递（issue 已软删、身份已解绑等终局判定）：置 suppressed 留痕。
+	SuppressFeishuOutbound(ctx context.Context, arg SuppressFeishuOutboundParams) (pgconn.CommandTag, error)
 	TouchRuntimeHeartbeat(ctx context.Context, arg TouchRuntimeHeartbeatParams) (Runtime, error)
 	// 状态机落库：WHERE 带旧状态，0 行返回即迁移未成立（并发/非法）。
 	TransitionRunState(ctx context.Context, arg TransitionRunStateParams) (Run, error)

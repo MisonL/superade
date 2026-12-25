@@ -483,5 +483,7 @@ func (s *Service) notifyBudgetAdminsTx(ctx context.Context, q *sqlc.Queries,
 			return newError(httpStatusInternal, "budget_notification", err.Error())
 		}
 	}
-	return nil
+	// MISON-36：预算告警同步启用飞书私聊渠道（pref 开启且有身份映射才投，
+	// 静默回落站内）；渠道判定独立于上面的 inapp 静音。
+	return s.enqueueFeishuDMsTx(ctx, q, wsID, recipients, "", 0, "", "", kind, reason)
 }
