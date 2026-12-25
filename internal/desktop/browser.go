@@ -57,6 +57,12 @@ func OpenInSystemBrowser(ctx context.Context, goos, uri string,
 	if run == nil {
 		run = defaultRun
 	}
+	// MISON-37：cmd/desktop 的 openBrowser 以 (nil, nil) 走真实拉起路径——
+	// lookPath 必须与 DetectBrowser 一样缺省到 exec.LookPath，否则 browserCommand
+	// 会对 nil 函数求值 panic（e2e 注入桩 lookPath 时从未暴露）。
+	if lookPath == nil {
+		lookPath = exec.LookPath
+	}
 	name, args, err := browserCommand(goos, uri, lookPath)
 	if err != nil {
 		return err
