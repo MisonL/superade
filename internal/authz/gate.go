@@ -59,6 +59,13 @@ const (
 	//                不从这里旁路。
 	VerbGateRequest = "gate.request"
 	VerbGateVerdict = "gate.verdict"
+	// MISON-39 返修（独立评审发现）：验收门的信任根配置——project.verifier_agent_id
+	// 与 agent.harness。这两个字段决定「谁是第二路评审者」与「它和实现方是否真的异构」，
+	// 若实现 agent 可写，它就能把项目 Verifier 指到自己可控的 agent、或把自己的 harness
+	// 改成与 Verifier 不同来伪造异构判定，等于自行签发第二路结论——门形同虚设。
+	// 因此与集成凭据（MISON-35）同口径：仅 workspace owner/admin 的真人可改，
+	// agent token 一律 403。读侧不受影响（成员可读，Web 要展示）。
+	VerbGateTrust = "gate.trust_config"
 )
 
 // rolesFor 是 verb -> 允许的 membership 角色。
@@ -102,6 +109,8 @@ var rolesFor = map[string]map[string]bool{
 	// MISON-39：请求/结论是协作流，member 级即可（agent 基线按 member 计）。
 	VerbGateRequest: {"owner": true, "admin": true, "member": true},
 	VerbGateVerdict: {"owner": true, "admin": true, "member": true},
+	// 信任根配置收紧到 owner/admin（说明见动词注册处注释）。
+	VerbGateTrust: {"owner": true, "admin": true},
 }
 
 // actorsFor 是 verb -> 允许的 actor 类型。缺省 = user/agent/system 均可（角色表继续收紧）。
@@ -135,6 +144,9 @@ var actorsFor = map[string]map[string]bool{
 	VerbClaimDismiss: {"user": true},
 	// MISON-35 的边界：集成凭据由人配置，agent token 不得改写外部应用的入站信任根。
 	VerbIntegrationManage: {"user": true},
+	// MISON-39 返修的边界：验收门信任根（项目 Verifier 指派、agent harness）只由人配置。
+	// 缺省矩阵会放行 agent/system，这里必须显式收口，否则实现方可以自己签发异构判定。
+	VerbGateTrust: {"user": true},
 }
 
 // RBAC 是 M1 最小权限矩阵的 Gate 实现（ADR-014 §2：判定收口单一入口）。

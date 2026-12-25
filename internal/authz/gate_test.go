@@ -47,7 +47,7 @@ func mustDeny(t *testing.T, g Gate, s Subject, a Action) {
 // service/mergePRTx 硬校验，矩阵只拦 actor 类型。
 func TestAgentDeniedTerminalVerbs(t *testing.T) {
 	g := RBAC{}
-	for _, v := range []string{VerbDone, VerbReview, VerbOverride, VerbInvite, VerbDelete, VerbAgentToken, VerbRoleManage, VerbProjectMember, VerbProjectRepo, VerbModelConfig, VerbClaimRead, VerbClaimBind, VerbClaimDismiss, VerbIntegrationManage} {
+	for _, v := range []string{VerbDone, VerbReview, VerbOverride, VerbInvite, VerbDelete, VerbAgentToken, VerbRoleManage, VerbProjectMember, VerbProjectRepo, VerbModelConfig, VerbClaimRead, VerbClaimBind, VerbClaimDismiss, VerbIntegrationManage, VerbGateTrust} {
 		mustDeny(t, g, agentSub(), act(v))
 	}
 	mustAllow(t, g, agentSub(), act(VerbWrite))
@@ -81,6 +81,19 @@ func TestIntegrationManageGate(t *testing.T) {
 	mustDeny(t, g, userSub("readonly"), act(VerbIntegrationManage))
 	mustAllow(t, g, userSub("admin"), act(VerbIntegrationManage))
 	mustAllow(t, g, userSub("owner"), act(VerbIntegrationManage))
+}
+
+// MISON-39 返修二轮：验收门信任根配置（项目 Verifier 指派、agent harness）user-only 且
+// 收紧 owner/admin。矩阵必须显式列 actor——缺省 actorsFor 会放行 agent/system，
+// 实现方就能自己改写异构判定的依据。
+func TestGateTrustConfigGate(t *testing.T) {
+	g := RBAC{}
+	mustDeny(t, g, agentSub(), act(VerbGateTrust))
+	mustDeny(t, g, Subject{ActorType: "system", ActorID: "sys", WorkspaceID: "ws1"}, act(VerbGateTrust))
+	mustDeny(t, g, userSub("member"), act(VerbGateTrust))
+	mustDeny(t, g, userSub("readonly"), act(VerbGateTrust))
+	mustAllow(t, g, userSub("admin"), act(VerbGateTrust))
+	mustAllow(t, g, userSub("owner"), act(VerbGateTrust))
 }
 
 // MISON-14：项目成员/仓库管理仅 workspace owner/admin（user-only）。

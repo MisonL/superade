@@ -198,6 +198,12 @@ crypto/中间件）、数据库迁移 DDL（migrations/）、run 状态机与验
   （`gate_request_stale`）。打回类结论在 `RecordGateVerdict` 同事务自动把 run 退回 queued、
   落返工上下文与 rejected 通知（`GuardInput.GateRejectAuthorized` 只开这一条 agent 口），
   不经人手转告。
+- **信任根只由人配置**：`project.verifier_agent_id` 与 `agent.harness` 决定「谁是第二路评审者、
+  它和实现方是否真的异构」，写侧一律按 `authz.VerbGateTrust`（`gate.trust_config`：user-only
+  且收紧 workspace owner/admin，与集成凭据 MISON-35 同口径）判定，覆盖 harness 设置、带
+  harness 的建 agent、项目 Verifier 重绑三处。这两个字段若复用普通 `update`（矩阵缺省放行
+  agent/system），实现方就能把自己的 harness 改成与 Verifier 不同、或把 Verifier 重绑到自己
+  可控的 agent，等于自己签发「异构第二路」结论。项目的改名/可见性等普通字段不受该收紧影响。
 - **60 分钟降级不留静默**：请求超时后实现 agent 可合并，但同事务必须落齐——请求行置
   `downgraded`、自动创建返工 issue（source=autopilot，指派被晾的 Verifier）、原 issue
   系统评论、事件脊柱 `gate.downgraded` 与回放时间线 `gate_downgrade` 标记

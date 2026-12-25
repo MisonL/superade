@@ -90,3 +90,53 @@ func TestMison39GateRoutesAndAuthz(t *testing.T) {
 	r = f.call("GET", "/api/v1/prs/pr1/gate", verifierTok, "ws_foreign", nil)
 	f.mustStatus(r, http.StatusForbidden)
 }
+
+// TestMison39GateTrustRootHTTP 钉传输层的信任根写面（返修二轮）：harness 与项目 Verifier
+// 指派决定「谁是第二路、是否真异构」，路由必须挂 gate.trust_config（user-only +
+// owner/admin）。实现 agent token 与普通成员一律 403，否则实现方可以自己改写异构判定
+// 依据、或把 Verifier 指到自己可控的 agent，等于自己签发第二路结论。
+func TestMison39GateTrustRootHTTP(t *testing.T) {
+	f := newFixture(t)
+	owner, _, wsID := f.bootstrap("tr@m39.cn", "m39trust")
+	implID := f.seedAgent(wsID, "m39-impl")
+
+	tok := f.call("POST", "/api/v1/agents/"+implID+"/tokens", owner, "", map[string]any{"ttl_seconds": 600})
+	f.mustStatus(tok, http.StatusOK)
+	implTok := tok.Data["access_token"].(string)
+	memberTok := f.inviteAndLogin(owner, wsID, "mate@m39.cn", "member")
+
+	// agent token 改自己的 harness：403（矩阵口就没开）。
+	r := f.call("PATCH", "/api/v1/agents/"+implID, implTok, wsID, map[string]any{"harness": "codex"})
+	f.mustStatus(r, http.StatusForbidden)
+	if r.Err == nil || r.Err.Code != "forbidden" {
+		t.Fatalf("agent 写 harness 应 403: %+v", r.Err)
+	}
+	// 普通成员同样不可写（治理面收紧到 owner/admin）。
+	f.mustStatus(f.call("PATCH", "/api/v1/agents/"+implID, memberTok, wsID,
+		map[string]any{"harness": "codex"}), http.StatusForbidden)
+
+	// 项目 Verifier 重绑：agent 与成员都 403（服务层 gate.trust_config 拦，不是卡在可见性）。
+	proj := f.createProjectViaAPI(owner, wsID, "信任根", "m39trust-p", "workspace")
+	r = f.call("PATCH", "/api/v1/projects/"+proj, implTok, wsID, map[string]any{"verifier_agent_id": implID})
+	f.mustStatus(r, http.StatusForbidden)
+	if r.Err == nil || r.Err.Code != "permission_denied" {
+		t.Fatalf("agent 重绑 Verifier 应 403 permission_denied: %+v", r.Err)
+	}
+	f.mustStatus(f.call("PATCH", "/api/v1/projects/"+proj, memberTok, wsID,
+		map[string]any{"verifier_agent_id": implID}), http.StatusForbidden)
+	// 同一条请求里只改名字不受影响：收紧只落在信任根字段。
+	f.mustStatus(f.call("PATCH", "/api/v1/projects/"+proj, memberTok, wsID,
+		map[string]any{"name": "只改名"}), http.StatusOK)
+
+	// owner 真人可配置，值真的落库并投影回来看得到。
+	r = f.call("PATCH", "/api/v1/agents/"+implID, owner, wsID, map[string]any{"harness": "claude-code"})
+	f.mustStatus(r, http.StatusOK)
+	if r.Data["harness"] != "claude-code" {
+		t.Fatalf("harness 投影 = %v", r.Data["harness"])
+	}
+	r = f.call("PATCH", "/api/v1/projects/"+proj, owner, wsID, map[string]any{"verifier_agent_id": implID})
+	f.mustStatus(r, http.StatusOK)
+	if r.Data["verifier_agent_id"] != implID {
+		t.Fatalf("verifier_agent_id 投影 = %v", r.Data["verifier_agent_id"])
+	}
+}

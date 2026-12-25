@@ -60,8 +60,9 @@ func (h *Handler) registerCollab(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/v1/prs/{id}/diff", guard(authz.VerbRead, "pr", h.prDiff))
 	// 最小配置面（Web 派 run 需要 agent/runtime 可见性）。
 	mux.HandleFunc("POST /api/v1/agents", guard(authz.VerbCreate, "agent", h.createAgent))
-	// MISON-39 返修：harness 配置面（验收门异构判定的身份数据；"" =清除）。
-	mux.HandleFunc("PATCH /api/v1/agents/{id}", guard(authz.VerbUpdate, "agent", h.updateAgentHarness))
+	// MISON-39 返修：harness 配置面（验收门异构判定的信任根，"" =清除）。按
+	// gate.trust_config 收紧——仅 workspace owner/admin 的真人可写，agent token 403。
+	mux.HandleFunc("PATCH /api/v1/agents/{id}", guard(authz.VerbGateTrust, "agent", h.updateAgentHarness))
 	mux.HandleFunc("GET /api/v1/agents", guard(authz.VerbRead, "agent", h.listAgents))
 	mux.HandleFunc("GET /api/v1/runtimes", guard(authz.VerbRead, "runtime", h.listRuntimes))
 }

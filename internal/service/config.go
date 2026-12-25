@@ -34,6 +34,13 @@ func (s *Service) CreateAgent(ctx context.Context, sub authz.Subject, in CreateA
 	if err := s.authorize(ctx, sub, "create", "agent", ""); err != nil {
 		return sqlc.Agent{}, err
 	}
+	// harness 属于验收门信任根（见 SetAgentHarness）：带 harness 的创建同样收紧到
+	// owner/admin 真人，否则实现方可以新建一个「异构 harness」的 agent 来接自己的活。
+	if strings.TrimSpace(in.Harness) != "" {
+		if err := s.authorize(ctx, sub, authz.VerbGateTrust, "agent", ""); err != nil {
+			return sqlc.Agent{}, err
+		}
+	}
 	name := strings.TrimSpace(in.Name)
 	if name == "" || len(name) > 64 {
 		return sqlc.Agent{}, errInvalid("invalid_name", "agent 名必填且不超过 64 字符")
@@ -151,12 +158,14 @@ func (s *Service) ListRuntimes(ctx context.Context, sub authz.Subject) ([]Runtim
 
 // SetAgentHarness 配置/清除 agent 的 harness 标识（MISON-39 返修：验收门异构评审
 // 的可验证身份）。harness 传空串=清除；清除后该 agent 不能再担任 Verifier。
+// harness 是验收门的信任根，按 authz.VerbGateTrust 收紧：只有 workspace
+// owner/admin 的真人可改，实现 agent 不得自己改写自己或他人的异构判定依据。
 func (s *Service) SetAgentHarness(ctx context.Context, sub authz.Subject, agentID, harness string) (sqlc.Agent, error) {
 	wsID, err := s.requireScope(sub)
 	if err != nil {
 		return sqlc.Agent{}, err
 	}
-	if err := s.authorize(ctx, sub, "update", "agent", agentID); err != nil {
+	if err := s.authorize(ctx, sub, authz.VerbGateTrust, "agent", agentID); err != nil {
 		return sqlc.Agent{}, err
 	}
 	h := strings.TrimSpace(harness)

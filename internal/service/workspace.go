@@ -339,6 +339,14 @@ func (s *Service) UpdateProject(ctx context.Context, sub authz.Subject, id strin
 	if name == nil && visibility == nil && verifier == nil {
 		return sqlc.Project{}, errInvalid("empty_update", "没有要改的字段")
 	}
+	// 项目 Verifier 指派决定「谁是第二路评审者」，属验收门信任根（ADR-019 返修）：
+	// 按 authz.VerbGateTrust 收紧到 owner/admin 真人。普通 update 面（改名/可见性）
+	// 不受影响，但实现 agent 不得把 Verifier 改成自己可控的 agent 来伪造第二路结论。
+	if verifier != nil {
+		if err := s.authorize(ctx, sub, authz.VerbGateTrust, "project", id); err != nil {
+			return sqlc.Project{}, err
+		}
+	}
 	var out sqlc.Project
 	err = s.wsTx(ctx, wsID, func(tx pgx.Tx, q *sqlc.Queries) error {
 		// 写路径同样收紧：不可见（不存在或私有不可读）一律 404。

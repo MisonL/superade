@@ -62,6 +62,17 @@
       改 pr→run→gate_request 与合并路径对齐防死锁（P1-5）。
     - 每条返修各配绕过场景负向用例（rename 分级、清单截断、旧窗口降级、Verifier 自指 /
       同 harness / 未配置、合并失败无假留痕、打回自动返修）。
+  - 返修二轮（独立评审按新 head 复核时因渠道中断未出结论，其转录里已给出的新 P1 就地修住）：
+    - 验收门信任根的写侧此前复用普通 `update`（矩阵缺省放行 agent/system、角色到
+      member），实现 agent 因此可以 `PATCH /agents/{id}` 改写自己或 Verifier 的
+      `agent.harness`、或经 `PATCH /projects/{id}` 把 `project.verifier_agent_id`
+      重绑到自己可控的 agent——等于自己签发「异构第二路」结论，P1-3 的修复被架空。
+      新增动作 `authz.VerbGateTrust`（`gate.trust_config`，user-only 且收紧
+      owner/admin，与 MISON-35 集成凭据同口径），落在 harness 设置、带 harness 的
+      建 agent、项目 Verifier 重绑三处；项目改名/可见性等普通字段不受影响。
+      负向用例覆盖 agent/成员两种身份，并核拒绝后库里原值未变
+      （`internal/authz/gate_test.go`、`internal/service/mison39_gate_pg_test.go`、
+      `internal/handler/mison39_gate_pg_test.go`）。
 
 
 - **M3 exit 联合验收与 P1b 文档收口**（MISON-37，M3 / SPEC-P1-01 §7）：

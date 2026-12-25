@@ -1070,6 +1070,108 @@ func TestMison39RequestTimingGuards(t *testing.T) {
 	}
 }
 
+// ---------------------------------------------------------------- 信任根写侧（返修二轮 P1）
+
+// TestMison39GateTrustRootConfig 钉住独立评审补出的信任根缺口：
+// project.verifier_agent_id 决定「谁是第二路评审者」，agent.harness 决定「它和实现方
+// 是否真的异构」。这两个字段若实现 agent 或普通成员可写，它就能把 Verifier 改成自己
+// 可控的 agent、或把自己的 harness 改成与 Verifier 不同，从而自己签发第二路结论——
+// 门形同虚设。写侧因此收紧到 authz.VerbGateTrust（仅 workspace owner/admin 的真人）。
+func TestMison39GateTrustRootConfig(t *testing.T) {
+	ctx := context.Background()
+	gh := newGateHarness(t)
+	svc := gh.p.svc
+	member := authz.Subject{ActorType: string(domain.ActorUser), ActorID: "user-1",
+		WorkspaceID: gh.p.ws, ExplicitRole: "member"}
+
+	t.Run("实现 agent 不得改写 harness", func(t *testing.T) {
+		if _, err := svc.SetAgentHarness(ctx, gh.p.agent1, "agent-1", "codex"); err == nil {
+			t.Fatal("agent 改写自己的 harness 被放行——异构判定可凭空伪造")
+		} else if se := mustSvcErr(t, err); se.Status != 403 || se.Code != "permission_denied" {
+			t.Fatalf("agent 改自己 harness: %d/%s", se.Status, se.Code)
+		}
+		if _, err := svc.SetAgentHarness(ctx, gh.p.agent1, "agent-2", ""); err == nil {
+			t.Fatal("agent 清除 Verifier 的 harness 被放行")
+		} else if se := mustSvcErr(t, err); se.Status != 403 {
+			t.Fatalf("agent 清 Verifier harness: %d/%s", se.Status, se.Code)
+		}
+	})
+
+	t.Run("agent 与 member 都不得重绑项目 Verifier", func(t *testing.T) {
+		v := "agent-1"
+		if _, err := svc.UpdateProject(ctx, gh.p.agent1, gh.p.pid, nil, nil, &v); err == nil {
+			t.Fatal("实现 agent 把项目 Verifier 改成自己被放行——第二路退化成自评")
+		} else if se := mustSvcErr(t, err); se.Status != 403 || se.Code != "permission_denied" {
+			t.Fatalf("agent 重绑 Verifier: %d/%s", se.Status, se.Code)
+		}
+		if _, err := svc.UpdateProject(ctx, member, gh.p.pid, nil, nil, &v); err == nil {
+			t.Fatal("普通成员重绑 Verifier 被放行")
+		} else if se := mustSvcErr(t, err); se.Status != 403 {
+			t.Fatalf("member 重绑 Verifier: %d/%s", se.Status, se.Code)
+		}
+		// 收紧只落在信任根字段上：同一张表的普通字段（改名）不受影响。
+		name := "改名不受限"
+		if _, err := svc.UpdateProject(ctx, gh.p.agent1, gh.p.pid, &name, nil, nil); err != nil {
+			t.Fatalf("agent 改项目名应照常放行: %v", err)
+		}
+	})
+
+	t.Run("带 harness 的建 agent 同属写信任根", func(t *testing.T) {
+		if _, err := svc.CreateAgent(ctx, gh.p.agent1, CreateAgentInput{Name: "Sneaky", Harness: "codex"}); err == nil {
+			t.Fatal("agent 可新建「异构 harness」的 agent——绕开自身 harness 记录的旁路")
+		} else if se := mustSvcErr(t, err); se.Status != 403 {
+			t.Fatalf("agent 建 harness agent: %d/%s", se.Status, se.Code)
+		}
+		if _, err := svc.CreateAgent(ctx, gh.p.agent1, CreateAgentInput{Name: "Plain"}); err != nil {
+			t.Fatalf("不带 harness 的常规建 agent 不应受影响: %v", err)
+		}
+	})
+
+	t.Run("拒绝之后信任根原值未被动过", func(t *testing.T) {
+		a1, err := gh.p.q.GetAgent(ctx, sqlc.GetAgentParams{WorkspaceID: gh.p.ws, ID: "agent-1"})
+		if err != nil {
+			t.Fatalf("读 agent-1: %v", err)
+		}
+		if derefStr(a1.Harness) != "claude-code" {
+			t.Fatalf("agent-1 harness 被改成 %q", derefStr(a1.Harness))
+		}
+		pj, err := gh.p.q.GetProject(ctx, sqlc.GetProjectParams{WorkspaceID: gh.p.ws, ID: gh.p.pid})
+		if err != nil {
+			t.Fatalf("读项目: %v", err)
+		}
+		if derefStr(pj.VerifierAgentID) != "agent-2" {
+			t.Fatalf("项目 Verifier 被改成 %q", derefStr(pj.VerifierAgentID))
+		}
+	})
+
+	t.Run("owner 真人可配置；改绑到实现方仍被自评防线拦", func(t *testing.T) {
+		if _, err := svc.SetAgentHarness(ctx, gh.p.user, "agent-1", "claude-code"); err != nil {
+			t.Fatalf("owner 设置 harness 应放行: %v", err)
+		}
+		v := "agent-1"
+		if _, err := svc.UpdateProject(ctx, gh.p.user, gh.p.pid, nil, nil, &v); err != nil {
+			t.Fatalf("owner 重绑 Verifier 应放行: %v", err)
+		}
+		_, _, pr := gh.toReview(m39CriticalFiles)
+		// 配置面之外还有服务端防线：Verifier == 实现 agent 一律拒。
+		if _, _, err := svc.RequestGateReview(ctx, gh.p.agent1, pr.ID, GateRequestInput{}); err == nil {
+			t.Fatal("Verifier 指到实现方自己也能开第二路")
+		} else if se := mustSvcErr(t, err); se.Status != 400 || se.Code != "self_verification" {
+			t.Fatalf("自评拦截: %d/%s", se.Status, se.Code)
+		}
+		// 正常配置（异构的 agent-2）下请求可成立，说明收紧没把正路一起堵死。
+		v2 := "agent-2"
+		if _, err := svc.UpdateProject(ctx, gh.p.user, gh.p.pid, nil, nil, &v2); err != nil {
+			t.Fatalf("owner 改回 agent-2 应放行: %v", err)
+		}
+		if _, replay, err := svc.RequestGateReview(ctx, gh.p.agent1, pr.ID, GateRequestInput{}); err != nil {
+			t.Fatalf("正路评审请求: %v", err)
+		} else if replay {
+			t.Fatal("首轮请求不应是重放")
+		}
+	})
+}
+
 // ---------------------------------------------------------------- 辅助
 
 func hasMarker(rep ReplayResult, marker string) bool {
