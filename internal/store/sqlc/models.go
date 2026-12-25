@@ -170,6 +170,28 @@ type ExternalIdentity struct {
 	VerifiedAt     *time.Time `json:"verified_at"`
 }
 
+type FeishuOutbound struct {
+	ID          string     `json:"id"`
+	WorkspaceID string     `json:"workspace_id"`
+	TargetKind  string     `json:"target_kind"`
+	IssueID     string     `json:"issue_id"`
+	IssueNumber int64      `json:"issue_number"`
+	IssueTitle  string     `json:"issue_title"`
+	RunID       string     `json:"run_id"`
+	UserID      string     `json:"user_id"`
+	ChatID      string     `json:"chat_id"`
+	ThreadID    string     `json:"thread_id"`
+	Kind        string     `json:"kind"`
+	Snippet     string     `json:"snippet"`
+	State       string     `json:"state"`
+	Attempts    int32      `json:"attempts"`
+	AvailableAt time.Time  `json:"available_at"`
+	LastError   *string    `json:"last_error"`
+	SentAt      *time.Time `json:"sent_at"`
+	CreatedAt   time.Time  `json:"created_at"`
+	UpdatedAt   time.Time  `json:"updated_at"`
+}
+
 type Integration struct {
 	ID          string     `json:"id"`
 	WorkspaceID string     `json:"workspace_id"`
