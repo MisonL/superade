@@ -525,9 +525,11 @@ func (s *Service) RunDone(ctx context.Context, sub authz.Subject, in RunDoneInpu
 		return cur, nil
 	}
 	ev := in.Evidence
-	if ev.ClaimedVerifiedBy == "" {
-		ev.ClaimedVerifiedBy = domain.VerifiedByDaemon
-	}
+	// MISON-37（联合验收发现的缺陷）：WS 的 run.done 是证据投递，不是核验来源自称。
+	// 原来缺省盖 VerifiedByDaemon 会让 ci_mode=ci 的 daemon done 永远撞上
+	// verifier 的 daemon_self_attested 拒绝（生产链路进不了 Review）。缺省留空即
+	// "来源由服务端核验判定"：ci 走 VCS 回读、none 走隔离执行降级（verdict 记 daemon）；
+	// HTTP transitions 里显式自称 verified_by=daemon 的调用仍按自报拒绝。
 	return s.TransitionRun(ctx, sub, in.RunID, TransitionInput{
 		To: domain.RunReview, Evidence: &ev, LeaseEpoch: &in.Epoch,
 		RuntimeID: derefStr(cur.RuntimeID), Reason: ev.Summary,
