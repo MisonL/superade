@@ -259,10 +259,22 @@ func TestNotifyPrefValidation(t *testing.T) {
 	}); err == nil {
 		t.Fatal("未知 kind 必须显式拒绝")
 	}
+	// MISON-36 起 feishu 渠道已接通：开关可写（投递侧再按映射判定）；
+	// email 仍未接通，保持"显式拒绝，不装样子"。
 	if _, err := h.svc.SetNotifyPref(context.Background(), h.user, NotifyPrefInput{
 		Channel: "feishu", Kind: domain.NotifyReview, Enabled: false,
+	}); err != nil {
+		t.Fatalf("飞书渠道已接通，开关必须可写: %v", err)
+	}
+	if _, err := h.svc.SetNotifyPref(context.Background(), h.user, NotifyPrefInput{
+		Channel: "email", Kind: domain.NotifyKindAll, Enabled: true,
 	}); err == nil {
-		t.Fatal("未接通的渠道开关必须显式拒绝，不装样子")
+		t.Fatal("未接通的 email 渠道开关必须显式拒绝，不装样子")
+	}
+	if _, err := h.svc.SetNotifyPref(context.Background(), h.user, NotifyPrefInput{
+		Channel: "slack", Kind: domain.NotifyKindAll, Enabled: true,
+	}); err == nil {
+		t.Fatal("未知渠道必须拒绝")
 	}
 	// agent 调偏好：服务层再兜一道（Gate 层 actorsFor 已收口）。
 	if _, err := h.svc.SetNotifyPref(context.Background(), h.agent1, NotifyPrefInput{
