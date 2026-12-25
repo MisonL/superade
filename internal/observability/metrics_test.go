@@ -88,9 +88,41 @@ func TestObservationMethodsAreNilSafe(t *testing.T) {
 	m.ObserveTriggerOutcome("wake")
 	m.ObserveInbound("feishu", "accept")
 	m.ObserveLeaseReclaimed("queued")
+	m.ObserveRunDispatch("qwen-code")
+	m.ObserveVCSReadback("gitee", "pr_tip", nil)
 	m.ObserveAuditAppend(1)
 	if h := m.Handler(); h == nil {
 		t.Fatal("nil metrics must still serve a handler")
+	}
+}
+
+// TestRunDispatchAndVCSReadbackFolding 钉死 MISON-37 新增两指标：
+// 已知标签直落，注册表/枚举外的值折叠为 other——外部可影响的字符串绝不原样进标签。
+func TestRunDispatchAndVCSReadbackFolding(t *testing.T) {
+	m := NewMetrics()
+	m.ObserveRunDispatch("qwen-code")
+	m.ObserveRunDispatch("qwen-code")
+	m.ObserveRunDispatch("claude-code")
+	m.ObserveRunDispatch("some-unknown-cli-9527")
+	if got := testutil.ToFloat64(m.runDispatch.WithLabelValues("qwen-code")); got != 2 {
+		t.Fatalf("qwen-code dispatch = %v, want 2", got)
+	}
+	if got := testutil.ToFloat64(m.runDispatch.WithLabelValues("other")); got != 1 {
+		t.Fatalf("未知 harness 应折叠 other = %v, want 1", got)
+	}
+
+	err := http.ErrHandlerTimeout
+	m.ObserveVCSReadback("gitee", "ci_pipeline", nil)
+	m.ObserveVCSReadback("gitee", "ci_pipeline", err)
+	m.ObserveVCSReadback("codeup", "pr_tip", err) // host_kind 词表内但回读面未接通：按 other 计
+	if got := testutil.ToFloat64(m.vcsReadback.WithLabelValues("gitee", "ci_pipeline", "ok")); got != 1 {
+		t.Fatalf("gitee ci ok = %v, want 1", got)
+	}
+	if got := testutil.ToFloat64(m.vcsReadback.WithLabelValues("gitee", "ci_pipeline", "error")); got != 1 {
+		t.Fatalf("gitee ci error = %v, want 1", got)
+	}
+	if got := testutil.ToFloat64(m.vcsReadback.WithLabelValues("other", "pr_tip", "error")); got != 1 {
+		t.Fatalf("非 gitlab/gitee provider 应折叠 other = %v, want 1", got)
 	}
 }
 

@@ -555,6 +555,12 @@ func (h *Handler) sendRunPrepare(ctx context.Context, c *daemonConn, run sqlc.Ru
 	c.mu.Lock()
 	harness := preferredHarness(c.harnessOrder, c.steerCap)
 	c.mu.Unlock()
+	// MISON-37：国产 harness 运行占比的打点——run.prepare 点名即一次派发。
+	// 空点名（旧版 daemon 未上报 harness 集）记 other，不虚构选型。
+	if harness == "" {
+		harness = "other"
+	}
+	h.metrics.ObserveRunDispatch(harness)
 	_ = c.push(protocol.TypeRunPrepare, protocol.RunPreparePayload{
 		RunID: run.ID, LeaseEpoch: lease.Epoch, IssueID: run.IssueID, AgentID: run.AgentID,
 		Model: rp.Model, Harness: harness,
