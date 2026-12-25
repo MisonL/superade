@@ -131,6 +131,19 @@ func (r *Router) CommentMergeRequest(ctx context.Context, repo RepoRef, iid int6
 	return p.CommentMergeRequest(ctx, repo, iid, body)
 }
 
+// MergeRequestChangeFiles 实现 ChangeFilesProvider（MISON-39 验收门分级清单）。
+func (r *Router) MergeRequestChangeFiles(ctx context.Context, repo RepoRef, iid int64) (ChangeFiles, error) {
+	c, err := r.clientFor(repo.HostKind)
+	if err != nil {
+		return ChangeFiles{}, err
+	}
+	p, ok := c.(ChangeFilesProvider)
+	if !ok {
+		return ChangeFiles{}, fmt.Errorf("vcs: %s 不支持变更文件清单读取", repo.HostKind)
+	}
+	return p.MergeRequestChangeFiles(ctx, repo, iid)
+}
+
 var (
 	_ Client                = (*Router)(nil)
 	_ Pinger                = (*Router)(nil)
@@ -138,4 +151,5 @@ var (
 	_ DiffProvider          = (*Router)(nil)
 	_ PullRequestOpener     = (*Router)(nil)
 	_ MergeRequestCommenter = (*Router)(nil)
+	_ ChangeFilesProvider   = (*Router)(nil)
 )

@@ -27,6 +27,11 @@ func TestGateCategoriesCatalog(t *testing.T) {
 		{"大小写归一", []string{"internal/VCS/GitLab_Webhook.go"}, []string{CategoryInboundVerify}},
 		{"多命中去重", []string{"internal/authz/authz.go", "internal/tenancy/x.go"}, []string{CategoryAuthzTenancy}},
 		{"混合大 PR", []string{"internal/handler/issue.go", "migrations/0002_x.up.sql"}, []string{CategoryMigrationDDL}},
+		// 返修 P1-1：真实门实现面不吃目录前缀，按文件名/路径形态点名。
+		{"认证中间件", []string{"internal/handler/middleware.go"}, []string{CategoryAuthzTenancy}},
+		{"合并门与 run 编排", []string{"internal/service/pr.go", "internal/service/run.go"}, []string{CategoryStateMachineGate}},
+		{"门回归用例改名旧路径也算（rename 场景由 service 传两侧路径）",
+			[]string{"internal/handler/cleaned.go"}, nil},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

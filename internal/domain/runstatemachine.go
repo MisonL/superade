@@ -98,6 +98,10 @@ type GuardInput struct {
 	// 「可合并」结论，或 60 分钟降级留痕完成）。仅影响 agent 的 review->merged；
 	// 由 service 侧计算后传入（Guard 保持纯函数，不查库）。
 	GateSatisfied bool
+	// GateRejectAuthorized = 本次 review->queued 由第二路评审阻断结论（修后可合并 /
+	// 不可合并）触发的服务端自动返修派发（MISON-39 返修）。仅 RecordGateVerdict 的
+	// 内部路径能置真（HTTP/daemon 请求体没有这个字段），agent 打回本身不放开。
+	GateRejectAuthorized bool
 }
 
 // GuardErr 是守卫不通过的原因。
@@ -117,11 +121,15 @@ func Guard(in GuardInput) error {
 			Msg: in.From + " -> " + in.To + " 不是合法迁移"}
 	}
 	if UserOnly(in.From, in.To) && in.ActorType != ActorUser {
-		// ADR-019：仅实现 agent 在验收门满足后可推进 review->merged（自合）；
-		// 打回（review->queued）、system actor 与其余 user-only 边不变。
-		if !(in.To == RunMerged && in.ActorType == ActorAgent && in.GateSatisfied) {
+		// ADR-019：两条受控例外——
+		//   review->merged：仅实现 agent 且验收门满足（GateSatisfied）；
+		//   review->queued：仅服务端在阻断结论后的自动返修派发（GateRejectAuthorized）。
+		// system actor 与其它 user-only 边不变。
+		agentMerge := in.To == RunMerged && in.ActorType == ActorAgent && in.GateSatisfied
+		gateReject := in.To == RunQueued && in.ActorType == ActorAgent && in.GateRejectAuthorized
+		if !agentMerge && !gateReject {
 			return &GuardErr{Code: "actor_not_allowed",
-				Msg: "只有 user 可以推进该迁移（agent 自合仅在验收门满足时允许 review->merged）"}
+				Msg: "只有 user 可以推进该迁移（agent 仅允许过门自合与验收门阻断打回）"}
 		}
 	}
 	if NeedsEvidence(in.To) && !in.HasEvidence {

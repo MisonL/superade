@@ -38,9 +38,12 @@ type GateRule struct {
 
 // CriticalPathCatalog 是关键路径判定的唯一权威清单。新增/调整判定口径
 // 必须改这张表并补 acceptance_test 用例，不许散落在注释或 prompt 里。
+// 模式按「目录 + 具体承载文件」两层登记（ADR-019 返修 P1：只按目录前缀会漏掉
+// 藏在 service/handler 里的合并门、状态迁移与请求鉴权实现文件）。
 var CriticalPathCatalog = []GateRule{
 	{Category: CategoryAuthzTenancy, Patterns: []string{
 		"/authz/", "/tenancy/", "/rbac", "/identity/", "/keystore/", "/crypto/", "/auth/",
+		"/middleware.go",
 	}},
 	{Category: CategoryMigrationDDL, Patterns: []string{
 		"migrations/", "/migration/", ".sql",
@@ -48,6 +51,7 @@ var CriticalPathCatalog = []GateRule{
 	{Category: CategoryStateMachineGate, Patterns: []string{
 		"statemachine", "state_machine", "state-machine", "/gate", "gate_", "_gate",
 		"acceptance", "reviewdecision", "review_decision", "verdict",
+		"/pr.go", "/run.go", "/override.go", "/daemonio.go", "/daemonio_run.go",
 	}},
 	{Category: CategoryInboundVerify, Patterns: []string{
 		"webhook", "inbound", "callback", "hmac", "sign_algo", "signing",
