@@ -41,6 +41,27 @@
     （请求行/返工单/issue 评论/PR 评论/事件脊柱/回放时间线）、PR 评论失败可见；
     `internal/domain/acceptance_test.go` 目录逐类命中/不命中；`TestMergeGateGuards`、
     `TestAgentTokenDeniedDoneMerge`、authz 矩阵用例按 ADR-019 新口径同步。
+  - 返修（独立评审"修后可合并"后，逐条 P1/P2 清零，同 issue 同 PR）：
+    - 分级清单改走新 `vcs.ChangeFilesProvider`（GitLab `/changes` 解 overflow、
+      Gitee files 按 `per_page` 分页对 `total_count` 判完整），同时收 rename 的新旧
+      路径——只读 new_path 会让 `git mv internal/authz/gate.go …` 绕开分级；清单截断
+      （overflow / 分页触顶）按 `unknown` fail closed（P1-1）。
+    - 降级窗口绑定 head：`RegisterPR` 推进 head 时同事务 `StalePendingGateRequestsByPR`
+      作废全部旧 pending，合并门再核 `pending.HeadSha==pr.HeadSha`，不符报
+      `gate_request_stale`——旧 head 攒下的 60 分钟不再替新 head 开降级后门（P1-2）。
+    - Verifier 身份绑定项目：请求只认 `project.verifier_agent_id`（自带不符
+      `verifier_mismatch`），并核实现 agent 与 Verifier 的 `agent.harness` 均已配置且
+      互不相同（`verifier_harness_unverified` / `verifier_same_harness`）；配置面补
+      `PATCH /agents/{id}` 与项目 `verifier_agent_id` 三态更新（P1-3）。
+    - PR 留痕改持久投递：`applyGateDowngrade` 不再在合并事务里同步外呼，改同事务入队
+      `gate_pr_delivery`（迁移 `0018_verifier_binding`），`MergePR` 提交成功后即时补投、
+      失败退避、`RunGateDeliveryLoop` 周期兜底——合并回滚不再留下"已合并"假评论（P2-4）。
+    - 打回自动返修：`merge_after_fixes` / `not_mergeable` 结论在 `RecordGateVerdict` 同事务
+      把 run 退回 queued（`GuardInput.GateRejectAuthorized` 专用口）、落 `review_decision(reject)`
+      与 source=gate 的 issue_context 返工要求、投 rejected 通知；`RecordGateVerdict` 锁序
+      改 pr→run→gate_request 与合并路径对齐防死锁（P1-5）。
+    - 每条返修各配绕过场景负向用例（rename 分级、清单截断、旧窗口降级、Verifier 自指 /
+      同 harness / 未配置、合并失败无假留痕、打回自动返修）。
 
 
 - **M3 exit 联合验收与 P1b 文档收口**（MISON-37，M3 / SPEC-P1-01 §7）：

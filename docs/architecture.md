@@ -174,26 +174,38 @@ cmd/*            → internal/handler → internal/service → internal/domain
 ## 验收门分级（MISON-39 / ADR-019）
 
 合并门从"全量人终审"改为分级（ADR-019），口径唯一权威是 `internal/domain/acceptance.go`
-的关键路径目录（可枚举、可单测）：认证授权多租户（authz/RBAC/tenancy/identity/keystore）、
-数据库迁移 DDL（migrations/）、run 状态机与验收 gate 本身、外部入站验签（webhook/inbound/hmac）、
-发版（release/versioning/workflows）。PR 登记时服务端向托管侧取变更文件清单做判定，
-结果快照落 `pr_ref.gate_class/gate_categories`；拿不到清单落 `unknown` 并按 critical
-fail closed——宁可多一道评审，不可让高风险面裸奔。
+的关键路径目录（可枚举、可单测）：认证授权多租户（authz/RBAC/tenancy/identity/keystore/
+crypto/中间件）、数据库迁移 DDL（migrations/）、run 状态机与验收 gate 本身（含
+`pr.go`/`run.go`/`override.go`/`acceptance.go` 等真实门实现面，按文件名点名不只靠目录前缀）、
+外部入站验签（webhook/inbound/hmac）、发版（release/versioning/workflows）。PR 登记时服务端
+经 `vcs.ChangeFilesProvider` 向托管侧取变更清单做判定——清单同时收 rename 的新旧路径
+（否则 `git mv` 一个 authz 文件就能绕开分级），GitLab `/changes` 的 `overflow`、Gitee files 的
+分页触顶一律如实报"清单不完整"，`Complete=false` 按 `unknown` fail closed；快照落
+`pr_ref.gate_class/gate_categories`，拿不到清单同样落 `unknown` 按 critical 处理。
 
 信任边界：
 
 - **常规路径（standard）**：证据门（head_sha==PR tip + CI 绿）齐备后，实现 agent 可经
   `POST /prs/{id}/merge` 自合并；非实现方 agent 403（`not_implementer`），合并审计带
   `gate_mode` 标签。agent 自合不写 `review_decision`——那行语义保留给人的批准。
-- **关键路径（critical/unknown）**：合并前必须有被指派 Verifier（异构 harness 的第二
-  agent，实现方不得自评）对该 head 的「可合并」结论（`merge_after_fixes`/`not_mergeable`
-  阻断终态）；带 P0/P1 发现的「可合并」在写入侧即拒（`p0_p1_open`）。
+- **关键路径（critical/unknown）**：合并前必须有被指派 Verifier 对该 head 的「可合并」结论
+  （`merge_after_fixes`/`not_mergeable` 阻断终态）；带 P0/P1 发现的「可合并」在写入侧即拒
+  （`p0_p1_open`）。Verifier 身份绑定项目配置 `project.verifier_agent_id`（请求方自带不符即
+  `verifier_mismatch`、未配置 409 `verifier_not_configured`），并核实现 agent 与 Verifier 的
+  `agent.harness` 均已配置且互不相同（`verifier_harness_unverified` / `verifier_same_harness`）——
+  否则"同 harness 自评"能伪造第二路。降级窗口绑定 head：`RegisterPR` 推进 head 会同事务作废
+  旧 pending，合并门再核 `pending.HeadSha==pr.HeadSha`，旧 head 攒下的窗口不替新 head 开后门
+  （`gate_request_stale`）。打回类结论在 `RecordGateVerdict` 同事务自动把 run 退回 queued、
+  落返工上下文与 rejected 通知（`GuardInput.GateRejectAuthorized` 只开这一条 agent 口），
+  不经人手转告。
 - **60 分钟降级不留静默**：请求超时后实现 agent 可合并，但同事务必须落齐——请求行置
   `downgraded`、自动创建返工 issue（source=autopilot，指派被晾的 Verifier）、原 issue
-  系统评论、托管侧 PR 评论（尽力而为，失败如实记入审计 `pr_comment`）、事件脊柱
-  `gate.downgraded` 与回放时间线 `gate_downgrade` 标记（`internal/service/replay.go`）。
-- 人类终审口（review/done/human-override）不经这套门：人仍是最高判定，评审打回仍
-  user-only。
+  系统评论、事件脊柱 `gate.downgraded` 与回放时间线 `gate_downgrade` 标记
+  （`internal/service/replay.go`）。托管侧 PR 评论走 `gate_pr_delivery` outbox：与降级状态
+  同事务入队，只在合并事务提交成功后由投递循环（`MergePR` 即时补投 + `RunGateDeliveryLoop`
+  周期兜底）送出，失败退避重试、触顶 `failed` 留 `last_error`——合并回滚绝不留下"已合并"假评论。
+- 人类终审口（review/done/human-override）不经这套门：人仍是最高判定，人工评审打回仍是
+  user-only；验收门的自动返修派发走上面 `GateRejectAuthorized` 的服务端专用口。
 
 ## 数据库
 
@@ -202,7 +214,7 @@ fail closed——宁可多一道评审，不可让高风险面裸奔。
   `0006_inbound_callback`、`0007_budget`、`0008_issue_context`、`0009_model_cost`、
   `0010_dashboard_indexes`（纯索引）、`0012_notification_inbox`、`0013_claim_record`、
   `0014_skill_content`、`0015_feishu_inbound`、`0016_feishu_outbound`、
-  `0017_acceptance_gate`。编号不回改已发布的；
+  `0017_acceptance_gate`、`0018_verifier_binding`。编号不回改已发布的；
   新迁移按 MISON-5 分工表预留号（0011 归 MISON-27），并行 issue 不自挑编号。
   新增迁移要同时把 `*.up.sql` 追加进 `sqlc.yaml` 的 schema 列表（纯索引的可省），并跑 `sqlc vet && sqlc diff`。
 - 查询由 `sqlc` 从 `db/queries/*.sql` 生成到 `internal/store/sqlc`；修改后跑 `make sqlc` 并提交生成物。
