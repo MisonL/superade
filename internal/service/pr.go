@@ -125,7 +125,10 @@ func (s *Service) RegisterPR(ctx context.Context, sub authz.Subject, runID strin
 				return newError(httpStatusInternal, "update_pr", err.Error())
 			}
 			// MISON-39（ADR-019）：head 变了分级要重算——快照随登记/更新一并落库。
-			gateClass, gateCats, gateNote := s.classifyPRGateAtRegister(ctx, q, wsID, repo, updated)
+			gateClass, gateCats, gateNote, gateErr := s.classifyPRGateAtRegister(ctx, q, wsID, repo, updated)
+			if gateErr != nil {
+				return gateErr // 分级快照写失败即反滚整次 head 更新，不留旧分级（fail closed）
+			}
 			// MISON-39 返修（Verifier P1-2）：head 推进即作废该 PR 全部 pending 评审请求——
 			// 结论/降级窗口只属于登记时的 head，新 head 必须重开请求重新计时。
 			staled, serr := q.StalePendingGateRequestsByPR(ctx, sqlc.StalePendingGateRequestsByPRParams{
@@ -177,7 +180,10 @@ func (s *Service) RegisterPR(ctx context.Context, sub authz.Subject, runID strin
 		}
 		// MISON-39（ADR-019）：登记即分级——向 VCS 取 PR 变更清单按 CriticalPathCatalog
 		// 落 gate 快照；拿不到清单按 unknown fail closed，不静默放行。
-		gateClass, gateCats, gateNote := s.classifyPRGateAtRegister(ctx, q, wsID, repo, created)
+		gateClass, gateCats, gateNote, gateErr := s.classifyPRGateAtRegister(ctx, q, wsID, repo, created)
+		if gateErr != nil {
+			return gateErr // 同上：登记与分级快照必须同成同败
+		}
 		if _, err := s.appendAudit(ctx, tx, wsID, sub, auditPRCreate, "pr", created.ID, run.ID, in.Reason,
 			map[string]any{
 				"event": "created", "pr_id": created.ID, "repo_id": created.RepoID, "repo_id_in": repoID,

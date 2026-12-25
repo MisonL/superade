@@ -73,6 +73,15 @@
       负向用例覆盖 agent/成员两种身份，并核拒绝后库里原值未变
       （`internal/authz/gate_test.go`、`internal/service/mison39_gate_pg_test.go`、
       `internal/handler/mison39_gate_pg_test.go`）。
+    - 独立自查再收三条：`gate.request` 补显式 `actorsFor`（此前吃缺省值，system 主体可开
+      第二路请求，而服务层的实现方核验只看 `ActorType == agent`）；分级快照写失败改为以
+      `gate_class_snapshot` 真实原因返回错误，不再只记日志、让调用方拿到下一条语句那个
+      不相干的 500（`TestMison39GateClassSnapshotFailsClosed` 用 PG 触发器注入写失败，钉住
+      head 更新与分级快照同成同败）；`internal/handler/pr.go` 顶部注释仍写 merge 是
+      user-only，与 ADR-019 分级后的矩阵矛盾，按现口径改写。
+    - 同一轮自查另挖出三条不属于本 issue 的 P1（PR 登记的 repo/host 未受信、第二路评审者
+      的输入可被实现方改写、REST 侧 run 归属与租约 fencing 缺校验）和一批治理写面残留，
+      已分别登记为 MISON-45 / MISON-46 / MISON-47 / MISON-48，不在本 PR 内改。
 
 
 - **M3 exit 联合验收与 P1b 文档收口**（MISON-37，M3 / SPEC-P1-01 §7）：

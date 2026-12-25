@@ -1125,6 +1125,13 @@ func TestMison39GateTrustRootConfig(t *testing.T) {
 		if _, err := svc.CreateAgent(ctx, gh.p.agent1, CreateAgentInput{Name: "Plain"}); err != nil {
 			t.Fatalf("不带 harness 的常规建 agent 不应受影响: %v", err)
 		}
+		// 独立自查提的另一种主体：workspace 普通成员同样不能带 harness 建 agent
+		// （rolesFor[gate.trust_config] 只放 owner/admin，成员在矩阵上就该拒）。
+		if _, err := svc.CreateAgent(ctx, member, CreateAgentInput{Name: "MemberBuilt", Harness: "codex"}); err == nil {
+			t.Fatal("member 带 harness 建 agent 被放行——评审者身份仍可由非管理员制造")
+		} else if se := mustSvcErr(t, err); se.Status != 403 {
+			t.Fatalf("member 建 harness agent: %d/%s", se.Status, se.Code)
+		}
 	})
 
 	t.Run("拒绝之后信任根原值未被动过", func(t *testing.T) {
@@ -1170,6 +1177,60 @@ func TestMison39GateTrustRootConfig(t *testing.T) {
 			t.Fatal("首轮请求不应是重放")
 		}
 	})
+}
+
+// TestMison39GateClassSnapshotFailsClosed 钉住独立自查 F4 的口径：分级快照写不进库时，
+// PR 登记必须以真实原因失败，head 与 gate_class 保持登记前一致。
+//
+// 修前的说法要纠正一处：审计报告认为"只记日志继续返回"会让新 head 沿用旧 gate_class
+// 从而放行自合并——在 PostgreSQL 里不成立：语句报错后事务进入 aborted，后续语句全部
+// 失败，那次登记本来就会回滚。真正的缺陷是真实错误被吞掉、调用方拿到下一条语句的
+// 500（`stale_gate_requests`），看起来像门出了别的问题。本用例同时钉住这两点。
+func TestMison39GateClassSnapshotFailsClosed(t *testing.T) {
+	ctx := context.Background()
+	gh := newGateHarness(t)
+	p := gh.p
+	_, run, pr := gh.toReview(m39StandardFiles) // 首登记：standard 快照已落库
+	// 故障注入：只拦分级快照那条 UPDATE（head 更新语句不涉及 gate_class）。
+	if _, err := p.pool.Exec(ctx, `
+		CREATE FUNCTION m39_block_gate_class() RETURNS trigger AS $fn$
+		BEGIN RAISE EXCEPTION 'injected: gate_class write blocked'; END
+		$fn$ LANGUAGE plpgsql;
+		CREATE TRIGGER m39_block_gate_class_upd BEFORE UPDATE OF gate_class ON pr_ref
+		FOR EACH ROW EXECUTE FUNCTION m39_block_gate_class()`); err != nil {
+		t.Fatalf("注入分级写故障: %v", err)
+	}
+	if _, _, err := p.svc.RegisterPR(ctx, p.agent1, run.ID,
+		PRInput{URL: prTestURL, HeadSHA: "sha-sneaky", Reason: "偷推关键路径改动"}); err == nil {
+		t.Fatal("快照写失败仍登记成功——新 head 会沿用旧 head 的 standard")
+	} else if se := mustSvcErr(t, err); se.Code != "gate_class_snapshot" {
+		t.Fatalf("快照写失败的错误码: %d/%s", se.Status, se.Code)
+	}
+	// head 与分级必须一起退回登记前：不能一个前进、一个留下旧判定。
+	got := p.mustPR(pr.ID)
+	if got.HeadSha != pr.HeadSha {
+		t.Fatalf("head 已推进到 %q，但分级没跟着重算", got.HeadSha)
+	}
+	if derefStr(got.GateClass) != domain.GateClassStandard {
+		t.Fatalf("gate_class 意外变成 %q", derefStr(got.GateClass))
+	}
+	// 撤掉故障后同一请求能正常落地并按新清单重算——证明拦的是写失败，不是 head 更新本身。
+	if _, err := p.pool.Exec(ctx, "DROP TRIGGER m39_block_gate_class_upd ON pr_ref"); err != nil {
+		t.Fatalf("撤故障: %v", err)
+	}
+	gh.g.files[7] = m39CriticalFiles
+	after, _, err := p.svc.RegisterPR(ctx, p.agent1, run.ID,
+		PRInput{URL: prTestURL, HeadSHA: "sha-sneaky", Reason: "重试"})
+	if err != nil {
+		t.Fatalf("撤故障后登记: %v", err)
+	}
+	if after.HeadSha != "sha-sneaky" {
+		t.Fatalf("head = %q", after.HeadSha)
+	}
+	// after 是 head 更新语句的返回行，早于快照写入——重算结果要从库里读。
+	if recalc := derefStr(p.mustPR(after.ID).GateClass); recalc != domain.GateClassCritical {
+		t.Fatalf("重算后 gate_class = %q，应随新清单变 critical", recalc)
+	}
 }
 
 // ---------------------------------------------------------------- 辅助

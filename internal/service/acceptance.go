@@ -454,12 +454,14 @@ func (s *Service) GetGateStatus(ctx context.Context, sub authz.Subject, prID str
 // classifyPRGateAtRegister 在 PR 登记/更新时向 VCS 取变更清单，按 CriticalPathCatalog
 // 落判定快照。拿不到清单不是"免检"，是 unknown（合并门按 critical fail closed）——
 // 判定失败要能被看见：原因进返回值（调用方写进 pr.create 审计）与日志。
+// 快照写不进库就以真实原因失败返回（独立自查 F4）：登记与分级快照同成同败，调用方拿到
+// 的是 `gate_class_snapshot`，不是下一条语句那个不相干的 500。
 // Verifier 返修 P1-1 的两条口径：
 //   - 走 ChangeFilesProvider（含 rename 旧路径），不是只看新路径的 DiffProvider——
 //     `git mv internal/authz/gate.go internal/whatever/x.go` 只读新路径会判成 standard；
 //   - 清单被截断（GitLab changes overflow / Gitee 分页触顶）时按 unknown fail closed，
 //     巨型 diff 恰恰是最该盯的情形。
-func (s *Service) classifyPRGateAtRegister(ctx context.Context, q *sqlc.Queries, wsID string, repo sqlc.Repo, pr sqlc.PrRef) (class string, categories []string, note string) {
+func (s *Service) classifyPRGateAtRegister(ctx context.Context, q *sqlc.Queries, wsID string, repo sqlc.Repo, pr sqlc.PrRef) (class string, categories []string, note string, err error) {
 	class = domain.GateClassUnknown
 	if s.vcs == nil {
 		note = "vcs_unassembled"
@@ -480,14 +482,19 @@ func (s *Service) classifyPRGateAtRegister(ctx context.Context, q *sqlc.Queries,
 		}
 	}
 	classifiedAt := s.now()
-	if err := q.SetPRGateClass(ctx, sqlc.SetPRGateClassParams{
+	if werr := q.SetPRGateClass(ctx, sqlc.SetPRGateClassParams{
 		WorkspaceID: wsID, ID: pr.ID, GateClass: &class,
 		GateCategories: gateJSON(categories), GateClassifiedAt: &classifiedAt,
-	}); err != nil {
-		// 快照落库失败不反滚 PR 登记（登记本身已审计）；合并门会把缺快照当 unknown。
-		s.logf("gate: 分级快照落库失败 pr=%s err=%v", pr.ID, err)
+	}); werr != nil {
+		// 快照写失败要如实冒泡（独立自查 F4）。注：在 PostgreSQL 里语句级报错会让整个
+		// 事务进入 aborted 状态，后续语句一律失败，所以旧写法"只记日志继续"并不会真的
+		// 留下"head 已推进、分级还是旧值"的组合——它真正的毛病是把真实原因吞掉，让调用
+		// 方拿到一个不相干的错误码（下一条语句的 500），排查时看不出是分级快照写挂了。
+		// 现在直接以 gate_class_snapshot 失败返回，登记与快照同成同败的意图也写在签名上。
+		s.logf("gate: 分级快照落库失败，反滚 PR 登记 pr=%s err=%v", pr.ID, werr)
+		return "", nil, "", newError(httpStatusInternal, "gate_class_snapshot", werr.Error())
 	}
-	return class, categories, note
+	return class, categories, note, nil
 }
 
 // evaluateGateForAgentMerge 是 agent 自合并前的验收门判定（mergePRTx 调用，

@@ -144,6 +144,9 @@ var actorsFor = map[string]map[string]bool{
 	VerbClaimDismiss: {"user": true},
 	// MISON-35 的边界：集成凭据由人配置，agent token 不得改写外部应用的入站信任根。
 	VerbIntegrationManage: {"user": true},
+	// MISON-39：请求口显式登记 actor，不吃缺省值——system 主体不该能开第二路评审请求
+	// （服务层的实现方核验是 `ActorType == agent` 分支，system 会整段跳过）。
+	VerbGateRequest: {"user": true, "agent": true},
 	// MISON-39 返修的边界：验收门信任根（项目 Verifier 指派、agent harness）只由人配置。
 	// 缺省矩阵会放行 agent/system，这里必须显式收口，否则实现方可以自己签发异构判定。
 	VerbGateTrust: {"user": true},

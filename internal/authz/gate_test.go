@@ -55,6 +55,9 @@ func TestAgentDeniedTerminalVerbs(t *testing.T) {
 	// MISON-39：merge 对实现 agent 开矩阵口；gate 两个动作 agent 均可（身份收口在服务层）。
 	mustAllow(t, g, agentSub(), act(VerbMerge))
 	mustAllow(t, g, agentSub(), act(VerbGateRequest))
+	// MISON-39 返修：gate.request 显式登记 actor，system 主体不该能开第二路评审请求
+	// （服务层实现方核验只看 ActorType == agent，system 会整段跳过）。
+	mustDeny(t, g, Subject{ActorType: "system", ActorID: "sys", WorkspaceID: "ws1"}, act(VerbGateRequest))
 	mustAllow(t, g, agentSub(), act(VerbGateVerdict))
 	// gate.verdict 是 Verifier agent 专用词表：人类终审走 review/done，不从这里进。
 	mustDeny(t, g, userSub("member"), act(VerbGateVerdict))
