@@ -204,6 +204,16 @@ crypto/中间件）、数据库迁移 DDL（migrations/）、run 状态机与验
   harness 的建 agent、项目 Verifier 重绑三处。这两个字段若复用普通 `update`（矩阵缺省放行
   agent/system），实现方就能把自己的 harness 改成与 Verifier 不同、或把 Verifier 重绑到自己
   可控的 agent，等于自己签发「异构第二路」结论。项目的改名/可见性等普通字段不受该收紧影响。
+- **换绑即撤销**：人把 `project.verifier_agent_id` 换掉（或清空）后，旧 Verifier 名下的授权
+  必须同步失效，否则撤销只是账面——三处都按项目**现行**配置复核：幂等重放只认
+  「同 head + 同现行 Verifier」，不符则旧 pending 置 `stale` 并开新行重新计时；
+  `RecordGateVerdict` 除核请求行身份外再核现行配置，不符 403 `gate_verifier_rebounded`；
+  合并门的降级同样拒收换绑前的 pending（不能拿一个已不被项目信任的 agent 的超时当降级依据）。
+- **降级窗口必须真的可达**：合并门扫请求历史时，旧 head 的 `mergeable` 结论只记
+  `staleMergeable` 不立即返回——「评审通过 → 又推修复提交 → Verifier 从此失联」是返修最常见的
+  一条路径，若先返回 `gate_verdict_stale`，新 head 的 60 分钟逃生门就永远走不到；仅在没有
+  pending 时才以该原因拒绝。分级快照 `unknown` 也不得被同 head 的幂等重放固化（托管侧一次
+  抖动就把 PR 永久钉在 critical），重放时仍是 `unknown` 则重算一次，取不到清单照旧 fail closed。
 - **60 分钟降级不留静默**：请求超时后实现 agent 可合并，但同事务必须落齐——请求行置
   `downgraded`、自动创建返工 issue（source=autopilot，指派被晾的 Verifier）、原 issue
   系统评论、事件脊柱 `gate.downgraded` 与回放时间线 `gate_downgrade` 标记

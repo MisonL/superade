@@ -110,6 +110,21 @@ func (s *Service) RegisterPR(ctx context.Context, sub authz.Subject, runID strin
 			}
 			// 同 run 的重复登记 → 幂等重放；head_sha 变化则视为 PR 更新（失效旧核验）。
 			if existing.HeadSha == in.HeadSHA && existing.Url == in.URL {
+				// 独立评审 F-2：unknown 是 fail closed 的临时态，不该被幂等重放永久固化。
+				// 登记时托管侧瞬时故障（超时/导出失败/清单截断）会落 unknown，同 head
+				// 重试却直接回放旧行——该 PR 就被永久钉在 critical，Verifier 收到一批
+				// 本不需要的评审请求。重放时若仍是 unknown 就重算一次快照；重算拿不到清单
+				// 依旧落 unknown，方向仍是 fail closed。
+				if gateClassOrDefault(existing.GateClass) == domain.GateClassUnknown {
+					gateClass, gateCats, _, gateErr := s.classifyPRGateAtRegister(ctx, q, wsID, repo, existing)
+					if gateErr != nil {
+						return gateErr
+					}
+					existing.GateClass = &gateClass
+					existing.GateCategories = gateJSON(gateCats)
+					classifiedAt := s.now()
+					existing.GateClassifiedAt = &classifiedAt
+				}
 				out = existing
 				replayed = true
 				return nil

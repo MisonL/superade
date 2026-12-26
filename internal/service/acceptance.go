@@ -160,7 +160,10 @@ func (s *Service) RequestGateReview(ctx context.Context, sub authz.Subject, prID
 		if pending, perr := q.GetPendingGateRequest(ctx, sqlc.GetPendingGateRequestParams{
 			WorkspaceID: wsID, PrID: pr.ID,
 		}); perr == nil {
-			if pending.HeadSha == pr.HeadSha {
+			// 幂等重放只在「同一个 head + 同一个现行 Verifier」上成立：项目换绑 Verifier
+			// 后旧请求要作废（独立评审 F-3），否则换绑不生效，旧 Verifier 的迟到结论
+			// 还能替新 head 满足门。
+			if pending.HeadSha == pr.HeadSha && pending.VerifierAgentID == verifierID {
 				out = pending // 幂等重放：同 PR 同 head 不重复建请求
 				replayd = true
 				return nil
@@ -187,7 +190,7 @@ func (s *Service) RequestGateReview(ctx context.Context, sub authz.Subject, prID
 				// 与并发重放赛跑：拿既有 pending 返回。
 				if again, aerr := q.GetPendingGateRequest(ctx, sqlc.GetPendingGateRequestParams{
 					WorkspaceID: wsID, PrID: pr.ID,
-				}); aerr == nil && again.HeadSha == pr.HeadSha {
+				}); aerr == nil && again.HeadSha == pr.HeadSha && again.VerifierAgentID == verifierID {
 					out = again
 					replayd = true
 					return nil
@@ -323,6 +326,16 @@ func (s *Service) RecordGateVerdict(ctx context.Context, sub authz.Subject, requ
 		}
 		if sub.ActorID != req.VerifierAgentID {
 			return errForbidden("not_designated_verifier", "只有被指派的 Verifier agent 可以回写该请求")
+		}
+		// 换绑即撤销（独立评审 F-3）：上面的比对用的是请求行里的旧值，只看它的话，人把
+		// 项目 Verifier 换掉之后，被撤的 agent 仍能凭旧 pending 行交结论满足门（含
+		// mergeable），撤销就成了摆设。这里再核一次项目现行配置，不符即拒。
+		if cur, verr := s.projectVerifierFor(ctx, q, wsID, req.IssueID); verr != nil {
+			return verr
+		} else if cur != req.VerifierAgentID {
+			return errForbidden("gate_verifier_rebounded",
+				"该请求绑定的 Verifier 已不是项目现行配置，结论不予采信，请按现行 Verifier 重新发起").
+				withDetails("project_verifier", cur, "request_verifier", req.VerifierAgentID)
 		}
 		if req.State != "pending" {
 			return errConflict("gate_request_not_pending", "该评审请求已有结局或被作废").
@@ -510,6 +523,11 @@ func (s *Service) evaluateGateForAgentMerge(ctx context.Context, tx pgx.Tx, q *s
 		return "", newError(httpStatusInternal, "list_gate_requests", err.Error())
 	}
 	var pending *sqlc.GateReviewRequest
+	// 旧 head 的「可合并」结论只记标志、不立刻返回：本 PR 之后的 head 可能已经另开了
+	// pending 请求（返修后 head 推进会让旧 pending 作废并重新登记），若在这里直接返回，
+	// 新 head 的降级窗口永远走不到——60 分钟逃生门对「评审通过后又推了修复提交、
+	// Verifier 从此失联」的 PR 直接失效，而这恰恰是最需要它的情形。
+	staleMergeable := false
 	for i := range rows {
 		r := rows[i]
 		if r.State == "pending" {
@@ -523,8 +541,7 @@ func (s *Service) evaluateGateForAgentMerge(ctx context.Context, tx pgx.Tx, q *s
 			if r.HeadSha == pr.HeadSha {
 				return gateModeVerdict, nil
 			}
-			return "", errConflict("gate_verdict_stale", "「可合并」结论对应旧 head，需修复后重新评审").
-				withDetails("verdict_head_sha", r.HeadSha, "pr_head_sha", pr.HeadSha)
+			staleMergeable = true
 		case domain.GateVerdictMergeAfterFixes, domain.GateVerdictNotMergeable:
 			if r.HeadSha != pr.HeadSha {
 				continue // 针对旧 head 的历史结论不阻断修复后的新请求
@@ -549,6 +566,16 @@ func (s *Service) evaluateGateForAgentMerge(ctx context.Context, tx pgx.Tx, q *s
 				"待处理的评审请求绑定的是旧 head，新 head 需重新发起 gate 请求").
 				withDetails("request_head_sha", pending.HeadSha, "pr_head_sha", pr.HeadSha)
 		}
+		// 换绑即撤销（独立评审 F-3）：人把项目 Verifier 换掉（或清空）后，旧 Verifier
+		// 名下的 pending 请求不能再当降级依据——降级留痕要写的是「被谁晾了」，
+		// 挂在一个已不被项目信任的 agent 上等于用撤销掉的资格免评审。
+		if cur, verr := s.projectVerifierFor(ctx, q, wsID, pending.IssueID); verr != nil {
+			return "", verr
+		} else if cur != pending.VerifierAgentID {
+			return "", errConflict("gate_verifier_rebounded",
+				"待处理请求绑定的 Verifier 已不是项目现行配置，需按现行 Verifier 重新发起").
+				withDetails("project_verifier", cur, "request_verifier", pending.VerifierAgentID)
+		}
 		elapsed := s.now().Sub(pending.RequestedAt)
 		if elapsed < s.gateWindow {
 			return "", errConflict("gate_pending", "关键路径 PR 等待 Verifier 结论中，降级窗口未到").
@@ -557,6 +584,11 @@ func (s *Service) evaluateGateForAgentMerge(ctx context.Context, tx pgx.Tx, q *s
 		}
 		// 逃生门：降级合并 + 留痕（请求置 downgraded、返工单、PR 评论入队、issue 评论）。
 		return s.applyGateDowngrade(ctx, tx, q, wsID, sub, pr, run, pending, elapsed, reason)
+	}
+	if staleMergeable {
+		// 没有可用 pending 时，旧 head 的「可合并」结论仍要说清为什么不算数。
+		return "", errConflict("gate_verdict_stale", "「可合并」结论对应旧 head，需修复后重新评审").
+			withDetails("pr_head_sha", pr.HeadSha)
 	}
 	// "未评审就合并"的正向防线：没有请求就没有降级计时，任何 agent 合并都被拒。
 	return "", errConflict("gate_verdict_missing",
@@ -725,9 +757,16 @@ func (s *Service) deliverGatePRComment(ctx context.Context, q *sqlc.Queries, row
 			row.ID, pr.ID, row.Attempts, cerr)
 		return false
 	}
-	if _, err := q.MarkGateDeliverySent(ctx, row.ID); err != nil {
+	tag, err := q.MarkGateDeliverySent(ctx, row.ID)
+	if err != nil {
 		s.logf("gate-delivery: 结算 sent 失败 id=%s err=%v", row.ID, err)
 		return false
+	}
+	if tag.RowsAffected() == 0 {
+		// 结算语句带 `state='inflight'` 条件：0 行说明发送期间该行已被回收重投
+		// （超过 inflight 宽限）。本次评论确实发出去了，按 outbox 的「至少一次」口径
+		// 视为完成，不再重发；重复留痕无害，静默掩盖竞态才有害，所以留日志。
+		s.logf("gate-delivery: 行已被回收重投，本次按至少一次口径结算 id=%s pr=%s", row.ID, pr.ID)
 	}
 	return true
 }

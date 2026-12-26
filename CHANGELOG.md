@@ -12,7 +12,7 @@
   - 关键路径判定目录（`internal/domain/acceptance.go`，表驱动单测）：认证授权多租户、
     迁移 DDL、run 状态机与验收 gate、外部入站验签、发版五类，按 PR 变更文件路径小写
     包含匹配，任一命中即 critical；PR 登记（`POST /runs/{id}/pr`）时服务端经
-    `vcs.DiffProvider` 回读变更清单落 `pr_ref.gate_class/gate_categories` 快照
+    `vcs.ChangeFilesProvider` 回读变更清单落 `pr_ref.gate_class/gate_categories` 快照
     （迁移 `0017_acceptance_gate`，expand-only、down 可执行），拿不到清单落 `unknown`
     并按 critical fail closed。
   - 第二路评审请求与结论回流（`internal/service/acceptance.go` +
@@ -82,6 +82,28 @@
     - 同一轮自查另挖出三条不属于本 issue 的 P1（PR 登记的 repo/host 未受信、第二路评审者
       的输入可被实现方改写、REST 侧 run 归属与租约 fencing 缺校验）和一批治理写面残留，
       已分别登记为 MISON-45 / MISON-46 / MISON-47 / MISON-48，不在本 PR 内改。
+  - 返修三轮（同 harness 新上下文的独立评审给出三条 P2 + 两条 P3，逐条修住；异构
+    Verifier 结论本轮仍未取得，见下方「合并口径」）：
+    - **60 分钟逃生门曾对一类 PR 永久不可达**：合并门扫请求历史时，旧 head 的
+      `mergeable` 结论会直接返回 `gate_verdict_stale`，把后面 pending 分支整个跳过——
+      「Verifier 评审通过 → 又推了修复提交 → Verifier 从此失联」这条最常态的返修路径
+      上，新 head 的降级窗口永远走不到。改为只记 `staleMergeable` 继续扫，无 pending
+      时才以该原因拒绝（`TestMison39DowngradeReachableAfterStaleMergeable`）。
+    - **换绑 Verifier 不撤销旧授权**：幂等重放只比 head，结论回写只核请求行里的
+      `verifier_agent_id`，降级也只核 pending 行——人把 `project.verifier_agent_id`
+      换掉（或清空）后，被撤的 agent 仍能凭旧行交 `mergeable` 满足门，或让旧 pending
+      替新配置降级。现按项目现行配置复核三处：重放不复用换绑行（旧行置 stale、开新行
+      重新计时）、迟到结论 403 `gate_verifier_rebounded`、旧 pending 不得作降级依据
+      （`TestMison39VerifierReboundInvalidates` 三个子用例）。
+    - **`unknown` 被幂等重放固化**：托管侧一次抖动（超时 / 导出失败 / 清单截断）落
+      `unknown` 后，同 head 重复登记直接回放旧行、不重算，该 PR 就被永久钉在 critical，
+      Verifier 收到一批本不需要的评审请求。重放分支上若仍是 `unknown` 则重算快照，
+      取不到清单依旧落 `unknown`，fail closed 方向不变（`TestMison39UnknownReplayRecomputesClass`）。
+    - `gate_class` 的分级来源接口在 CHANGELOG 首条仍写成 `vcs.DiffProvider`，与交付的
+      `vcs.ChangeFilesProvider` 不符，按实际口径改正，避免发版说明残留旧名。
+    - PR 留痕投递的结算语句带 `state='inflight'` 条件，此前不核影响行数：发送期间行被
+      超时回收重投时会静默掩盖竞态。现按 outbox 的「至少一次」口径显式记日志，
+      不重复发送也不假装从未发生。
 
 
 - **M3 exit 联合验收与 P1b 文档收口**（MISON-37，M3 / SPEC-P1-01 §7）：
