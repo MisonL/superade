@@ -120,10 +120,7 @@ func (s *Service) RegisterPR(ctx context.Context, sub authz.Subject, runID strin
 					if gateErr != nil {
 						return gateErr
 					}
-					existing.GateClass = &gateClass
-					existing.GateCategories = gateJSON(gateCats)
-					classifiedAt := s.now()
-					existing.GateClassifiedAt = &classifiedAt
+					applyGateSnapshot(&existing, gateClass, gateCats, s.now())
 				}
 				out = existing
 				replayed = true
@@ -169,6 +166,10 @@ func (s *Service) RegisterPR(ctx context.Context, sub authz.Subject, runID strin
 			}); err != nil {
 				return err
 			}
+			// MISON-39 二轮 P3-C：响应体里的分级要与库里落的一致。created/updated 这两行
+			// 是 SetPRGateClass 之前读/写的，不回写就出现「首次登记响应没有 gate_class、
+			// head 更新响应是旧分级」——实现方看不到自己被判定成哪一级。
+			applyGateSnapshot(&updated, gateClass, gateCats, s.now())
 			out = updated
 			return nil
 		}
@@ -214,10 +215,22 @@ func (s *Service) RegisterPR(ctx context.Context, sub authz.Subject, runID strin
 		}); err != nil {
 			return err
 		}
+		applyGateSnapshot(&created, gateClass, gateCats, s.now())
 		out = created
 		return nil
 	})
 	return out, replayed, err
+}
+
+// applyGateSnapshot 把 classifyPRGateAtRegister 刚落库的分级快照同步回内存行，
+// 让 RegisterPR 的响应与库里读到的一致（二轮 P3-C）。时间戳取调用方的时钟：
+// 快照写在同一个事务、同一个 s.now() 源里，真实时钟下最多差几微秒。
+func applyGateSnapshot(pr *sqlc.PrRef, class string, categories []string, at time.Time) {
+	c := class
+	ts := at
+	pr.GateClass = &c
+	pr.GateCategories = gateJSON(categories)
+	pr.GateClassifiedAt = &ts
 }
 
 // resolvePRRepo 定位 PR 的仓库：显式 repo_id 优先；否则按 run 所属项目绑定的第一个仓库；

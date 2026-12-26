@@ -40,10 +40,20 @@ type GateRule struct {
 // 必须改这张表并补 acceptance_test 用例，不许散落在注释或 prompt 里。
 // 模式按「目录 + 具体承载文件」两层登记（ADR-019 返修 P1：只按目录前缀会漏掉
 // 藏在 service/handler 里的合并门、状态迁移与请求鉴权实现文件）。
+//
+// 第二条规则由 Verifier 二轮 P2-B 逼出来：信任根的实现面不止 authz 包。
+// `gate.trust_config` 的授权判定散在 service/handler 的点名文件里，只改这些文件
+// 的 PR（例如新挂一条 agent 可写 `agent.harness` 或 `project.verifier_agent_id`
+// 的路由）若被判 standard，决策 2 的「异构第二路」就变成了实现方自己签发的东西。
+// 这张表必须与 authz.VerbGateTrust / VerbGateVerdict 的实际调用点保持同步，
+// acceptance_test.go 的 TestCatalogCoversTrustRoots 会 grep 源码逐条核对，
+// 新增信任根站点而没进这张表时那条测试直接变红。
 var CriticalPathCatalog = []GateRule{
 	{Category: CategoryAuthzTenancy, Patterns: []string{
 		"/authz/", "/tenancy/", "/rbac", "/identity/", "/keystore/", "/crypto/", "/auth/",
 		"/middleware.go",
+		"/service/config.go", "/service/workspace.go", "/service/issue_context.go",
+		"/handler/preview.go", "/handler/resources.go", "/handler/routes.go", "/handler/daemonws.go",
 	}},
 	{Category: CategoryMigrationDDL, Patterns: []string{
 		"migrations/", "/migration/", ".sql",
@@ -63,7 +73,9 @@ var CriticalPathCatalog = []GateRule{
 
 // GateCategories 按目录对一组 PR 变更文件路径做判定，返回命中的类别（升序去重）。
 // 返回空切片 = 未命中任何关键路径（standard）。paths 为空不代表 standard——
-// 调用方拿不到清单时应直接落 unknown 分级，不经这里。
+// 空清单意味着「托管侧没告诉我们改了哪些文件」，不是「没改关键文件」。调用方
+// （service.classifyPRGateAtRegister）必须在清单为空或被截断时直接落 unknown 分级，
+// 不经这里；这条口径由 Verifier 二轮 P2-A 定下，负向用例见 mison39_gate_pg_test.go。
 func GateCategories(paths []string) []string {
 	var hits []string
 	seen := map[string]bool{}

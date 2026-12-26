@@ -1,7 +1,11 @@
 package domain
 
 import (
+	"io/fs"
+	"os"
+	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -102,5 +106,79 @@ func TestContainsCategory(t *testing.T) {
 	cats := []string{CategoryMigrationDDL, CategoryRelease}
 	if !ContainsCategory(cats, CategoryRelease) || ContainsCategory(cats, CategoryAuthzTenancy) {
 		t.Fatal("ContainsCategory wrong")
+	}
+}
+
+// Verifier 二轮 P2-B：信任根的实现面不止 authz 包。`gate.trust_config` 的授权判定
+// 散落在 service/handler 的点名文件里，这些文件单独变更必须判 critical，否则
+// 「新挂一条 agent 可写 agent.harness / project.verifier_agent_id 的路由」能被判
+// standard 自合并，ADR-019 决策 2 的异构第二路就此由实现方自己签发。
+func TestCatalogCoversNamedTrustRootFiles(t *testing.T) {
+	paths := []string{
+		"internal/service/config.go",        // 带 harness 建 agent / harness 更新的授权
+		"internal/service/workspace.go",     // project.verifier_agent_id 重绑授权
+		"internal/handler/preview.go",       // PATCH /agents/{id} 的 guard 挂载
+		"internal/handler/resources.go",     // 项目更新入参里的 verifier_agent_id
+		"internal/handler/routes.go",        // 路由表：新的无 guard 入口从这里进来
+		"internal/handler/daemonws.go",      // daemon 上报 harness 能力与下发口径
+		"internal/service/issue_context.go", // gate 来源标签的服务端专用收口
+	}
+	for _, p := range paths {
+		class, cats := ClassGateFromPaths([]string{p})
+		if class != GateClassCritical {
+			t.Fatalf("%s 必须判 critical（got %s %v）", p, class, cats)
+		}
+		if !ContainsCategory(cats, CategoryAuthzTenancy) {
+			t.Fatalf("%s 应归入 authz/tenancy 类别，got %v", p, cats)
+		}
+	}
+}
+
+// 同一批路径的守门用例：源码里凡是引用 authz.VerbGate* 的非测试文件，都必须被目录
+// 认成 critical。以后新增信任根站点而没进目录，这条测试立刻变红，而不是静默落在
+// 目录外——这是 P2-B 唯一能自我维持的修法（点名清单本身会被绕过）。
+func TestCatalogCoversTrustRoots(t *testing.T) {
+	root := filepath.Join("..", "..")
+	var checked, missed []string
+	err := filepath.WalkDir(filepath.Join(root, "internal"), func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			if d.Name() == "node_modules" || d.Name() == ".git" {
+				return fs.SkipDir
+			}
+			return nil
+		}
+		if !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
+			return nil
+		}
+		blob, rerr := os.ReadFile(path)
+		if rerr != nil {
+			return rerr
+		}
+		if !strings.Contains(string(blob), "VerbGate") {
+			return nil
+		}
+		rel, perr := filepath.Rel(root, path)
+		if perr != nil {
+			return perr
+		}
+		rel = filepath.ToSlash(rel)
+		checked = append(checked, rel)
+		if class, _ := ClassGateFromPaths([]string{rel}); class != GateClassCritical {
+			missed = append(missed, rel)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("walk internal/: %v", err)
+	}
+	// 至少要有几个真实站点，否则说明这段 grep 什么都没扫到（守卫本身失效）。
+	if len(checked) < 4 {
+		t.Fatalf("只扫到 %d 个 VerbGate 引用文件，守卫用例没起作用: %v", len(checked), checked)
+	}
+	if len(missed) > 0 {
+		t.Fatalf("以下信任根文件未被 CriticalPathCatalog 认成 critical，需补进目录: %v", missed)
 	}
 }

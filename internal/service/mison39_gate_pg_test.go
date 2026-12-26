@@ -1433,6 +1433,173 @@ func TestMison39VerifierReboundInvalidates(t *testing.T) {
 			t.Fatalf("run = %s", merged.State)
 		}
 	})
+
+	t.Run("换绑前已记录的 mergeable 结论也不再放行", func(t *testing.T) {
+		// 二轮 P3-B：撤销只落在 pending 上时，「先拿到 mergeable、后人换绑」这条路仍
+		// 能把合并免掉——而结论是在一个已不被项目信任的主体名下录的。合并门命中
+		// mergeable 时也要核项目现行配置。
+		gh := newGateHarness(t)
+		p := gh.p
+		addAgent3(gh)
+		_, _, pr := gh.toReview(m39CriticalFiles)
+		req, _, err := p.svc.RequestGateReview(ctx, p.agent1, pr.ID, GateRequestInput{})
+		if err != nil {
+			t.Fatalf("request: %v", err)
+		}
+		if _, err := p.svc.RecordGateVerdict(ctx, p.agent2, req.ID, GateVerdictInput{
+			Verdict: domain.GateVerdictMergeable, Reason: "换绑前评审通过",
+		}); err != nil {
+			t.Fatalf("mergeable 结论: %v", err)
+		}
+		// 结论有效时先证明门是通的（排除"本来就合不动"的假阳性）。
+		if _, merged, err := p.svc.MergePR(ctx, p.agent1, pr.ID, MergePRInput{Reason: "按结论合并"}); err != nil {
+			t.Fatalf("有 mergeable 结论时应可合并: %v", err)
+		} else if merged.State != domain.RunMerged {
+			t.Fatalf("run = %s", merged.State)
+		}
+		// 换一个现场重放同一时序：结论录好后换绑，合并必须被拒。
+		gh2 := newGateHarness(t)
+		p2 := gh2.p
+		addAgent3(gh2)
+		_, _, pr2 := gh2.toReview(m39CriticalFiles)
+		req2, _, err := p2.svc.RequestGateReview(ctx, p2.agent1, pr2.ID, GateRequestInput{})
+		if err != nil {
+			t.Fatalf("request: %v", err)
+		}
+		if _, err := p2.svc.RecordGateVerdict(ctx, p2.agent2, req2.ID, GateVerdictInput{
+			Verdict: domain.GateVerdictMergeable, Reason: "换绑前评审通过",
+		}); err != nil {
+			t.Fatalf("mergeable 结论: %v", err)
+		}
+		gh2.bindVerifier("agent-3")
+		if _, _, err := p2.svc.MergePR(ctx, p2.agent1, pr2.ID, MergePRInput{}); err == nil {
+			t.Fatal("换绑后旧 Verifier 的 mergeable 结论仍放行合并")
+		} else if se := mustSvcErr(t, err); se.Code != "gate_verifier_rebounded" {
+			t.Fatalf("期望 gate_verifier_rebounded，实得 %s", se.Code)
+		}
+		// 按现行 Verifier 重开并给结论后，合并恢复可用——撤销不是永久封死。
+		fresh, _, err := p2.svc.RequestGateReview(ctx, p2.agent1, pr2.ID, GateRequestInput{})
+		if err != nil {
+			t.Fatalf("rebind request: %v", err)
+		}
+		agent3 := authz.Subject{ActorType: string(domain.ActorAgent), ActorID: "agent-3", WorkspaceID: p2.ws}
+		if _, err := p2.svc.RecordGateVerdict(ctx, agent3, fresh.ID, GateVerdictInput{
+			Verdict: domain.GateVerdictMergeable, Reason: "现行 Verifier 重评",
+		}); err != nil {
+			t.Fatalf("现行 Verifier 结论: %v", err)
+		}
+		if _, merged, err := p2.svc.MergePR(ctx, p2.agent1, pr2.ID, MergePRInput{Reason: "重评后合并"}); err != nil {
+			t.Fatalf("重评后应可合并: %v", err)
+		} else if merged.State != domain.RunMerged {
+			t.Fatalf("run = %s", merged.State)
+		}
+	})
+}
+
+// 二轮 P2-A：托管侧自报「完整」但清单为空。空清单意味着没有任何文件被核对过，
+// 不等于「没改关键文件」——旧实现只在报错/截断时 fail closed，`Complete=true, Paths=[]`
+// （字段改名、版本差异、未认证返回空对象）会直接判 standard，分级门就此 fail open。
+func TestMison39EmptyChangeFilesFailClosed(t *testing.T) {
+	ctx := context.Background()
+	gh := newGateHarness(t)
+	p := gh.p
+	_, run := p.startRun("")
+	epoch := p.toWorking(run.ID)
+	gh.g.changesOverride[7] = vcs.ChangeFiles{Paths: nil, Complete: true}
+	p.seedMR(7, prTestHead, "opened")
+	pr, _ := p.registerPR(run.ID, PRInput{Reason: "托管侧返回空清单"})
+	if got := gateClassOrDefault(pr.GateClass); got != domain.GateClassUnknown {
+		t.Fatalf("响应分级 = %s，应为 unknown", got)
+	}
+	if got := gateClassOrDefault(p.mustPR(pr.ID).GateClass); got != domain.GateClassUnknown {
+		t.Fatalf("库内分级 = %s，应为 unknown（空清单被当成完整清单放行）", got)
+	}
+	p.seedPipeline(prTestHead, "success")
+	ev := goodEvidence()
+	ev.HeadSHA = prTestHead
+	if _, err := p.done(p.agent1, run.ID, epoch, ev); err != nil {
+		t.Fatalf("done: %v", err)
+	}
+	if _, _, err := p.svc.MergePR(ctx, p.agent1, pr.ID, MergePRInput{}); err == nil {
+		t.Fatal("空清单下实现 agent 未经第二路评审就合并成功")
+	} else if se := mustSvcErr(t, err); se.Code != "gate_verdict_missing" {
+		t.Fatalf("拦截原因 = %s，应为 gate_verdict_missing", se.Code)
+	}
+}
+
+// 二轮 P2-B：本轮真正承载 `gate.trust_config` 的文件单独变更必须判 critical。
+// 这些路径原先全在目录外，「新挂一条 agent 可写 agent.harness /
+// project.verifier_agent_id 的路由」能被实现方自合并，异构第二路就变成自己签发的东西。
+func TestMison39TrustRootFilesClassifyCritical(t *testing.T) {
+	ctx := context.Background()
+	for _, paths := range [][]string{
+		{"internal/handler/routes.go", "internal/handler/daemonws.go"},
+		{"internal/service/config.go"},
+		{"internal/service/workspace.go"},
+		{"internal/handler/preview.go", "internal/handler/resources.go"},
+		{"internal/service/issue_context.go"},
+	} {
+		gh := newGateHarness(t)
+		p := gh.p
+		_, run := p.startRun("")
+		epoch := p.toWorking(run.ID)
+		gh.g.changesOverride[7] = vcs.ChangeFiles{Paths: paths, Complete: true}
+		p.seedMR(7, prTestHead, "opened")
+		pr, _ := p.registerPR(run.ID, PRInput{Reason: "信任根文件"})
+		row := p.mustPR(pr.ID)
+		if got := gateClassOrDefault(row.GateClass); got != domain.GateClassCritical {
+			t.Fatalf("%v 分级 = %s，应为 critical", paths, got)
+		}
+		var cats []string
+		if err := json.Unmarshal(row.GateCategories, &cats); err != nil {
+			t.Fatalf("categories JSON: %v", err)
+		}
+		if !domain.ContainsCategory(cats, domain.CategoryAuthzTenancy) {
+			t.Fatalf("%v 未归入 authz/tenancy 类别: %v", paths, cats)
+		}
+		// 分级的硬证据：证据齐备但没有 Verifier 结论时实现 agent 合不动。
+		p.seedPipeline(prTestHead, "success")
+		ev := goodEvidence()
+		ev.HeadSHA = prTestHead
+		if _, err := p.done(p.agent1, run.ID, epoch, ev); err != nil {
+			t.Fatalf("done: %v", err)
+		}
+		if _, _, err := p.svc.MergePR(ctx, p.agent1, pr.ID, MergePRInput{}); err == nil {
+			t.Fatalf("%v 未评审即可自合并", paths)
+		} else if se := mustSvcErr(t, err); se.Code != "gate_verdict_missing" {
+			t.Fatalf("%v 拦截原因 = %s", paths, se.Code)
+		}
+	}
+}
+
+// 二轮 P3-C：RegisterPR 的响应体要带上刚落的分级快照。created/updated 两行取自
+// SetPRGateClass 之前，实现方从首次登记响应里读不到自己被判定成哪一级。
+func TestMison39RegisterResponseCarriesGateClass(t *testing.T) {
+	gh := newGateHarness(t)
+	p := gh.p
+	_, run := p.startRun("")
+	p.toWorking(run.ID)
+	gh.g.files[7] = m39CriticalFiles
+	p.seedMR(7, prTestHead, "opened")
+	pr, _ := p.registerPR(run.ID, PRInput{Reason: "首次登记"})
+	if got := gateClassOrDefault(pr.GateClass); got != domain.GateClassCritical {
+		t.Fatalf("首次登记响应分级 = %s，应为 critical", got)
+	}
+	if pr.GateClassifiedAt == nil {
+		t.Fatal("首次登记响应缺 gate_classified_at")
+	}
+	// head 前进：响应分级要跟着新快照走，不能回放旧值。
+	gh.g.changesOverride[7] = vcs.ChangeFiles{Paths: []string{"web/app/dashboard/page.tsx"}, Complete: true}
+	p.seedMR(7, "sha-head-2", "opened")
+	p.seedPipeline("sha-head-2", "success")
+	p.clock.Advance(time.Minute)
+	up, _ := p.registerPR(run.ID, PRInput{Reason: "推了新提交", HeadSHA: "sha-head-2"})
+	if got := gateClassOrDefault(up.GateClass); got != domain.GateClassStandard {
+		t.Fatalf("head 更新响应分级 = %s，应为 standard", got)
+	}
+	if got := gateClassOrDefault(p.mustPR(pr.ID).GateClass); got != domain.GateClassStandard {
+		t.Fatalf("库内分级 = %s，与响应不一致", got)
+	}
 }
 
 func hasMarker(rep ReplayResult, marker string) bool {

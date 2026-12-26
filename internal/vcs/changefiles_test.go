@@ -139,6 +139,36 @@ func TestGiteeMergeRequestChangeFiles(t *testing.T) {
 		t.Fatal("分页触顶必须报清单不完整")
 	}
 
+	// 二轮 P2-A：短页但 total_count 更大 —— 原判定是 OR，`len(files) < per_page` 单独
+	// 就能宣布读完。total_count=350 而每页只回 1 条时，一份只含 web/ 的半截清单会被
+	// 当成完整清单，动 authz 的大 PR 就此判成 standard。total_count 必须说了算。
+	short, ssrv := newFakeGitee(t, func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"total_count": int64(350), "files": []map[string]any{
+			{"filename": "web/app/dashboard/page.tsx", "status": "modified"},
+		}})
+	})
+	cf3, err := short.MergeRequestChangeFiles(context.Background(), RepoRef{BaseURL: ssrv.URL, ProjectID: "a/b"}, 7)
+	if err != nil {
+		t.Fatalf("short pages: %v", err)
+	}
+	if cf3.Complete {
+		t.Fatalf("total_count=350 只读到 %d 条却报完整清单", len(cf3.Paths))
+	}
+
+	// total_count 缺失（老版本/异常响应）才退化用「短页即读完」启发式，行为不变。
+	nolimit, nsrv := newFakeGitee(t, func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"files": []map[string]any{
+			{"filename": "internal/authz/gate.go", "status": "modified"},
+		}})
+	})
+	cf4, err := nolimit.MergeRequestChangeFiles(context.Background(), RepoRef{BaseURL: nsrv.URL, ProjectID: "a/b"}, 7)
+	if err != nil {
+		t.Fatalf("no total_count: %v", err)
+	}
+	if !cf4.Complete || len(cf4.Paths) != 1 {
+		t.Fatalf("total_count 缺失时短页应视为读完: %+v", cf4)
+	}
+
 	// MergeRequestDiff 也要交出 rename 旧路径（供其它消费者）。
 	var oldSeen bool
 	diff, dsrv := newFakeGitee(t, func(w http.ResponseWriter, _ *http.Request) {

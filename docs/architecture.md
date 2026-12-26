@@ -208,7 +208,21 @@ crypto/中间件）、数据库迁移 DDL（migrations/）、run 状态机与验
   必须同步失效，否则撤销只是账面——三处都按项目**现行**配置复核：幂等重放只认
   「同 head + 同现行 Verifier」，不符则旧 pending 置 `stale` 并开新行重新计时；
   `RecordGateVerdict` 除核请求行身份外再核现行配置，不符 403 `gate_verifier_rebounded`；
-  合并门的降级同样拒收换绑前的 pending（不能拿一个已不被项目信任的 agent 的超时当降级依据）。
+  合并门的降级同样拒收换绑前的 pending（不能拿一个已不被项目信任的 agent 的超时当降级依据）；
+  已记录的 `mergeable` 结论也在合并门按现行配置复核，「旧 Verifier 交结论 → 人换绑 → 同 head
+  合并」同样 409 `gate_verifier_rebounded`，撤销不是只对未来的事。
+- **空清单不等于干净清单**：分级输入只有「托管侧交出的路径集合」这一条路，所以
+  `Complete=true, Paths=[]` 必须按 `unknown` 处理（note `empty_changefiles`）——字段改名、
+  API 版本差异、未认证返回空对象都会让清单变空，此时判 `standard` 等于把「不知道改了什么」
+  当成「没改关键文件」，整道门 fail open。适配器也不得用「短页即读完」草率收工：Gitee 以
+  `total_count` 为权威口径，读够才算完整，只有该字段缺失时才退化用短页启发式。
+- **信任根按文件点名，并有守卫兜底**：`gate.trust_config` 的授权判定不在 `authz/` 目录里，
+  而是散在 `service/config.go`、`service/workspace.go`、`handler/preview.go`、
+  `handler/resources.go`、`handler/routes.go`、`handler/daemonws.go`、
+  `service/issue_context.go`。只按目录前缀判定时，新挂一条 agent 可写 `agent.harness` 或
+  `project.verifier_agent_id` 的路由会被判 `standard` 自合并，「异构第二路」就此由实现方
+  自己签发。除点名进目录外，`TestCatalogCoversTrustRoots` 会 grep `internal/` 下所有引用
+  `VerbGate*` 的非测试文件逐个核对判定——新增信任根站点而没进目录，这条测试立刻变红。
 - **降级窗口必须真的可达**：合并门扫请求历史时，旧 head 的 `mergeable` 结论只记
   `staleMergeable` 不立即返回——「评审通过 → 又推修复提交 → Verifier 从此失联」是返修最常见的
   一条路径，若先返回 `gate_verdict_stale`，新 head 的 60 分钟逃生门就永远走不到；仅在没有

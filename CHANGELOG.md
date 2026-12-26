@@ -104,6 +104,39 @@
     - PR 留痕投递的结算语句带 `state='inflight'` 条件，此前不核影响行数：发送期间行被
       超时回收重投时会静默掩盖竞态。现按 outbox 的「至少一次」口径显式记日志，
       不重复发送也不假装从未发生。
+  - 返修四轮（异构 Verifier 在 Oh-My-Pi + DeepSeek 上跑通后的独立结论：无 P0/P1，
+    两条 P2 + 三条 P3，逐条修住后才合并）：
+    - **分级清单盲信 `Complete` 是 fail open**（P2-A）：托管侧返回 200 而清单为空
+      （字段改名、版本差异、未认证返回空对象）时 `Complete=true, Paths=[]` 会直接判
+      `standard`，实现 agent 既不需要 Verifier、也不需要降级留痕即可自合并；Gitee
+      适配器的完成判定是 `短页 || 读够 total_count`，`total_count=350` 而第一页只回
+      20 条时同样被宣布「读完」。现改为：清单为空即 `unknown`（note `empty_changefiles`），
+      Gitee 以 `total_count` 为权威口径、只在它缺失时退化用短页启发式
+      （`TestMison39EmptyChangeFilesFailClosed`、`TestGiteeMergeRequestChangeFiles`）。
+    - **关键路径目录没覆盖信任根的实现面**（P2-B）：`gate.trust_config` 的授权判定
+      实际落在 `internal/service/config.go`、`internal/service/workspace.go`、
+      `internal/handler/preview.go`、`internal/handler/resources.go`、
+      `internal/handler/routes.go`、`internal/handler/daemonws.go`、
+      `internal/service/issue_context.go`，这些路径原先全在目录外——新挂一条 agent
+      可写 `agent.harness` / `project.verifier_agent_id` 的路由能被判 `standard` 自合并，
+      ADR-019 决策 2 的「异构」就成了实现方自己签发的东西。除点名补齐外，另加一条
+      会自我变红的守卫：`internal/` 下凡引用 `VerbGate*` 的非测试文件必须被判 critical
+      （`TestCatalogCoversNamedTrustRootFiles`、`TestCatalogCoversTrustRoots`、
+      `TestMison39TrustRootFilesClassifyCritical`）。
+    - **换绑撤销不覆盖已记录的 `mergeable` 结论**（P3-B）：三处守卫都在，但合并门命中
+      `mergeable` 时不核项目现行配置，「旧 Verifier 交结论 → 人换绑 → 同 head 合并成功」
+      仍放行。现 `mergeable` 分支同样核现行配置，不一致即 409 `gate_verifier_rebounded`，
+      按新 Verifier 重开请求后合并恢复可用（`TestMison39VerifierReboundInvalidates`
+      新增子用例）。
+    - **唯一约束冲突后的竞态分支不可达**（P3-A）：`CreateGateRequest` 撞
+      `gate_request_pending_once` 后在同事务里再查 pending，PostgreSQL 语句报错即进
+      aborted，只能拿到 `25P02`——那段「回放既有 pending」是死代码。改为如实返回
+      409 并在注释里写明并发窗口由调用方重放（重放会走前面的幂等分支），不再留
+      一条永远执行不到的查询。
+    - **`POST /runs/{id}/pr` 响应里的 `gate_class` 与库内不一致**（P3-C）：首次登记
+      响应直接缺 `gate_class`，head 更新响应给的是旧分级，而 `unknown` 重放分支却回写
+      了内存结构。三条路径统一走 `applyGateSnapshot`，实现方从登记响应就能读到自己的
+      判定级别（`TestMison39RegisterResponseCarriesGateClass`）。
 
 
 - **M3 exit 联合验收与 P1b 文档收口**（MISON-37，M3 / SPEC-P1-01 §7）：

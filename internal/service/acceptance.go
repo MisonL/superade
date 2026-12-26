@@ -187,15 +187,13 @@ func (s *Service) RequestGateReview(ctx context.Context, sub authz.Subject, prID
 		})
 		if err != nil {
 			if isUniqueViolation(err) {
-				// 与并发重放赛跑：拿既有 pending 返回。
-				if again, aerr := q.GetPendingGateRequest(ctx, sqlc.GetPendingGateRequestParams{
-					WorkspaceID: wsID, PrID: pr.ID,
-				}); aerr == nil && again.HeadSha == pr.HeadSha && again.VerifierAgentID == verifierID {
-					out = again
-					replayd = true
-					return nil
-				}
-				return errConflict("gate_request_exists", "该 PR 已有待处理的评审请求")
+				// 与并发重放赛跑（对方在同一事务窗口里先插了 pending）。PostgreSQL 里
+				// 语句报错即让事务进入 aborted，后续语句一律 25P02，所以这里不能再查
+				// 既有行（二轮 P3-A：那段「拿既有 pending 返回」是不可达的死代码，
+				// 实测 `current transaction is aborted`）。方向仍是 fail closed：
+				// 返回 409，由调用方重放请求，重放会走上面的既有 pending 幂等分支。
+				return errConflict("gate_request_exists", "该 PR 已有待处理的评审请求，请重试").
+					withDetails("pr_id", pr.ID, "head_sha", pr.HeadSha)
 			}
 			return newError(httpStatusInternal, "create_gate_request", err.Error())
 		}
@@ -473,7 +471,9 @@ func (s *Service) GetGateStatus(ctx context.Context, sub authz.Subject, prID str
 //   - 走 ChangeFilesProvider（含 rename 旧路径），不是只看新路径的 DiffProvider——
 //     `git mv internal/authz/gate.go internal/whatever/x.go` 只读新路径会判成 standard；
 //   - 清单被截断（GitLab changes overflow / Gitee 分页触顶）时按 unknown fail closed，
-//     巨型 diff 恰恰是最该盯的情形。
+//     巨型 diff 恰恰是最该盯的情形；
+//   - 清单为空同样按 unknown（二轮 P2-A）：`Complete=true, Paths=[]` 是托管侧自报的
+//     完整，没有任何文件被核对过，判 standard 就是 fail open。
 func (s *Service) classifyPRGateAtRegister(ctx context.Context, q *sqlc.Queries, wsID string, repo sqlc.Repo, pr sqlc.PrRef) (class string, categories []string, note string, err error) {
 	class = domain.GateClassUnknown
 	if s.vcs == nil {
@@ -490,6 +490,13 @@ func (s *Service) classifyPRGateAtRegister(ctx context.Context, q *sqlc.Queries,
 		} else if !changes.Complete {
 			note = "diff_incomplete"
 			s.logf("gate: PR 变更清单被截断（overflow/分页触顶），按 unknown 分级 fail closed pr=%s", pr.ID)
+		} else if len(changes.Paths) == 0 {
+			// Verifier 二轮 P2-A：托管侧返回 200 但清单为空（字段改名、版本差异、未认证
+			// 返回空对象）时，`Complete=true` 是它自己声明的，不是我们核过的。空清单进
+			// ClassGateFromPaths 会得到 standard，等于把「不知道改了什么」当成「没改关键
+			// 文件」——分级门就此 fail open。这里按 unknown fail closed，与截断同一条路。
+			note = "empty_changefiles"
+			s.logf("gate: PR 变更清单为空但被声明完整，按 unknown 分级 fail closed pr=%s", pr.ID)
 		} else {
 			class, categories = domain.ClassGateFromPaths(changes.Paths)
 		}
@@ -528,6 +535,12 @@ func (s *Service) evaluateGateForAgentMerge(ctx context.Context, tx pgx.Tx, q *s
 	// 新 head 的降级窗口永远走不到——60 分钟逃生门对「评审通过后又推了修复提交、
 	// Verifier 从此失联」的 PR 直接失效，而这恰恰是最需要它的情形。
 	staleMergeable := false
+	// 同 head 的「可合并」结论，但项目现行 Verifier 已经换人/清空（二轮 P3-B）。
+	// 也先记标志：没有可用 pending 时才拒绝，避免把另一条合法的降级路径提前顶掉。
+	var (
+		reboundedMergeable bool
+		reboundSeen        sqlc.GateReviewRequest
+	)
 	for i := range rows {
 		r := rows[i]
 		if r.State == "pending" {
@@ -538,10 +551,19 @@ func (s *Service) evaluateGateForAgentMerge(ctx context.Context, tx pgx.Tx, q *s
 		}
 		switch r.State {
 		case domain.GateVerdictMergeable:
-			if r.HeadSha == pr.HeadSha {
-				return gateModeVerdict, nil
+			if r.HeadSha != pr.HeadSha {
+				staleMergeable = true
+				continue
 			}
-			staleMergeable = true
+			// 换绑即撤销对「已记录的结论」同样生效（独立评审 F-3 的收口处）：人在评审
+			// 期间把项目 Verifier 换掉，旧那位的「可合并」就不再是现行配置授权的结论。
+			// 查不到现行配置（未配 / 项目没了）按不信任处理，方向仍是 fail closed。
+			if cur, verr := s.projectVerifierFor(ctx, q, wsID, r.IssueID); verr != nil || cur != r.VerifierAgentID {
+				reboundedMergeable = true
+				reboundSeen = r
+				continue
+			}
+			return gateModeVerdict, nil
 		case domain.GateVerdictMergeAfterFixes, domain.GateVerdictNotMergeable:
 			if r.HeadSha != pr.HeadSha {
 				continue // 针对旧 head 的历史结论不阻断修复后的新请求
@@ -584,6 +606,12 @@ func (s *Service) evaluateGateForAgentMerge(ctx context.Context, tx pgx.Tx, q *s
 		}
 		// 逃生门：降级合并 + 留痕（请求置 downgraded、返工单、PR 评论入队、issue 评论）。
 		return s.applyGateDowngrade(ctx, tx, q, wsID, sub, pr, run, pending, elapsed, reason)
+	}
+	if reboundedMergeable {
+		// 「可合并」是真评过的，但授权主体已被换绑撤销——按现行配置重评，不走降级。
+		return "", errConflict("gate_verifier_rebounded",
+			"给出「可合并」结论的 Verifier 已不是项目现行配置，需按现行 Verifier 重新评审").
+			withDetails("pr_head_sha", pr.HeadSha, "request_verifier", reboundSeen.VerifierAgentID)
 	}
 	if staleMergeable {
 		// 没有可用 pending 时，旧 head 的「可合并」结论仍要说清为什么不算数。
