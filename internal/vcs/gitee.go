@@ -332,9 +332,35 @@ func (g *Gitee) PipelineForSHA(ctx context.Context, repo RepoRef, sha string) (P
 	}, nil
 }
 
+// CommentMergeRequest 实现 POST /api/v5/repos/{owner}/{repo}/pulls/{number}/comments
+// （MISON-39 降级留痕：验收门降级合并要在 PR 侧写明「未经独立评审 + 已跑证据」）。
+func (g *Gitee) CommentMergeRequest(ctx context.Context, repo RepoRef, iid int64, body string) error {
+	if err := g.checkArgs(repo); err != nil {
+		return err
+	}
+	if iid <= 0 || strings.TrimSpace(body) == "" {
+		return errors.New("vcs: comment 需要 pull request number 与 body")
+	}
+	endpoint, err := giteeRepoEndpoint(repo.BaseURL, repo.ProjectID, fmt.Sprintf("/pulls/%d/comments", iid))
+	if err != nil {
+		return err
+	}
+	resp, err := g.do(ctx, http.MethodPost, endpoint, repo.Token, url.Values{"body": {body}})
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return giteeStatusErr(resp, raw, ErrMergeRequestNotFound)
+	}
+	return nil
+}
+
 var (
-	_ Client            = (*Gitee)(nil)
-	_ PullRequestOpener = (*Gitee)(nil)
+	_ Client                = (*Gitee)(nil)
+	_ PullRequestOpener     = (*Gitee)(nil)
+	_ MergeRequestCommenter = (*Gitee)(nil)
 )
 
 // aggregateGiteeCheckRuns 把同一 SHA 的多个 check run 收敛成单一带语结论：

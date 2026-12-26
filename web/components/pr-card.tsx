@@ -2,7 +2,8 @@
 
 // PR 卡片：看 diff（文件级 patch）+ 人审合并门。
 // 语义对齐服务端：approve 若存在未合并 PR 会自动走合并门；reject 必须带原因并返工。
-// review/merge 仅 user 可用（agent token 403 是服务端强制，这里只呈现结果）。
+// MISON-39（ADR-019）后合并门分级：人的终审照旧；实现 agent 在证据门 + 关键路径
+// 验收门（Verifier 结论/降级留痕）满足后可自合并。卡片展示分级快照供评审参考。
 
 import { useState } from "react";
 import { get, post } from "../lib/api";
@@ -59,6 +60,12 @@ export default function PRCard({
         <span className={"badge " + (pr.merged ? "ok" : inReview ? "warn" : "info")}>
           {pr.merged ? "已合并" : pr.review_state || pr.url ? "评审中" : "开放"}
         </span>
+        {pr.gate_class && (
+          <span className={"badge " + (pr.gate_class === "critical" ? "bad" : "info")}
+            title={(pr.gate_categories || []).join(", ")}>
+            {pr.gate_class === "critical" ? "关键路径" : pr.gate_class === "unknown" ? "分级未知" : "常规"}
+          </span>
+        )}
         <span className="spacer" />
         {pr.url && (
           <a href={pr.url} target="_blank" rel="noreferrer" className="small">

@@ -44,7 +44,7 @@ func TestWorkspaceProjectIssueCommentCRUD(t *testing.T) {
 		}
 	}
 	renamed := "结算中台"
-	if _, err := h.svc.UpdateProject(ctx, h.user, p.ID, &renamed, nil); err != nil {
+	if _, err := h.svc.UpdateProject(ctx, h.user, p.ID, &renamed, nil, nil); err != nil {
 		t.Fatalf("update project: %v", err)
 	}
 	list, err := h.svc.ListProjects(ctx, h.user, 10, 0)

@@ -33,7 +33,9 @@ import (
 // /metrics 始终挂载且不走 JWT（M5-E；自托管的访问边界见 docs/observability.md）。
 // 返回的 feishu 监督器与出站投递循环（MISON-35/MISON-36）只在 db 装配成功时非 nil，
 // 由调用方挂到进程 ctx。
-func newRouter(db *pgxpool.Pool, keys *keystore.Store, webhookBaseURL string, modelProviderHosts []string, feishuBaseURL string, m *observability.Metrics) (*http.ServeMux, *feishu.Supervisor, *service.FeishuSender, error) {
+// newRouter 返回 (mux, feishu 监督器, 出站投递循环, domain, err)：domain 非 nil 时
+// main 里再挂验收门 PR 留痕的投递循环（MISON-39 返修 P2-4）。
+func newRouter(db *pgxpool.Pool, keys *keystore.Store, webhookBaseURL string, modelProviderHosts []string, feishuBaseURL string, m *observability.Metrics) (*http.ServeMux, *feishu.Supervisor, *service.FeishuSender, *service.Service, error) {
 	mux := http.NewServeMux()
 	mux.Handle("GET /metrics", m.Handler())
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
@@ -56,51 +58,51 @@ func newRouter(db *pgxpool.Pool, keys *keystore.Store, webhookBaseURL string, mo
 	})
 	if db != nil {
 		if keys == nil {
-			return nil, nil, nil, errors.New("server: keystore required when database is configured")
+			return nil, nil, nil, nil, errors.New("server: keystore required when database is configured")
 		}
-		sup, sender, err := mountAPI(mux, db, keys, webhookBaseURL, modelProviderHosts, feishuBaseURL, m)
+		sup, sender, domain, err := mountAPI(mux, db, keys, webhookBaseURL, modelProviderHosts, feishuBaseURL, m)
 		if err != nil {
-			return nil, nil, nil, err
+			return nil, nil, nil, nil, err
 		}
-		return mux, sup, sender, nil
+		return mux, sup, sender, domain, nil
 	}
-	return mux, nil, nil, nil
+	return mux, nil, nil, nil, nil
 }
 
 // mountAPI 装配 M4-C（身份/授权/human_override）与 MISON-8（issue/run 领域服务）：
 // 两边共用同一把链密钥（keystore chain）、同一个 Gate 与同一个 Handler。
 // MISON-35：同时产出飞书出站长连接监督器（随 server 进程承载——凭据是
 // workspace 级、事件要进多租户入站管道，daemon 侧单机身份不匹配该职责）。
-func mountAPI(mux *http.ServeMux, db *pgxpool.Pool, keys *keystore.Store, webhookBaseURL string, modelProviderHosts []string, feishuBaseURL string, m *observability.Metrics) (*feishu.Supervisor, *service.FeishuSender, error) {
+func mountAPI(mux *http.ServeMux, db *pgxpool.Pool, keys *keystore.Store, webhookBaseURL string, modelProviderHosts []string, feishuBaseURL string, m *observability.Metrics) (*feishu.Supervisor, *service.FeishuSender, *service.Service, error) {
 	jwtKey, err := keys.Key(keystore.KeyJWT)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	chainKey, err := keys.Key(keystore.KeyChain)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	dataKey, err := keys.Key(keystore.KeyData)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	iss, err := identity.NewTokenIssuer(jwtKey)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	env, err := crypto.NewEnvelope(dataKey, 1)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	appender := &audit.Appender{Key: chainKey, OnAppend: m.ObserveAuditAppend}
 	idsvc, err := identity.NewService(identity.Deps{Pool: db, Issuer: iss, Envelope: env, Chain: appender})
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	gate := authz.RBAC{}
 	override, err := service.NewOverride(db, gate, appender)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	hub := handler.NewDaemonHub(log.Default())
 	// MISON-11：证据核验以 VCS 该 SHA 的 CI 结论为唯一可信源、合并门调 VCS 合并 MR；
@@ -121,7 +123,7 @@ func mountAPI(mux *http.ServeMux, db *pgxpool.Pool, keys *keystore.Store, webhoo
 		FeishuBaseURL: feishuBaseURL,
 	})
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	hub.SetService(domain)
 	// MISON-22：human_override 是"人已确认"的结论，同事务落进 issue_context，
@@ -132,7 +134,7 @@ func mountAPI(mux *http.ServeMux, db *pgxpool.Pool, keys *keystore.Store, webhoo
 		Domain: domain, Hub: hub, Log: log.Default(), Metrics: m,
 	})
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	h.Register(mux)
 	// MISON-35：飞书出站长连接监督器——按 active 集成行维持连接，
@@ -143,7 +145,7 @@ func mountAPI(mux *http.ServeMux, db *pgxpool.Pool, keys *keystore.Store, webhoo
 	// MISON-36：出站投递循环——feishu_outbound 到点行的认领、渲染与有界重试；
 	// 与监督器同侧随 server 进程承载（凭据与 outbox 都在服务端）。
 	sender := service.NewFeishuSender(domain, service.SenderOptions{})
-	return sup, sender, nil
+	return sup, sender, domain, nil
 }
 
 // 启动即打印版本：自托管排障时第一件事就是确认线上跑的是哪个构建。
@@ -186,7 +188,7 @@ func main() {
 	}
 
 	m := observability.NewMetrics()
-	router, sup, sender, err := newRouter(db, keys, cfg.WebhookBaseURL, cfg.ModelProviderHosts, cfg.FeishuBaseURL, m)
+	router, sup, sender, domain, err := newRouter(db, keys, cfg.WebhookBaseURL, cfg.ModelProviderHosts, cfg.FeishuBaseURL, m)
 	if err != nil {
 		log.Fatalf("server: routes: %v", err)
 	}
@@ -205,6 +207,11 @@ func main() {
 	}
 	if sender != nil {
 		go sender.Run(ctx) // MISON-36：出站投递循环随进程启停
+	}
+	if domain != nil {
+		// MISON-39 返修（P2-4）：验收门降级 PR 留痕的补投循环——合并事务提交后的
+		// 即时投递失败（进程死、VCS 抖）由它兜底，attempts 触顶落 failed 可查。
+		go domain.RunGateDeliveryLoop(ctx, time.Minute)
 	}
 	<-ctx.Done()
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)

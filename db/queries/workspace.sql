@@ -57,9 +57,14 @@ ORDER BY p.created_at
 LIMIT $2 OFFSET $3;
 
 -- name: UpdateProject :one
+-- MISON-39 返修：verifier_agent_id 用 set_verifier 显式开关——不传=不动，
+-- 传 true + 值=设置，传 true + NULL=清除（COALESCE 表达不了"置空"）。
 UPDATE project
 SET name       = COALESCE(sqlc.narg('name'), name),
-    visibility = COALESCE(sqlc.narg('visibility'), visibility)
+    visibility = COALESCE(sqlc.narg('visibility'), visibility),
+    verifier_agent_id = CASE WHEN sqlc.narg('set_verifier')::bool IS TRUE
+                             THEN sqlc.narg('verifier_agent_id')
+                             ELSE verifier_agent_id END
 WHERE workspace_id = $1 AND id = $2 AND deleted_at IS NULL
 RETURNING *;
 

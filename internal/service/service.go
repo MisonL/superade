@@ -58,6 +58,9 @@ type Service struct {
 	// feishuCoalesce 是飞书回推的合并窗口（MISON-36）：同 (目标, issue) 窗口内的
 	// 事件并成一条消息防刷屏；零值在 New 落默认 15s。
 	feishuCoalesce time.Duration
+	// gateWindow 是 ADR-019 验收门降级窗口（MISON-39）：关键路径评审请求超时无结论
+	// 允许实现 agent 降级合并的计时长度；零值在 New 落默认 60m。
+	gateWindow time.Duration
 }
 
 // Options 是可选依赖；缺省即安全默认（证据核验默认拒绝、租约 45s）。
@@ -89,6 +92,9 @@ type Options struct {
 	// FeishuCoalesceWindow 覆盖飞书回推的合并窗口（MISON-36）；零值 = 15s。
 	// 测试注入小值以确定性驱动"窗口内并条"，生产默认不改。
 	FeishuCoalesceWindow time.Duration
+	// GateDowngradeWindow 覆盖 ADR-019 验收门降级窗口（MISON-39）；零值 = 60m。
+	// 测试注入小值以确定性驱动"超时降级留痕"，生产默认不改。
+	GateDowngradeWindow time.Duration
 }
 
 // New 组装服务。pool 与 chain 必需：没有链密钥就写不出可验证的事件脊柱，
@@ -117,9 +123,13 @@ func New(pool *pgxpool.Pool, chain *audit.Appender, opts Options) (*Service, err
 		modelHosts:     opts.ModelProviderHosts,
 		feishuBaseURL:  opts.FeishuBaseURL,
 		feishuCoalesce: opts.FeishuCoalesceWindow,
+		gateWindow:     opts.GateDowngradeWindow,
 	}
 	if s.feishuCoalesce <= 0 {
 		s.feishuCoalesce = defaultFeishuCoalesceWindow
+	}
+	if s.gateWindow <= 0 {
+		s.gateWindow = GateDowngradeWindowDefault
 	}
 	if s.gate == nil {
 		// 授权判定与 M4-C 同一套矩阵（authz.RBAC）：不在这里另立一套规则。

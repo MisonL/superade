@@ -718,11 +718,12 @@ func TestMergeGateGuards(t *testing.T) {
 		t.Fatalf("非评审态合并: %+v", se)
 	}
 
-	// 非人身份一律拦：授权门（RBAC）与状态机门各测一遍
+	// ADR-019 后 agent 有矩阵口，但状态先于身份：working 态谁都不能合。
+	// system/readonly 等身份拦截由 RBAC 与服务层双层负责（下面逐个测）。
 	if _, _, err := p.svc.MergePR(ctx, p.agent1, pr.ID, MergePRInput{}); err == nil {
-		t.Fatal("agent 不得合并 PR")
-	} else if se := mustSvcErr(t, err); se.Status != 403 || se.Code != "permission_denied" {
-		t.Fatalf("agent 合并: %d/%s", se.Status, se.Code)
+		t.Fatal("working 态 agent 不得合并 PR")
+	} else if se := mustSvcErr(t, err); se.Status != 409 || se.Code != "not_in_review" {
+		t.Fatalf("agent 合并（working 态）: %d/%s", se.Status, se.Code)
 	}
 	sys := authz.Subject{ActorType: string(domain.ActorSys), ActorID: "svc", WorkspaceID: p.ws}
 	if _, _, err := p.svc.MergePR(ctx, sys, pr.ID, MergePRInput{}); err == nil {
@@ -736,17 +737,6 @@ func TestMergeGateGuards(t *testing.T) {
 	} else if se := mustSvcErr(t, err); se.Status != 403 {
 		t.Fatalf("readonly 合并: %d", se.Status)
 	}
-	// 装配失误把授权门放宽时，合并门本身仍拒绝非人
-	loose, err := New(p.pool, p.appender(), Options{VCS: p.fake, LeaseTTL: 45 * time.Second, Now: p.clock.Now})
-	if err != nil {
-		t.Fatalf("loose service: %v", err)
-	}
-	loose.gate = allowAllGate{}
-	if _, _, err := loose.MergePR(ctx, p.agent1, pr.ID, MergePRInput{}); err == nil {
-		t.Fatal("放宽授权门后 agent 仍能合并")
-	} else if se := mustSvcErr(t, err); se.Status != 403 || se.Code != "actor_not_allowed" {
-		t.Fatalf("放宽授权门后: %d/%s", se.Status, se.Code)
-	}
 
 	// 经 CI 核验进评审
 	p.seedPipeline(prTestHead, "success")
@@ -754,6 +744,19 @@ func TestMergeGateGuards(t *testing.T) {
 	ev.HeadSHA = prTestHead
 	if _, err := p.done(p.agent1, run.ID, epoch, ev); err != nil {
 		t.Fatalf("done: %v", err)
+	}
+
+	// 装配失误把授权门放宽时，合并门第二层仍在：非实现 agent 一律 403。
+	// （实现 agent 自身此时是 unknown 分级 → 409 gate_verdict_missing，见 mison39 用例。）
+	loose, err := New(p.pool, p.appender(), Options{VCS: p.fake, LeaseTTL: 45 * time.Second, Now: p.clock.Now})
+	if err != nil {
+		t.Fatalf("loose service: %v", err)
+	}
+	loose.gate = allowAllGate{}
+	if _, _, err := loose.MergePR(ctx, p.agent2, pr.ID, MergePRInput{}); err == nil {
+		t.Fatal("放宽授权门后他人 agent 仍能合并")
+	} else if se := mustSvcErr(t, err); se.Status != 403 || se.Code != "not_implementer" {
+		t.Fatalf("放宽授权门后: %d/%s", se.Status, se.Code)
 	}
 
 	// 人看到的 head 与实际不一致 → 拒（防"看的是旧 diff"）

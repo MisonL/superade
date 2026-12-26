@@ -48,19 +48,21 @@ func toWorkspace(w sqlc.Workspace) workspaceView {
 }
 
 type projectView struct {
-	ID          string  `json:"id"`
-	WorkspaceID string  `json:"workspace_id"`
-	Name        string  `json:"name"`
-	Slug        string  `json:"slug"`
-	Visibility  string  `json:"visibility"`
-	CreatedBy   string  `json:"created_by,omitempty"`
-	CreatedAt   *string `json:"created_at,omitempty"`
+	ID              string  `json:"id"`
+	WorkspaceID     string  `json:"workspace_id"`
+	Name            string  `json:"name"`
+	Slug            string  `json:"slug"`
+	Visibility      string  `json:"visibility"`
+	CreatedBy       string  `json:"created_by,omitempty"`
+	CreatedAt       *string `json:"created_at,omitempty"`
+	VerifierAgentID string  `json:"verifier_agent_id,omitempty"`
 }
 
 func toProject(p sqlc.Project) projectView {
 	return projectView{
 		ID: p.ID, WorkspaceID: p.WorkspaceID, Name: p.Name, Slug: p.Slug,
 		Visibility: p.Visibility, CreatedBy: nz(p.CreatedBy), CreatedAt: ts(p.CreatedAt),
+		VerifierAgentID: nz(p.VerifierAgentID),
 	}
 }
 
@@ -243,6 +245,10 @@ type prView struct {
 	MergedBy        string  `json:"merged_by,omitempty"`
 	HeadSHAVerified bool    `json:"head_sha_verified"`
 	CreatedAt       *string `json:"created_at,omitempty"`
+	// MISON-39（ADR-019）：验收门分级快照（standard|critical|unknown，登记时判定）。
+	GateClass        string          `json:"gate_class,omitempty"`
+	GateCategories   json.RawMessage `json:"gate_categories,omitempty"`
+	GateClassifiedAt *string         `json:"gate_classified_at,omitempty"`
 }
 
 func toPR(p sqlc.PrRef) prView {
@@ -251,6 +257,8 @@ func toPR(p sqlc.PrRef) prView {
 		Number: p.Number, URL: p.Url, HeadSHA: p.HeadSha, BaseSHA: nz(p.BaseSha),
 		ReviewState: p.ReviewState, Merged: p.Merged, MergedAt: tsp(p.MergedAt),
 		MergedBy: nz(p.MergedBy), HeadSHAVerified: p.HeadShaVerified, CreatedAt: ts(p.CreatedAt),
+		GateClass: nz(p.GateClass), GateCategories: json.RawMessage(p.GateCategories),
+		GateClassifiedAt: tsp(p.GateClassifiedAt),
 	}
 }
 

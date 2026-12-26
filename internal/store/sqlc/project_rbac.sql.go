@@ -116,7 +116,7 @@ func (q *Queries) ExistsProjectRepo(ctx context.Context, arg ExistsProjectRepoPa
 
 const getProjectAnyState = `-- name: GetProjectAnyState :one
 
-SELECT id, workspace_id, name, visibility, created_at, deleted_at, slug, created_by FROM project
+SELECT id, workspace_id, name, visibility, created_at, deleted_at, slug, created_by, verifier_agent_id FROM project
 WHERE workspace_id = $1 AND id = $2
 `
 
@@ -145,6 +145,7 @@ func (q *Queries) GetProjectAnyState(ctx context.Context, arg GetProjectAnyState
 		&i.DeletedAt,
 		&i.Slug,
 		&i.CreatedBy,
+		&i.VerifierAgentID,
 	)
 	return i, err
 }

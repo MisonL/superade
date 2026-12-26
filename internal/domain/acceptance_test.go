@@ -1,0 +1,184 @@
+package domain
+
+import (
+	"io/fs"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"testing"
+)
+
+// MISON-39（ADR-019）：关键路径判定目录必须逐类可测——每类给命中与不命中样本，
+// 且验证"任一命中即 critical""多命中去重升序"的口径。
+func TestGateCategoriesCatalog(t *testing.T) {
+	tests := []struct {
+		name  string
+		paths []string
+		want  []string
+	}{
+		{"常规业务代码不误伤", []string{"internal/handler/issue.go", "web/app/dashboard/page.tsx"}, nil},
+		{"authz 矩阵", []string{"internal/authz/gate.go"}, []string{CategoryAuthzTenancy, CategoryStateMachineGate}},
+		{"tenancy 作用域", []string{"internal/tenancy/scope.go"}, []string{CategoryAuthzTenancy}},
+		{"身份与密钥", []string{"internal/identity/jwt.go", "internal/keystore/keys.go"}, []string{CategoryAuthzTenancy}},
+		{"迁移 DDL", []string{"migrations/0017_x.up.sql"}, []string{CategoryMigrationDDL}},
+		{"run 状态机", []string{"internal/domain/runstatemachine.go"}, []string{CategoryStateMachineGate}},
+		{"验收门自身", []string{"internal/service/acceptance.go"}, []string{CategoryStateMachineGate}},
+		{"入站验签", []string{"internal/service/inbound.go"}, []string{CategoryInboundVerify}},
+		{"webhook 配置", []string{"internal/vcs/gitee_webhook.go"}, []string{CategoryInboundVerify}},
+		{"发版流程", []string{"docs/release-process.md"}, []string{CategoryRelease}},
+		{"release workflow", []string{".github/workflows/release.yml"}, []string{CategoryRelease}},
+		{"大小写归一", []string{"internal/VCS/GitLab_Webhook.go"}, []string{CategoryInboundVerify}},
+		{"多命中去重", []string{"internal/authz/authz.go", "internal/tenancy/x.go"}, []string{CategoryAuthzTenancy}},
+		{"混合大 PR", []string{"internal/handler/issue.go", "migrations/0002_x.up.sql"}, []string{CategoryMigrationDDL}},
+		// 返修 P1-1：真实门实现面不吃目录前缀，按文件名/路径形态点名。
+		{"认证中间件", []string{"internal/handler/middleware.go"}, []string{CategoryAuthzTenancy}},
+		{"合并门与 run 编排", []string{"internal/service/pr.go", "internal/service/run.go"}, []string{CategoryStateMachineGate}},
+		{"门回归用例改名旧路径也算（rename 场景由 service 传两侧路径）",
+			[]string{"internal/handler/cleaned.go"}, nil},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := GateCategories(tt.paths)
+			if !reflect.DeepEqual(got, tt.want) {
+				t.Fatalf("GateCategories(%v) = %v, want %v", tt.paths, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestClassGateFromPaths(t *testing.T) {
+	if class, cats := ClassGateFromPaths([]string{"internal/service/dashboard.go"}); class != GateClassStandard || len(cats) != 0 {
+		t.Fatalf("standard path got %s/%v", class, cats)
+	}
+	if class, _ := ClassGateFromPaths([]string{"migrations/0018_x.up.sql"}); class != GateClassCritical {
+		t.Fatalf("migration path got class %s, want critical", class)
+	}
+	// 空清单不是 standard 的证据；调用方应显式落 unknown（service 侧口径）。
+	if class, _ := ClassGateFromPaths(nil); class != GateClassStandard {
+		t.Fatalf("empty paths got %s", class)
+	}
+}
+
+func TestCatalogIsEnumerable(t *testing.T) {
+	// 目录本身就是"明确清单"：五个类别必须都在表里，少一类即口径漂移。
+	want := map[string]bool{
+		CategoryAuthzTenancy: false, CategoryMigrationDDL: false,
+		CategoryStateMachineGate: false, CategoryInboundVerify: false, CategoryRelease: false,
+	}
+	for _, r := range CriticalPathCatalog {
+		if _, ok := want[r.Category]; !ok {
+			t.Fatalf("catalog has unknown category %q", r.Category)
+		}
+		if len(r.Patterns) == 0 {
+			t.Fatalf("category %q has no patterns", r.Category)
+		}
+		want[r.Category] = true
+	}
+	for c, seen := range want {
+		if !seen {
+			t.Fatalf("catalog missing critical-path category %q", c)
+		}
+	}
+}
+
+func TestGateVerdictAndFindingValidation(t *testing.T) {
+	for _, v := range []string{GateVerdictMergeable, GateVerdictMergeAfterFixes, GateVerdictNotMergeable} {
+		if !ValidGateVerdict(v) {
+			t.Fatalf("verdict %q should be valid", v)
+		}
+	}
+	if ValidGateVerdict("approved") || ValidGateVerdict("") {
+		t.Fatal("unknown verdict strings must stay invalid")
+	}
+	if !BlocksMerge(GateFindingP0) || !BlocksMerge(GateFindingP1) {
+		t.Fatal("P0/P1 must block merge (ADR-019 decision 5)")
+	}
+	if BlocksMerge(GateFindingP2) || BlocksMerge(GateFindingP3) || BlocksMerge(GateFindingNone) {
+		t.Fatal("P2/P3/none must not block merge")
+	}
+	if !ValidGateFinding(GateFindingNone) || ValidGateFinding("P4") || ValidGateFinding("blocker") {
+		t.Fatal("finding enum drifted")
+	}
+}
+
+func TestContainsCategory(t *testing.T) {
+	cats := []string{CategoryMigrationDDL, CategoryRelease}
+	if !ContainsCategory(cats, CategoryRelease) || ContainsCategory(cats, CategoryAuthzTenancy) {
+		t.Fatal("ContainsCategory wrong")
+	}
+}
+
+// Verifier 二轮 P2-B：信任根的实现面不止 authz 包。`gate.trust_config` 的授权判定
+// 散落在 service/handler 的点名文件里，这些文件单独变更必须判 critical，否则
+// 「新挂一条 agent 可写 agent.harness / project.verifier_agent_id 的路由」能被判
+// standard 自合并，ADR-019 决策 2 的异构第二路就此由实现方自己签发。
+func TestCatalogCoversNamedTrustRootFiles(t *testing.T) {
+	paths := []string{
+		"internal/service/config.go",        // 带 harness 建 agent / harness 更新的授权
+		"internal/service/workspace.go",     // project.verifier_agent_id 重绑授权
+		"internal/handler/preview.go",       // PATCH /agents/{id} 的 guard 挂载
+		"internal/handler/resources.go",     // 项目更新入参里的 verifier_agent_id
+		"internal/handler/routes.go",        // 路由表：新的无 guard 入口从这里进来
+		"internal/handler/daemonws.go",      // daemon 上报 harness 能力与下发口径
+		"internal/service/issue_context.go", // gate 来源标签的服务端专用收口
+	}
+	for _, p := range paths {
+		class, cats := ClassGateFromPaths([]string{p})
+		if class != GateClassCritical {
+			t.Fatalf("%s 必须判 critical（got %s %v）", p, class, cats)
+		}
+		if !ContainsCategory(cats, CategoryAuthzTenancy) {
+			t.Fatalf("%s 应归入 authz/tenancy 类别，got %v", p, cats)
+		}
+	}
+}
+
+// 同一批路径的守门用例：源码里凡是引用 authz.VerbGate* 的非测试文件，都必须被目录
+// 认成 critical。以后新增信任根站点而没进目录，这条测试立刻变红，而不是静默落在
+// 目录外——这是 P2-B 唯一能自我维持的修法（点名清单本身会被绕过）。
+func TestCatalogCoversTrustRoots(t *testing.T) {
+	root := filepath.Join("..", "..")
+	var checked, missed []string
+	err := filepath.WalkDir(filepath.Join(root, "internal"), func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			if d.Name() == "node_modules" || d.Name() == ".git" {
+				return fs.SkipDir
+			}
+			return nil
+		}
+		if !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
+			return nil
+		}
+		blob, rerr := os.ReadFile(path)
+		if rerr != nil {
+			return rerr
+		}
+		if !strings.Contains(string(blob), "VerbGate") {
+			return nil
+		}
+		rel, perr := filepath.Rel(root, path)
+		if perr != nil {
+			return perr
+		}
+		rel = filepath.ToSlash(rel)
+		checked = append(checked, rel)
+		if class, _ := ClassGateFromPaths([]string{rel}); class != GateClassCritical {
+			missed = append(missed, rel)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("walk internal/: %v", err)
+	}
+	// 至少要有几个真实站点，否则说明这段 grep 什么都没扫到（守卫本身失效）。
+	if len(checked) < 4 {
+		t.Fatalf("只扫到 %d 个 VerbGate 引用文件，守卫用例没起作用: %v", len(checked), checked)
+	}
+	if len(missed) > 0 {
+		t.Fatalf("以下信任根文件未被 CriticalPathCatalog 认成 critical，需补进目录: %v", missed)
+	}
+}

@@ -17,7 +17,7 @@ import (
 // 自托管的暴露边界与缓解措施写在 docs/observability.md。
 func TestMetricsExposedWithoutAuthInHealthOnlyAssembly(t *testing.T) {
 	m := observability.NewMetrics()
-	router, _, _, err := newRouter(nil, nil, "", nil, "", m)
+	router, _, _, _, err := newRouter(nil, nil, "", nil, "", m)
 	if err != nil {
 		t.Fatalf("newRouter: %v", err)
 	}
@@ -75,7 +75,7 @@ func TestMetricsExposedWithoutAuthInHealthOnlyAssembly(t *testing.T) {
 // 中间件链装配验证：未命中路径折叠为 not_found（外部输入不进标签）。
 func TestAssembledChainCollapsesUnknownPaths(t *testing.T) {
 	m := observability.NewMetrics()
-	router, _, _, err := newRouter(nil, nil, "", nil, "", m)
+	router, _, _, _, err := newRouter(nil, nil, "", nil, "", m)
 	if err != nil {
 		t.Fatal(err)
 	}

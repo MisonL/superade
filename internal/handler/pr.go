@@ -13,7 +13,9 @@ import (
 //   POST /api/v1/runs/{id}/pr           登记 PR（证据核验的 tip 来源 + 合并门对象）
 //   GET  /api/v1/runs/{id}/prs          列某 run 的 PR
 //   GET  /api/v1/prs/{id}               读一条 PR
-//   POST /api/v1/prs/{id}/merge         PR 合并门（user-only，经 authz.VerbMerge）
+//   POST /api/v1/prs/{id}/merge         PR 合并门（ADR-019 分级：authz.VerbMerge 对 user/agent
+//                                       开矩阵口，agent 自合还须过服务层的实现方本人 +
+//                                       证据可信源 + 验收门三条，缺一条即 403/409）
 //   GET  /api/v1/workspace-units        列任务空间（每 run 的独立 worktree）
 //   GET  /api/v1/workspace-units/{id}   读一个任务空间
 //

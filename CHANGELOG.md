@@ -8,6 +8,137 @@
 
 ### Added
 
+- **验收门分级：ADR-019 从文档落成产品机制**（MISON-39，M3.1-A / ADR-019、ADR-010 §4 同步）：
+  - 关键路径判定目录（`internal/domain/acceptance.go`，表驱动单测）：认证授权多租户、
+    迁移 DDL、run 状态机与验收 gate、外部入站验签、发版五类，按 PR 变更文件路径小写
+    包含匹配，任一命中即 critical；PR 登记（`POST /runs/{id}/pr`）时服务端经
+    `vcs.ChangeFilesProvider` 回读变更清单落 `pr_ref.gate_class/gate_categories` 快照
+    （迁移 `0017_acceptance_gate`，expand-only、down 可执行），拿不到清单落 `unknown`
+    并按 critical fail closed。
+  - 第二路评审请求与结论回流（`internal/service/acceptance.go` +
+    `POST /prs/{id}/gate/requests` / `POST /gate/requests/{id}/verdict` /
+    `GET /prs/{id}/gate` + `superade gate` CLI + `internal/handler/register_gate.go`）：
+    实现方指派异构 Verifier agent（自评/指派实现 agent 写入侧即拒 `self_verification`），
+    Verifier 回「可合并 / 修后可合并 / 不可合并」+ P0~P3 最高发现；带 P0/P1 的「可合并」
+    拒绝（`p0_p1_open`，ADR-019 决策 5）；结论绑定 head_sha（推新 head 旧 pending 置
+    stale 重开）；结论回流三处——服务端请求行、原 issue 系统评论 + issue_context
+    权威决策（source=gate，进 `ctxServerOnlySources` 防伪造）、事件脊柱。
+  - 合并门分级（`internal/service/pr.go mergePRTx` + `internal/authz/gate.go`）：常规路径
+    实现 agent 凭证据门自合（`gate_mode=standard`，非实现者 403 `not_implementer`，
+    ci_mode=none/human_override 证据仍须人终审 `requires_human_review`）；关键路径无请求
+    409 `gate_verdict_missing`、窗口内 409 `gate_pending`、未通过 409
+    `gate_verdict_blocked`；人终审口不受门（`gate_mode=human`），agent 自合不再冒充写
+    `review_decision`。状态机 `domain.Guard` 增加 `GateSatisfied`（仅 agent 的
+    review→merged，HTTP transitions 请求体拿不到该真值）。
+  - 60 分钟降级不留静默（`GateDowngradeWindowDefault=60m`，`Options.GateDowngradeWindow`
+    可注入）：超时允许实现 agent 合并，同事务落齐五件——请求置 `downgraded`、自动建返工
+    issue（source=autopilot、指派被晾 Verifier、挂同项目）、原 issue「未经独立评审 + 已跑
+    证据」评论、托管侧 PR 评论（新能力 `vcs.MergeRequestCommenter`，GitLab/Gitee 实现；
+    失败不阻断但如实记审计 `pr_comment`）、审计 `gate.downgraded` + 回放时间线
+    `gate_downgrade` 标记（web 回放页与 PR 卡片同步呈现分级）。
+  - 测试：`internal/service/mison39_gate_pg_test.go`（PG17）钉死 issue 验收三条——
+    伪造"未评审就合并"被拒（critical/unknown 双场景）、降级路径触发返工单且六处留痕可查
+    （请求行/返工单/issue 评论/PR 评论/事件脊柱/回放时间线）、PR 评论失败可见；
+    `internal/domain/acceptance_test.go` 目录逐类命中/不命中；`TestMergeGateGuards`、
+    `TestAgentTokenDeniedDoneMerge`、authz 矩阵用例按 ADR-019 新口径同步。
+  - 返修（独立评审"修后可合并"后，逐条 P1/P2 清零，同 issue 同 PR）：
+    - 分级清单改走新 `vcs.ChangeFilesProvider`（GitLab `/changes` 解 overflow、
+      Gitee files 按 `per_page` 分页对 `total_count` 判完整），同时收 rename 的新旧
+      路径——只读 new_path 会让 `git mv internal/authz/gate.go …` 绕开分级；清单截断
+      （overflow / 分页触顶）按 `unknown` fail closed（P1-1）。
+    - 降级窗口绑定 head：`RegisterPR` 推进 head 时同事务 `StalePendingGateRequestsByPR`
+      作废全部旧 pending，合并门再核 `pending.HeadSha==pr.HeadSha`，不符报
+      `gate_request_stale`——旧 head 攒下的 60 分钟不再替新 head 开降级后门（P1-2）。
+    - Verifier 身份绑定项目：请求只认 `project.verifier_agent_id`（自带不符
+      `verifier_mismatch`），并核实现 agent 与 Verifier 的 `agent.harness` 均已配置且
+      互不相同（`verifier_harness_unverified` / `verifier_same_harness`）；配置面补
+      `PATCH /agents/{id}` 与项目 `verifier_agent_id` 三态更新（P1-3）。
+    - PR 留痕改持久投递：`applyGateDowngrade` 不再在合并事务里同步外呼，改同事务入队
+      `gate_pr_delivery`（迁移 `0018_verifier_binding`），`MergePR` 提交成功后即时补投、
+      失败退避、`RunGateDeliveryLoop` 周期兜底——合并回滚不再留下"已合并"假评论（P2-4）。
+    - 打回自动返修：`merge_after_fixes` / `not_mergeable` 结论在 `RecordGateVerdict` 同事务
+      把 run 退回 queued（`GuardInput.GateRejectAuthorized` 专用口）、落 `review_decision(reject)`
+      与 source=gate 的 issue_context 返工要求、投 rejected 通知；`RecordGateVerdict` 锁序
+      改 pr→run→gate_request 与合并路径对齐防死锁（P1-5）。
+    - 每条返修各配绕过场景负向用例（rename 分级、清单截断、旧窗口降级、Verifier 自指 /
+      同 harness / 未配置、合并失败无假留痕、打回自动返修）。
+  - 返修二轮（独立评审按新 head 复核时因渠道中断未出结论，其转录里已给出的新 P1 就地修住）：
+    - 验收门信任根的写侧此前复用普通 `update`（矩阵缺省放行 agent/system、角色到
+      member），实现 agent 因此可以 `PATCH /agents/{id}` 改写自己或 Verifier 的
+      `agent.harness`、或经 `PATCH /projects/{id}` 把 `project.verifier_agent_id`
+      重绑到自己可控的 agent——等于自己签发「异构第二路」结论，P1-3 的修复被架空。
+      新增动作 `authz.VerbGateTrust`（`gate.trust_config`，user-only 且收紧
+      owner/admin，与 MISON-35 集成凭据同口径），落在 harness 设置、带 harness 的
+      建 agent、项目 Verifier 重绑三处；项目改名/可见性等普通字段不受影响。
+      负向用例覆盖 agent/成员两种身份，并核拒绝后库里原值未变
+      （`internal/authz/gate_test.go`、`internal/service/mison39_gate_pg_test.go`、
+      `internal/handler/mison39_gate_pg_test.go`）。
+    - 独立自查再收三条：`gate.request` 补显式 `actorsFor`（此前吃缺省值，system 主体可开
+      第二路请求，而服务层的实现方核验只看 `ActorType == agent`）；分级快照写失败改为以
+      `gate_class_snapshot` 真实原因返回错误，不再只记日志、让调用方拿到下一条语句那个
+      不相干的 500（`TestMison39GateClassSnapshotFailsClosed` 用 PG 触发器注入写失败，钉住
+      head 更新与分级快照同成同败）；`internal/handler/pr.go` 顶部注释仍写 merge 是
+      user-only，与 ADR-019 分级后的矩阵矛盾，按现口径改写。
+    - 同一轮自查另挖出三条不属于本 issue 的 P1（PR 登记的 repo/host 未受信、第二路评审者
+      的输入可被实现方改写、REST 侧 run 归属与租约 fencing 缺校验）和一批治理写面残留，
+      已分别登记为 MISON-45 / MISON-46 / MISON-47 / MISON-48，不在本 PR 内改。
+  - 返修三轮（同 harness 新上下文的独立评审给出三条 P2 + 两条 P3，逐条修住；异构
+    Verifier 结论本轮仍未取得，见下方「合并口径」）：
+    - **60 分钟逃生门曾对一类 PR 永久不可达**：合并门扫请求历史时，旧 head 的
+      `mergeable` 结论会直接返回 `gate_verdict_stale`，把后面 pending 分支整个跳过——
+      「Verifier 评审通过 → 又推了修复提交 → Verifier 从此失联」这条最常态的返修路径
+      上，新 head 的降级窗口永远走不到。改为只记 `staleMergeable` 继续扫，无 pending
+      时才以该原因拒绝（`TestMison39DowngradeReachableAfterStaleMergeable`）。
+    - **换绑 Verifier 不撤销旧授权**：幂等重放只比 head，结论回写只核请求行里的
+      `verifier_agent_id`，降级也只核 pending 行——人把 `project.verifier_agent_id`
+      换掉（或清空）后，被撤的 agent 仍能凭旧行交 `mergeable` 满足门，或让旧 pending
+      替新配置降级。现按项目现行配置复核三处：重放不复用换绑行（旧行置 stale、开新行
+      重新计时）、迟到结论 403 `gate_verifier_rebounded`、旧 pending 不得作降级依据
+      （`TestMison39VerifierReboundInvalidates` 三个子用例）。
+    - **`unknown` 被幂等重放固化**：托管侧一次抖动（超时 / 导出失败 / 清单截断）落
+      `unknown` 后，同 head 重复登记直接回放旧行、不重算，该 PR 就被永久钉在 critical，
+      Verifier 收到一批本不需要的评审请求。重放分支上若仍是 `unknown` 则重算快照，
+      取不到清单依旧落 `unknown`，fail closed 方向不变（`TestMison39UnknownReplayRecomputesClass`）。
+    - `gate_class` 的分级来源接口在 CHANGELOG 首条仍写成 `vcs.DiffProvider`，与交付的
+      `vcs.ChangeFilesProvider` 不符，按实际口径改正，避免发版说明残留旧名。
+    - PR 留痕投递的结算语句带 `state='inflight'` 条件，此前不核影响行数：发送期间行被
+      超时回收重投时会静默掩盖竞态。现按 outbox 的「至少一次」口径显式记日志，
+      不重复发送也不假装从未发生。
+  - 返修四轮（异构 Verifier 在 Oh-My-Pi + DeepSeek 上跑通后的独立结论：无 P0/P1，
+    两条 P2 + 三条 P3，逐条修住后才合并）：
+    - **分级清单盲信 `Complete` 是 fail open**（P2-A）：托管侧返回 200 而清单为空
+      （字段改名、版本差异、未认证返回空对象）时 `Complete=true, Paths=[]` 会直接判
+      `standard`，实现 agent 既不需要 Verifier、也不需要降级留痕即可自合并；Gitee
+      适配器的完成判定是 `短页 || 读够 total_count`，`total_count=350` 而第一页只回
+      20 条时同样被宣布「读完」。现改为：清单为空即 `unknown`（note `empty_changefiles`），
+      Gitee 以 `total_count` 为权威口径、只在它缺失时退化用短页启发式
+      （`TestMison39EmptyChangeFilesFailClosed`、`TestGiteeMergeRequestChangeFiles`）。
+    - **关键路径目录没覆盖信任根的实现面**（P2-B）：`gate.trust_config` 的授权判定
+      实际落在 `internal/service/config.go`、`internal/service/workspace.go`、
+      `internal/handler/preview.go`、`internal/handler/resources.go`、
+      `internal/handler/routes.go`、`internal/handler/daemonws.go`、
+      `internal/service/issue_context.go`，这些路径原先全在目录外——新挂一条 agent
+      可写 `agent.harness` / `project.verifier_agent_id` 的路由能被判 `standard` 自合并，
+      ADR-019 决策 2 的「异构」就成了实现方自己签发的东西。除点名补齐外，另加一条
+      会自我变红的守卫：`internal/` 下凡引用 `VerbGate*` 的非测试文件必须被判 critical
+      （`TestCatalogCoversNamedTrustRootFiles`、`TestCatalogCoversTrustRoots`、
+      `TestMison39TrustRootFilesClassifyCritical`）。
+    - **换绑撤销不覆盖已记录的 `mergeable` 结论**（P3-B）：三处守卫都在，但合并门命中
+      `mergeable` 时不核项目现行配置，「旧 Verifier 交结论 → 人换绑 → 同 head 合并成功」
+      仍放行。现 `mergeable` 分支同样核现行配置，不一致即 409 `gate_verifier_rebounded`，
+      按新 Verifier 重开请求后合并恢复可用（`TestMison39VerifierReboundInvalidates`
+      新增子用例）。
+    - **唯一约束冲突后的竞态分支不可达**（P3-A）：`CreateGateRequest` 撞
+      `gate_request_pending_once` 后在同事务里再查 pending，PostgreSQL 语句报错即进
+      aborted，只能拿到 `25P02`——那段「回放既有 pending」是死代码。改为如实返回
+      409 并在注释里写明并发窗口由调用方重放（重放会走前面的幂等分支），不再留
+      一条永远执行不到的查询。
+    - **`POST /runs/{id}/pr` 响应里的 `gate_class` 与库内不一致**（P3-C）：首次登记
+      响应直接缺 `gate_class`，head 更新响应给的是旧分级，而 `unknown` 重放分支却回写
+      了内存结构。三条路径统一走 `applyGateSnapshot`，实现方从登记响应就能读到自己的
+      判定级别（`TestMison39RegisterResponseCarriesGateClass`）。
+
+
 - **M3 exit 联合验收与 P1b 文档收口**（MISON-37，M3 / SPEC-P1-01 §7）：
   - 全链路联合 e2e（`internal/handler/mison37_m3exit_pg_test.go`，PG17，全部 fake/httptest、
     无真实外部凭据）：飞书群 @机器人消息（假长连接出口形状）→ 未绑定挂起 → 认领闭环 →

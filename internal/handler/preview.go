@@ -60,6 +60,9 @@ func (h *Handler) registerCollab(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/v1/prs/{id}/diff", guard(authz.VerbRead, "pr", h.prDiff))
 	// 最小配置面（Web 派 run 需要 agent/runtime 可见性）。
 	mux.HandleFunc("POST /api/v1/agents", guard(authz.VerbCreate, "agent", h.createAgent))
+	// MISON-39 返修：harness 配置面（验收门异构判定的信任根，"" =清除）。按
+	// gate.trust_config 收紧——仅 workspace owner/admin 的真人可写，agent token 403。
+	mux.HandleFunc("PATCH /api/v1/agents/{id}", guard(authz.VerbGateTrust, "agent", h.updateAgentHarness))
 	mux.HandleFunc("GET /api/v1/agents", guard(authz.VerbRead, "agent", h.listAgents))
 	mux.HandleFunc("GET /api/v1/runtimes", guard(authz.VerbRead, "runtime", h.listRuntimes))
 }
@@ -75,23 +78,48 @@ func (h *Handler) verifyRepo(w http.ResponseWriter, r *http.Request, _ context.C
 
 func (h *Handler) createAgent(w http.ResponseWriter, r *http.Request, _ context.Context, p *identity.Principal) {
 	var req struct {
-		Name         string `json:"name"`
-		Model        string `json:"model"`
-		Instructions string `json:"instructions"`
-		Visibility   string `json:"visibility"`
+		Name         string  `json:"name"`
+		Model        string  `json:"model"`
+		Instructions string  `json:"instructions"`
+		Visibility   string  `json:"visibility"`
+		Harness      *string `json:"harness"` // MISON-39：验收门异构判定依据，建后可经 PATCH 改
 	}
 	if !h.decode(w, r, &req) {
 		return
 	}
 	a, err := h.domain.CreateAgent(r.Context(), p.Subject(), service.CreateAgentInput{
 		Name: req.Name, Model: req.Model, Instructions: req.Instructions, Visibility: req.Visibility,
+		Harness: dereq(req.Harness),
 	})
 	if err != nil {
 		h.mapDomainError(r.Context(), w, err)
 		return
 	}
 	httpx.WriteJSON(w, http.StatusCreated, map[string]any{
-		"id": a.ID, "name": a.Name, "visibility": a.Visibility,
+		"id": a.ID, "name": a.Name, "visibility": a.Visibility, "harness": nz(a.Harness),
+	})
+}
+
+// updateAgentHarness PATCH /api/v1/agents/{id} {"harness":"codex"}（空串=清除）。
+// MISON-39 返修：harness 是 Verifier 资格数据，只有本空间配置者能改。
+func (h *Handler) updateAgentHarness(w http.ResponseWriter, r *http.Request, _ context.Context, p *identity.Principal) {
+	var req struct {
+		Harness *string `json:"harness"`
+	}
+	if !h.decode(w, r, &req) {
+		return
+	}
+	if req.Harness == nil {
+		httpx.WriteError(w, http.StatusBadRequest, httpx.CodeInvalidRequest, "harness 必填（空串=清除）", nil)
+		return
+	}
+	a, err := h.domain.SetAgentHarness(r.Context(), p.Subject(), r.PathValue("id"), *req.Harness)
+	if err != nil {
+		h.mapDomainError(r.Context(), w, err)
+		return
+	}
+	httpx.WriteJSON(w, http.StatusOK, map[string]any{
+		"id": a.ID, "name": a.Name, "harness": nz(a.Harness),
 	})
 }
 

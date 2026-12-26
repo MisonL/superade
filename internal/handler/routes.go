@@ -119,6 +119,8 @@ func (h *Handler) Register(mux *http.ServeMux) {
 	h.registerFeishuIn(mux)
 	// MISON-36：飞书出站（test-message / notifications channels；内部自守卫 domain nil）。
 	h.registerFeishuOut(mux)
+	// MISON-39：验收门分级（/prs/{id}/gate* 与 /gate/requests/{id}/verdict；内部自守卫 domain nil）。
+	h.registerGate(mux)
 }
 
 func (h *Handler) rate(next http.HandlerFunc) http.HandlerFunc {

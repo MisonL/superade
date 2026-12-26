@@ -60,6 +60,8 @@ const (
 	MarkerInquire         = "inquire"        // agent 发起待确认问题
 	MarkerAnswered        = "answered"       // 人答复待确认问题
 	MarkerRework          = "rework"         // 返工要求落进上下文（reason_code）
+	MarkerGate            = "gate_review"    // 第二路评审请求/结论（ADR-019）
+	MarkerGateDowngrade   = "gate_downgrade" // 验收门降级合并（超窗未评审，含返工单）
 )
 
 // ReplayUsage 是一条用量上报的逐段值。
@@ -496,6 +498,13 @@ func auditItem(ev sqlc.Event) (ReplayItem, *attemptBoundary) {
 		it.Marker = MarkerCostCheck
 		it.ReasonCode = reason
 		it.Text = "成本核验落账"
+	case auditGateRequested, auditGateVerdict:
+		it.Marker = MarkerGate
+		it.Text = auditGateLabel(ev.Verb)
+	case auditGateDowngrade:
+		// 降级必须在时间线上单独可见（ADR-019 决策 3："降级不留静默"）。
+		it.Marker = MarkerGateDowngrade
+		it.Text = "验收门降级合并：Verifier 超时未结论，已自动开返工单"
 	default:
 		if strings.HasPrefix(ev.Verb, "pr.") {
 			it.Marker = MarkerPR
@@ -503,6 +512,18 @@ func auditItem(ev sqlc.Event) (ReplayItem, *attemptBoundary) {
 		}
 	}
 	return it, nil
+}
+
+// auditGateLabel 把 gate 审计 verb 翻成回放节点短语（payload 由本服务自产）。
+func auditGateLabel(verb string) string {
+	switch verb {
+	case auditGateRequested:
+		return "发起第二路评审请求"
+	case auditGateVerdict:
+		return "第二路评审结论已回流"
+	default:
+		return verb
+	}
 }
 
 // transcriptItem 把一条 run_event 映射成时间线节点：usage 结构化、live_note 标 steer、

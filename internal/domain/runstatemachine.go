@@ -63,7 +63,8 @@ func Occupied(state string) bool {
 }
 
 // UserOnly 报告该迁移是否只允许人类 actor（SPEC-P1-03 §1 端点级鉴权）。
-// 从 review 出去的每一条边（approve->merged、reject->queued）都必须由 user 触发。
+// review -> queued（打回返工）必须 user；review -> merged 在 ADR-019 分级验收门下
+// 放行实现 agent（见 Guard 的 GateSatisfied），其余进 merged 的口子不放开。
 func UserOnly(from, to string) bool {
 	if from == RunReview {
 		return true
@@ -93,6 +94,14 @@ type GuardInput struct {
 	Retryable   bool
 	HasEvidence bool
 	HasLease    bool
+	// GateSatisfied = ADR-019 验收门已满足（常规路径证据齐备自合；关键路径 Verifier
+	// 「可合并」结论，或 60 分钟降级留痕完成）。仅影响 agent 的 review->merged；
+	// 由 service 侧计算后传入（Guard 保持纯函数，不查库）。
+	GateSatisfied bool
+	// GateRejectAuthorized = 本次 review->queued 由第二路评审阻断结论（修后可合并 /
+	// 不可合并）触发的服务端自动返修派发（MISON-39 返修）。仅 RecordGateVerdict 的
+	// 内部路径能置真（HTTP/daemon 请求体没有这个字段），agent 打回本身不放开。
+	GateRejectAuthorized bool
 }
 
 // GuardErr 是守卫不通过的原因。
@@ -112,8 +121,16 @@ func Guard(in GuardInput) error {
 			Msg: in.From + " -> " + in.To + " 不是合法迁移"}
 	}
 	if UserOnly(in.From, in.To) && in.ActorType != ActorUser {
-		return &GuardErr{Code: "actor_not_allowed",
-			Msg: "只有 user 可以推进 review 之后的迁移"}
+		// ADR-019：两条受控例外——
+		//   review->merged：仅实现 agent 且验收门满足（GateSatisfied）；
+		//   review->queued：仅服务端在阻断结论后的自动返修派发（GateRejectAuthorized）。
+		// system actor 与其它 user-only 边不变。
+		agentMerge := in.To == RunMerged && in.ActorType == ActorAgent && in.GateSatisfied
+		gateReject := in.To == RunQueued && in.ActorType == ActorAgent && in.GateRejectAuthorized
+		if !agentMerge && !gateReject {
+			return &GuardErr{Code: "actor_not_allowed",
+				Msg: "只有 user 可以推进该迁移（agent 仅允许过门自合与验收门阻断打回）"}
+		}
 	}
 	if NeedsEvidence(in.To) && !in.HasEvidence {
 		// 形状缺失（没附证据）与附了但未通过可信核验是两个错误码：
