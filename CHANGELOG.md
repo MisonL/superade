@@ -50,6 +50,10 @@
     `cancel_ack` / `interrupt` / `interrupt_ack` / `truncated` 标记，超限分块节点带
     字节数与两个哈希；回放结果新增 `output_truncated` 让"本场有输出被截"在 run 页
     一眼可见，issue 页补「打断」按钮并把「取消」覆盖到 `interrupted`。
+  - 已知边界（登记 MISON-51，未在本条修复）：`cancelling` 的自动兜底仍走租约过期回收
+    （`RecoverExpiredLeases`），所以**租约已释放**的两类——"先打断（ack 已释放租约）再取消"、
+    "孤儿 run 被人工取消"——若那台 daemon 永不再回连，只能靠重连补投或人工
+    `POST /runs/{id}/transitions` 收口，没有与租约无关的 ack 超时 sweep。
   - 测试：`internal/daemon/protocol/chunk_test.go`（分块有界性/封套核验/哈希口径）、
     `internal/harness/reap_unix_test.go`（真进程树的 SIGINT→SIGTERM→SIGKILL 升级与
     tree_gone 判定）、`internal/service/mison41_runcontrol_pg_test.go`（下发/回执/竞态/
