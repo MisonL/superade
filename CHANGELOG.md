@@ -160,6 +160,32 @@
     边界、迁移编号表更新；`docs/observability.md` 补两指标目录、Gitee 回读失败告警与
     飞书断线（5.6）/推送失败定位（5.7）runbook。
 
+### Changed
+
+- **依赖基线收口**（MISON-42，M3.1-D）：清掉自 12-23 挂着的 5 条 dependabot PR，逐条读上游
+  changelog 与破坏性变更后合入，依赖线上不再有长期 open 的升级 PR；升级带来的安全修复单列在下面的
+  `### Security` 段。
+  - `github.com/jackc/pgx/v5` 5.7.6 → 5.13.0。行为变更已核：5.9.0 起要求 Go 1.25+（本仓
+    `go 1.27.3`）；5.11.0 把 URI 与 keyword-value 连接串解析重写为对齐 libpq（`+` 不再解成
+    空格、百分号编码非法即报错、裸 IPv6 需方括号、重复参数取最后一次等），本仓自带配置与测试
+    用例是 `postgres://user[:pw]@host:port/db?sslmode=...` 的简单形态、未踩到这些边界，但
+    生产 DSN 由部署方经 `SUPERADE_DATABASE_URL` 提供（`internal/config/config.go:35`），
+    外部连接串的边界行为以 pgx 5.11.0 release note 为准；5.11.0 的 `Rows` 新增 `TypeMap`、
+    5.12.0 的 `BatchResults` 新增 `Tx` 只影响自定义实现（本仓只消费这两个接口）；`date`
+    开始拒绝非法日期、`timestamptz` 文本扫描改回本地时区（影响 JSON 里的时区呈现）。其余
+    行为差异见 [pgx CHANGELOG](https://github.com/jackc/pgx/blob/v5.13.0/CHANGELOG.md)。
+  - `github.com/golang-jwt/jwt/v5` 5.2.1 → 5.4.0。5.4.0 的三项校验收紧（段内含 CR/LF 判畸形、
+    `MapClaims` 的 `exp=0` 视为过期、非法 `aud` 报 `ErrInvalidType`）不触及
+    `internal/identity/tokens.go` 的 HS256 + `WithIssuer` + `WithExpirationRequired` 签发与
+    校验路径（全仓不使用 `MapClaims`）。
+  - CI 与发布工作流：`actions/checkout` v4 → v7、`actions/setup-go` v5 → v7、
+    `softprops/action-gh-release` v2 → v3（三者都跑在 Node 24 运行时，hosted runner 下限
+    v2.327.1，`ubuntu-latest` 满足）。checkout v6 起 `persist-credentials` 不再写仓库本地
+    git config、改存 `$RUNNER_TEMP` 下独立文件，本仓工作流没有需要认证 git 的 step；
+    v7 拦的是 `pull_request_target` / `workflow_run` 检出 fork PR，本仓触发器用不到这条路径。
+    发版链路里 `softprops/action-gh-release@v3` 的首次真实执行发生在下一个 `v*` tag push
+    （MISON-44 v0.2.0），失败按 revert 回 v2 重打 tag 处理。
+
 ### Fixed
 
 - **ci_mode=ci 的 daemon run.done 无法进 Review**（MISON-37 联合验收发现）：`RunDone`
@@ -524,6 +550,28 @@
 - daemon OS 级最小隔离（`internal/daemon/isolation`）：每 run 0700 独立工作目录
   （workspace 分区、symlink 逸出拒绝）、环境变量白名单洗除、进程内 CONNECT 出网
   allowlist 代理（默认拒绝）、root 下按 uid 降权（非 root 如实跳过并上报生效机制）。
+
+### Security
+
+- **pgx v5 5.7.6 → 5.13.0**（MISON-42 / dependabot #6）：本次升级覆盖对 5.7.6 生效的 5 条公告。
+  - GHSA-xgrm-4fwx-7qm8 / CVE-2026-33815（critical，CVSS 9.8，`< 5.9.0`）：内存安全缺陷。
+  - GHSA-9jj7-4m8r-rfcm / CVE-2026-33816（critical，CVSS 9.8，`< 5.9.0`）：内存安全缺陷。
+  - GHSA-j88v-2chj-qfwx / CVE-2026-41889（low/medium，`< 5.9.2`）：dollar-quoted 字面量导致的
+    占位符混淆 SQL 注入（需非默认 simple 协议 + 攻击可控的占位符值）。
+  - GHSA-j38q-h3ph-jjpq（high，`>= 5.0.0, < 5.12.0`）：simple 协议 batch 里队列查询以 `--`
+    注释结尾时的 SQL 注入。
+  - GHSA-w9rp-vfrh-q8vv（low，`<= 5.12.0`）：畸形 DataRow（值少于 RowDescription 声明）让
+    `Rows.Values` 越界 panic。
+  - 说明：GHSA-95fj-3fxw-g62g（`require_auth` / `channel_binding` 绕过，high）区间是
+    `>= 5.9.0, < 5.12.0`，5.7.6 从未受影响，只是升级跨过的版本区间里顺带包含这个修复。
+  - 仍未修：GHSA-w722-7wvf-5whx（high，`sslmode=verify-ca` 未配根证书时接受任意公信 CA 证书）
+    等 4 条公告要 5.14.0 / 5.14.1 才修，5.13.0 仍在范围内，跟进见 MISON-53。
+  - 出处：GHSA-j38q-h3ph-jjpq、GHSA-95fj-3fxw-g62g、GHSA-w9rp-vfrh-q8vv 是 pgx 的仓库级公告
+    （`https://github.com/jackc/pgx/security/advisories/<id>`），GitHub 全局公告库查不到，
+    别按 404 判成编号不存在。
+- **golang-jwt/v5 5.2.1 → 5.4.0**（MISON-42 / dependabot #8）：GHSA-mh63-6h87-95cp
+  （high，CVSS 7.5，`>= 5.0.0-rc.1, < 5.2.2`，5.2.2 修复）：header 解析阶段内存放大 DoS。
+  升级前 main 停在 5.2.1，即在该公告的受影响区间内。
 
 ## [0.1.0] - 2026-12-24
 
