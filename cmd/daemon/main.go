@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"flag"
+	"fmt"
 	"log"
 	"os"
 	"os/signal"
@@ -42,6 +43,12 @@ func main() {
 		envAllow = flag.String("env-allow", envOr("SUPERADE_ENV_ALLOW", ""),
 			"逗号分隔允许透传给 harness 的环境变量名（空 = 最小集 PATH/HOME/LANG/TZ...）")
 		runUID = flag.Uint("run-uid", 0, "非 0 且本进程为 root 时，子进程以该 uid 降权运行")
+
+		// MISON-40 工作副本回收参数。
+		gcInterval = flag.Duration("gc-interval", durationOr("SUPERADE_GC_INTERVAL", 30*time.Minute),
+			"工作副本孤儿巡检间隔（<0 关闭巡检；run 终态即时回收仍生效）")
+		gcRetention = flag.Duration("gc-retention", durationOr("SUPERADE_GC_RETENTION", 24*time.Hour),
+			"孤儿工作副本保留窗口（超过才收；<=0 租约过期即收）")
 	)
 	flag.Parse()
 	if *token == "" {
@@ -63,6 +70,7 @@ func main() {
 		Workdir: *workdir, RepoURL: *repoURL, Branch: *branch, TestCmd: *testCmd,
 		IdleTimeout: *idle, WallTimeout: *wall, Log: log.Default(),
 		EgressAllow: splitList(*egress), EnvAllow: splitList(*envAllow), RunUID: runUIDP,
+		GCInterval: *gcInterval, GCRetention: *gcRetention,
 	})
 	if err != nil {
 		log.Fatalf("daemon: %v", err)
@@ -82,6 +90,21 @@ func envOr(key, def string) string {
 		return v
 	}
 	return def
+}
+
+// durationOr 读时长型环境变量（MISON-40：SUPERADE_GC_INTERVAL / SUPERADE_GC_RETENTION）；
+// 非法值回退默认并打到 stderr，不静默吞。
+func durationOr(key string, def time.Duration) time.Duration {
+	v := os.Getenv(key)
+	if v == "" {
+		return def
+	}
+	d, err := time.ParseDuration(v)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "daemon: 环境变量 %s=%q 不是合法时长（%v），用默认 %s\n", key, v, err, def)
+		return def
+	}
+	return d
 }
 
 // splitList 解析逗号分隔清单（去空白、忽略空项）。

@@ -8,6 +8,40 @@
 
 ### Added
 
+- **run 工作副本回收（daemon GC）**（MISON-40，M3.1-B / ADR-010 §1「隔离工作副本，结束回收（并入
+  daemon GC）」）：补齐 P1 遗留的"结束回收"缺口，杜绝任务目录与 worktree 注册无限堆积。
+  - 归属清单：daemon 建 run 工作副本时在同级写 `.superade-workcopy.json` 旁车清单
+    （run 标识、workspace、kind=worktree/clone/plain、主仓路径、临时分支、活跃租约），
+    回收只认带清单的目录；无清单目录一律保留并计入 `kept_unmarked`——绝不递归删除不属于自己的路径。
+  - 终态即回收：`run.done` / `run.failed` 被服务端确认（ack）后回收 worktree 注册（
+    `git worktree remove --force` → 失败退回删目录 + `git worktree prune`，不留悬挂注册）、
+    临时分支 `superade/run/<runID>`（摘注册之后才删，避免 git 拒绝占用分支）、目录与清单；
+    证据链（转录/用量/head_sha/测试退出码）此前已入服务端库，口径 = 证据仍在、工作副本可删。
+    `run.done` 被拒（证据门未过 → 落 blocked）或投递失败时保留现场——blocked 续跑复用同一
+    副本（MISON-11「blocked 保留 active」），长期没人续跑由 GC 保留窗口收掉
+    （mison37 联合验收里现成钉了这条反向口径）。
+  - 工作副本形态对齐 ADR-010 §1：本机仓从 `git worktree add --detach` 改为
+    `-B superade/run/<runID>`（分支带 run 标识，与服务端 `workspace_unit` 记录一致）；
+    崩溃/打回留下的半成品（kind=plain）由同 run 下次认领清掉重建；
+    已有目录无清单/清单属于别的 run 时拒绝复用覆盖（可见失败，不碰别人的目录）。
+  - 孤儿巡检：daemon 启动即跑一轮 GC、之后每 `--gc-interval`（默认 30m，env
+    `SUPERADE_GC_INTERVAL`）巡检；占用中的 run 保留并续租（`lease_until`），租约过期且超过保留
+    窗口（`--gc-retention` 默认 24h，env `SUPERADE_GC_RETENTION`，按清单创建时间与目录 mtime
+    较大者起算）的孤儿才被回收；窗口内保留现场（blocked 续跑复用同一副本、人工排障）。
+  - 默认工作目录根从"每次进程随机 MkdirTemp"改为固定 `<TMPDIR>/superade-daemon`——
+    否则崩溃残留下次启动换了根就永远收不到（桌面端 embedded daemon 同样受益）。
+  - 运维口子：`superade daemon gc --workdir <root>` 手动巡检，缺省 dry-run 只列动作清单
+    （`--apply` 才真删）、`--retention` 调窗口；根校验拒绝空值、文件系统根、用户主目录、
+    根本身是 git 检出（仓库根），symlink 目标不跟随、越界路径直接拒绝；每轮删除条数/保留原因/
+    失败逐条进 daemon 日志（`daemon: gc 巡检 …`），部分失败以 `gc_partial_failure` 非 0 退出，
+    不静默吞。
+  - 测试：`internal/daemon/gc/gc_test.go`（worktree+分支+注册表全链路回收、dry-run 只列不动、
+    悬挂注册 prune、租约/保留窗口/占用保护、无清单与 symlink/越界负向、主目录/仓库根拒绝）；
+    `internal/daemon/workcopy_test.go`（清单归属与复用/半成品重建、崩溃孤儿下一轮收掉、
+    占用中绝不删）；`cmd/cli/daemon_gc_test.go`（CLI 契约：默认 dry-run、--apply、缺参/危险根）；
+    `internal/handler/daemonws_pg_test.go` 增终态回收断言（真 daemon 端到端：run 进 review 后
+    目录消失、`git worktree list` 只剩主检出、`superade/run/*` 分支与清单清零）。
+
 - **验收门分级：ADR-019 从文档落成产品机制**（MISON-39，M3.1-A / ADR-019、ADR-010 §4 同步）：
   - 关键路径判定目录（`internal/domain/acceptance.go`，表驱动单测）：认证授权多租户、
     迁移 DDL、run 状态机与验收 gate、外部入站验签、发版五类，按 PR 变更文件路径小写

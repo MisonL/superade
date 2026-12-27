@@ -121,15 +121,22 @@ func within(root, target string) bool {
 	return err == nil && t != ".." && !strings.HasPrefix(t, ".."+string(filepath.Separator))
 }
 
+// CloseProxy 只关出网代理、保留单元目录（幂等）。MISON-40 起目录回收按终态/保留窗口
+// 口径由 daemon GC 负责（gc 包），代理关闭与目录删除解耦：runLoop 任何退出路径都要关代理，
+// 但目录在非终态退出时要保留现场。
+func (u *Unit) CloseProxy() {
+	if u != nil && u.proxy != nil {
+		u.proxy.Close()
+	}
+}
+
 // Recycle 删除单元目录并关代理（幂等）。工作产物必须在回收前完成 push——
 // 回收即销毁，对齐"每 run 独立工作副本 + 回收"的生命周期。
 func (u *Unit) Recycle() error {
 	if u == nil {
 		return nil
 	}
-	if u.proxy != nil {
-		u.proxy.Close()
-	}
+	u.CloseProxy()
 	return os.RemoveAll(u.Dir)
 }
 

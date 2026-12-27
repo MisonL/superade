@@ -1,0 +1,622 @@
+package gc
+
+import (
+	"context"
+	"encoding/json"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+// MISON-40 验收（负向 + 正向）：只回收根下带归属清单的工作副本；dry-run 只列清单；
+// 拒绝越界根（空值/文件系统根/主目录/仓库根）；worktree 摘注册 → 删分支 → 删目录 → 清清单
+// 的顺序正确，注册表干净；租约/保留窗口/占用中不动；孤儿（含只残留清单）下一轮收掉。
+
+func gitCmd(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+	cmd.Env = append(os.Environ(),
+		"GIT_AUTHOR_NAME=test", "GIT_AUTHOR_EMAIL=test@example.invalid",
+		"GIT_COMMITTER_NAME=test", "GIT_COMMITTER_EMAIL=test@example.invalid")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %v: %v: %s", args, err, out)
+	}
+	return strings.TrimSpace(string(out))
+}
+
+func newRepo(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	gitCmd(t, dir, "init", "-q")
+	if err := os.WriteFile(filepath.Join(dir, "README.md"), []byte("demo\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitCmd(t, dir, "add", ".")
+	gitCmd(t, dir, "commit", "-q", "-m", "init")
+	return dir
+}
+
+// worktreeList 返回仓库注册的 worktree 路径列表（不含主检出）。
+func worktreeList(t *testing.T, repo string) []string {
+	t.Helper()
+	out := gitCmd(t, repo, "worktree", "list", "--porcelain")
+	var paths []string
+	for _, line := range strings.Split(out, "\n") {
+		if p, ok := strings.CutPrefix(line, "worktree "); ok {
+			p = strings.TrimSpace(p)
+			if real, err := filepath.EvalSymlinks(p); err == nil {
+				p = real
+			}
+			paths = append(paths, p)
+		}
+	}
+	return paths
+}
+
+func branchExists(t *testing.T, repo, branch string) bool {
+	t.Helper()
+	cmd := exec.Command("git", "-C", repo, "rev-parse", "--verify", "--quiet", "refs/heads/"+branch)
+	return cmd.Run() == nil
+}
+
+// makeWorkcopy 按 daemon 的方式造一个 run 工作副本：清单 + git worktree add -B superade/run/<runID>。
+func makeWorkcopy(t *testing.T, root, repo, runID string) (dir string) {
+	t.Helper()
+	dir = filepath.Join(root, runID)
+	branch := RunBranch(runID)
+	gitCmd(t, repo, "worktree", "add", "-B", branch, dir, "HEAD")
+	if err := WriteManifest(dir, Manifest{
+		RunID: runID, Kind: KindWorktree, RepoDir: repo, Branch: branch, CreatedAt: time.Now().UTC().Add(-2 * DefaultRetention),
+	}); err != nil {
+		t.Fatalf("write manifest: %v", err)
+	}
+	// 把目录 mtime 也做旧，模拟「久未活动」的孤儿（Retention 按 max(CreatedAt, mtime) 算）。
+	old := time.Now().Add(-2 * DefaultRetention)
+	if err := os.Chtimes(dir, old, old); err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
+func TestPassReclaimsWorktreeAndBranch(t *testing.T) {
+	root := t.TempDir()
+	repo := newRepo(t)
+	runID := "01RUNRECLAIM0000000000000A"
+	dir := makeWorkcopy(t, root, repo, runID)
+	if len(worktreeList(t, repo)) != 2 {
+		t.Fatalf("前置：应有主检出 + 1 个 worktree，实际 %v", worktreeList(t, repo))
+	}
+
+	rep, err := Pass(Options{Ctx: context.Background(), Root: root, Now: time.Now, Retention: DefaultRetention})
+	if err != nil {
+		t.Fatalf("Pass: %v", err)
+	}
+	if rep.Reclaimed != 1 || rep.Worktrees != 1 || rep.Branches != 1 || rep.Failed != 0 {
+		t.Fatalf("report = %+v", rep)
+	}
+	if _, err := os.Lstat(dir); !os.IsNotExist(err) {
+		t.Fatalf("worktree 目录应被回收: %v", err)
+	}
+	if _, err := os.Lstat(ManifestPath(dir)); !os.IsNotExist(err) {
+		t.Fatalf("清单应被清掉: %v", err)
+	}
+	if branchExists(t, repo, RunBranch(runID)) {
+		t.Fatalf("临时分支 %s 应被删除", RunBranch(runID))
+	}
+	if got := worktreeList(t, repo); len(got) != 1 {
+		t.Fatalf("worktree 注册表应干净，实际 %v", got)
+	}
+}
+
+func TestDryRunListsWithoutTouching(t *testing.T) {
+	root := t.TempDir()
+	repo := newRepo(t)
+	runID := "01RUNRECLAIM0000000000000B"
+	dir := makeWorkcopy(t, root, repo, runID)
+
+	rep, err := Pass(Options{Root: root, Now: time.Now, Retention: DefaultRetention, DryRun: true})
+	if err != nil {
+		t.Fatalf("Pass: %v", err)
+	}
+	if rep.Reclaimed != 1 || rep.DryRun != true {
+		t.Fatalf("dry-run 应报计划 1 条: %+v", rep)
+	}
+	if len(rep.Actions) != 1 || rep.Actions[0].Decision != "reclaim" {
+		t.Fatalf("actions = %+v", rep.Actions)
+	}
+	steps := strings.Join(rep.Actions[0].Steps, " | ")
+	if !strings.Contains(steps, "would worktree-remove") || !strings.Contains(steps, "would branch-delete") {
+		t.Fatalf("dry-run 计划应列出摘 worktree 与删分支: %s", steps)
+	}
+	if _, err := os.Lstat(dir); err != nil {
+		t.Fatalf("dry-run 不应删除目录: %v", err)
+	}
+	if !branchExists(t, repo, RunBranch(runID)) {
+		t.Fatal("dry-run 不应删除分支")
+	}
+	if _, err := os.Lstat(ManifestPath(dir)); err != nil {
+		t.Fatalf("dry-run 不应删除清单: %v", err)
+	}
+}
+
+func TestKeepsUnmarkedSymlinkInvalidAndYoung(t *testing.T) {
+	root := t.TempDir()
+	// 1) 无清单目录：不删
+	unmarked := filepath.Join(root, "not-ours")
+	if err := os.MkdirAll(unmarked, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(unmarked, "keep.txt"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// 2) 无效清单（损坏 JSON）
+	invalid := filepath.Join(root, "brokenrun")
+	if err := os.MkdirAll(invalid, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(ManifestPath(invalid), []byte("{not json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// 3) 清单 run_id 与目录名不一致
+	mismatch := filepath.Join(root, "mismatchrun")
+	if err := os.MkdirAll(mismatch, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteManifest(mismatch, Manifest{RunID: "otherrun", Kind: KindPlain}); err != nil {
+		t.Fatal(err)
+	}
+	// 4) 保留窗口内的年轻副本：不动
+	young := filepath.Join(root, "youngrun")
+	if err := os.MkdirAll(young, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteManifest(young, Manifest{RunID: "youngrun", Kind: KindPlain}); err != nil {
+		t.Fatal(err)
+	}
+	// 5) symlink 候选：不跟随
+	outside := t.TempDir()
+	if err := os.WriteFile(filepath.Join(outside, "precious.txt"), []byte("v"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(root, "linkrun")
+	if err := os.Symlink(outside, link); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(ManifestPath(link), []byte(`{"schema":1,"created_by":"superade-daemon","run_id":"linkrun","kind":"plain","created_at":"2000-01-01T00:00:00Z"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	rep, err := Pass(Options{Root: root, Now: time.Now, Retention: DefaultRetention})
+	if err != nil {
+		t.Fatalf("Pass: %v", err)
+	}
+	if rep.Failed != 0 || rep.Reclaimed != 0 {
+		t.Fatalf("应全部保留: %+v", rep)
+	}
+	if rep.KeptYoung != 1 {
+		t.Fatalf("年轻副本应计入 KeptYoung: %+v", rep)
+	}
+	if rep.KeptInvalid != 2 {
+		t.Fatalf("无效清单应计 2（损坏+run_id 不一致）: %+v", rep)
+	}
+	if rep.KeptUnmarked < 2 { // not-ours + linkrun
+		t.Fatalf("无清单/symlink 候选应计入 KeptUnmarked: %+v", rep)
+	}
+	if _, err := os.Stat(filepath.Join(unmarked, "keep.txt")); err != nil {
+		t.Fatal("无清单目录被动过")
+	}
+	if _, err := os.Stat(filepath.Join(outside, "precious.txt")); err != nil {
+		t.Fatal("symlink 指向的外部目录被动过")
+	}
+	for _, d := range []string{invalid, mismatch, young, link} {
+		if _, err := os.Lstat(d); err != nil {
+			t.Fatalf("%s 不应被删: %v", d, err)
+		}
+	}
+}
+
+func TestActiveAndLeaseAndRetentionGateReclaim(t *testing.T) {
+	root := t.TempDir()
+	now := time.Now()
+	// active：本进程占用 → 保留并续租
+	activeDir := filepath.Join(root, "activerun")
+	if err := os.MkdirAll(activeDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteManifest(activeDir, Manifest{RunID: "activerun", Kind: KindPlain, CreatedAt: now.Add(-30 * DefaultRetention)}); err != nil {
+		t.Fatal(err)
+	}
+	old := now.Add(-30 * DefaultRetention)
+	_ = os.Chtimes(activeDir, old, old)
+	// leased：租约未过期（另一活着的 daemon）→ 保留
+	leasedDir := filepath.Join(root, "leasedrun")
+	if err := os.MkdirAll(leasedDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteManifest(leasedDir, Manifest{RunID: "leasedrun", Kind: KindPlain, CreatedAt: old, LeaseUntil: now.Add(10 * time.Minute)}); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Chtimes(leasedDir, old, old)
+
+	rep, err := Pass(Options{
+		Root: root, Now: func() time.Time { return now }, Retention: DefaultRetention,
+		Active:             func(id string) bool { return id == "activerun" },
+		RefreshActiveLease: true, LeaseTTL: 5 * time.Minute,
+	})
+	if err != nil {
+		t.Fatalf("Pass: %v", err)
+	}
+	if rep.KeptActive != 1 || rep.KeptLeased != 1 || rep.Reclaimed != 0 || rep.Failed != 0 {
+		t.Fatalf("report = %+v", rep)
+	}
+	m, err := ReadManifest(activeDir)
+	if err != nil || m == nil {
+		t.Fatalf("active 清单应仍可读: %v", err)
+	}
+	if !m.LeaseUntil.After(now) || m.LeaseUntil.Sub(now) > 6*time.Minute {
+		t.Fatalf("active 应被续租 5 分钟，实际 lease=%v", m.LeaseUntil)
+	}
+	if _, err := os.Lstat(leasedDir); err != nil {
+		t.Fatal("租约未过期的副本不应被删")
+	}
+}
+
+func TestCrashedOrphanReclaimedAfterLeaseExpiry(t *testing.T) {
+	root := t.TempDir()
+	now := time.Now()
+	dir := filepath.Join(root, "crashedrun")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// 崩溃现场：租约过期、无占用回调、活动时间早于保留窗口。
+	if err := WriteManifest(dir, Manifest{
+		RunID: "crashedrun", Kind: KindPlain,
+		CreatedAt: now.Add(-2 * DefaultRetention), LeaseUntil: now.Add(-time.Minute),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	old := now.Add(-2 * DefaultRetention)
+	_ = os.Chtimes(dir, old, old)
+
+	rep, err := Pass(Options{Root: root, Now: func() time.Time { return now }, Retention: DefaultRetention})
+	if err != nil {
+		t.Fatalf("Pass: %v", err)
+	}
+	if rep.Reclaimed != 1 || rep.Dirs != 1 || rep.Failed != 0 {
+		t.Fatalf("孤儿应被回收: %+v", rep)
+	}
+	if _, err := os.Lstat(dir); !os.IsNotExist(err) {
+		t.Fatal("孤儿目录应被删除")
+	}
+}
+
+func TestManifestOnlyPrunesRegistration(t *testing.T) {
+	root := t.TempDir()
+	repo := newRepo(t)
+	runID := "01RUNORPHANREG00000000000C"
+	dir := makeWorkcopy(t, root, repo, runID)
+	// 模拟目录被外部删掉但注册还在（悬挂注册）。
+	if err := os.RemoveAll(dir); err != nil {
+		t.Fatal(err)
+	}
+	if got := worktreeList(t, repo); len(got) != 2 {
+		t.Fatalf("前置：注册应仍在，实际 %v", got)
+	}
+
+	rep, err := Pass(Options{Root: root, Now: time.Now, Retention: 0})
+	if err != nil {
+		t.Fatalf("Pass: %v", err)
+	}
+	if rep.Reclaimed != 1 || rep.Failed != 0 {
+		t.Fatalf("report = %+v", rep)
+	}
+	if got := worktreeList(t, repo); len(got) != 1 {
+		t.Fatalf("悬挂注册应被 prune 掉: %v", got)
+	}
+	if branchExists(t, repo, RunBranch(runID)) {
+		t.Fatal("残留的临时分支也应被删除")
+	}
+	if _, err := os.Lstat(ManifestPath(dir)); !os.IsNotExist(err) {
+		t.Fatalf("残留清单应被删除: %v", err)
+	}
+}
+
+func TestPassCleansStaleManifestOnly(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "ghostrun")
+	// 只有清单，目录从没建过（或已删）。
+	if err := os.WriteFile(ManifestPath(dir), []byte(`{"schema":1,"created_by":"superade-daemon","run_id":"ghostrun","kind":"plain","created_at":"2000-01-01T00:00:00Z"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rep, err := Pass(Options{Root: root, Now: time.Now, Retention: time.Nanosecond})
+	if err != nil {
+		t.Fatalf("Pass: %v", err)
+	}
+	if rep.Reclaimed != 1 || rep.Failed != 0 {
+		t.Fatalf("report = %+v", rep)
+	}
+	if _, err := os.Lstat(ManifestPath(dir)); !os.IsNotExist(err) {
+		t.Fatal("过期残留清单应被清掉")
+	}
+}
+
+func TestPartitionLayoutAndWorkspaceMismatch(t *testing.T) {
+	root := t.TempDir()
+	wsDir := filepath.Join(root, "wsA")
+	if err := os.MkdirAll(wsDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(wsDir, "partrun")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteManifest(dir, Manifest{RunID: "partrun", WorkspaceID: "wsA", Kind: KindPlain, CreatedAt: time.Now().Add(-time.Hour)}); err != nil {
+		t.Fatal(err)
+	}
+	bad := filepath.Join(wsDir, "badwsrun")
+	if err := os.MkdirAll(bad, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteManifest(bad, Manifest{RunID: "badwsrun", WorkspaceID: "wsB", Kind: KindPlain, CreatedAt: time.Now().Add(-time.Hour)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(dir, time.Now().Add(-time.Hour), time.Now().Add(-time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	rep, err := Pass(Options{Root: root, Now: time.Now, Retention: time.Minute})
+	if err != nil {
+		t.Fatalf("Pass: %v", err)
+	}
+	if rep.Reclaimed != 1 || rep.KeptInvalid != 1 {
+		t.Fatalf("分区布局应回收 1、workspace 不一致保留 1: %+v", rep)
+	}
+	if _, err := os.Lstat(dir); !os.IsNotExist(err) {
+		t.Fatal("分区内到期副本应被回收")
+	}
+	if _, err := os.Lstat(bad); err != nil {
+		t.Fatalf("workspace 不一致的副本不应被删: %v", err)
+	}
+}
+
+func TestValidateRootRejectsDangerousRoots(t *testing.T) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		t.Skip("无法取主目录")
+	}
+	repo := newRepo(t)
+	cases := []struct {
+		name string
+		root string
+	}{
+		{"empty", ""},
+		{"blank", "   "},
+		{"fs-root", string(filepath.Separator)},
+		{"home", home},
+		{"repo-checkout", repo},
+	}
+	for _, tc := range cases {
+		if _, err := Pass(Options{Root: tc.root}); err == nil {
+			t.Fatalf("%s: 根 %q 应被拒绝", tc.name, tc.root)
+		}
+	}
+	// 不存在的根 = 空报告，不报错（没有可回收的东西）。
+	rep, err := Pass(Options{Root: filepath.Join(t.TempDir(), "not-created-yet")})
+	if err != nil || rep.Scanned != 0 {
+		t.Fatalf("不存在的根应返回空报告: rep=%+v err=%v", rep, err)
+	}
+}
+
+func TestReleaseImmediateAndIdempotent(t *testing.T) {
+	root := t.TempDir()
+	repo := newRepo(t)
+	runID := "01RUNRELEASE0000000000000D"
+	dir := makeWorkcopy(t, root, repo, runID)
+
+	// 越界：根外路径拒绝。
+	outside := filepath.Join(t.TempDir(), "elsewhere")
+	if err := os.MkdirAll(outside, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Release(ReleaseOptions{Root: root, Dir: outside}); err == nil {
+		t.Fatal("根外路径应被拒绝")
+	}
+	// 无清单目录拒绝回收。
+	unmarked := filepath.Join(root, "unmarkeddir")
+	if err := os.MkdirAll(unmarked, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	act, err := Release(ReleaseOptions{Root: root, Dir: unmarked})
+	if err != nil || act.Decision != "keep_unmarked" {
+		t.Fatalf("无清单目录应拒绝回收: act=%+v err=%v", act, err)
+	}
+	if _, serr := os.Lstat(unmarked); serr != nil {
+		t.Fatal("无清单目录不应被删")
+	}
+
+	// 正常终态即时回收（不等保留窗口/租约）。
+	act, err = Release(ReleaseOptions{Root: root, Dir: dir})
+	if err != nil {
+		t.Fatalf("Release: %v", err)
+	}
+	if act.Decision != "reclaim" || act.Kind != KindWorktree {
+		t.Fatalf("act = %+v", act)
+	}
+	if _, serr := os.Lstat(dir); !os.IsNotExist(serr) {
+		t.Fatal("目录应被删除")
+	}
+	if branchExists(t, repo, RunBranch(runID)) {
+		t.Fatal("分支应被删除")
+	}
+	if got := worktreeList(t, repo); len(got) != 1 {
+		t.Fatalf("注册表应干净: %v", got)
+	}
+	// 第二次调用：幂等 noop。
+	act, err = Release(ReleaseOptions{Root: root, Dir: dir})
+	if err != nil || act.Decision != "noop" {
+		t.Fatalf("二次 Release 应幂等 noop: act=%+v err=%v", act, err)
+	}
+}
+
+func TestReleaseRefusesTargetOutsideRootAfterSymlink(t *testing.T) {
+	root := t.TempDir()
+	outside := t.TempDir()
+	if err := os.WriteFile(filepath.Join(outside, "keep.txt"), []byte("v"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// 根下同名路径是指向根外的 symlink，旁边放合法清单。
+	runID := "01RUNSYMLINK0000000000000E"
+	link := filepath.Join(root, runID)
+	if err := os.Symlink(outside, link); err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := json.Marshal(Manifest{Schema: manifestSchema, CreatedBy: createdBy, RunID: runID, Kind: KindPlain, CreatedAt: time.Now().Add(-time.Hour)})
+	if err := os.WriteFile(ManifestPath(link), raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Pass：symlink 候选不跟随。
+	rep, err := Pass(Options{Root: root, Now: time.Now, Retention: time.Nanosecond})
+	if err != nil {
+		t.Fatalf("Pass: %v", err)
+	}
+	if rep.Reclaimed != 0 {
+		t.Fatalf("symlink 候选不应被回收: %+v", rep)
+	}
+	// Release：目标必须解析后仍在根下；symlink 指向根外 → 直接拒绝（错误或 keep_unmarked 都算拒绝）。
+	act, err := Release(ReleaseOptions{Root: root, Dir: link})
+	if err == nil && act.Decision == "reclaim" {
+		t.Fatalf("symlink 目标不应被当作目录回收: act=%+v", act)
+	}
+	if _, serr := os.Stat(filepath.Join(outside, "keep.txt")); serr != nil {
+		t.Fatal("根外内容不应被动")
+	}
+}
+
+func TestPlainManifestStillReclaimsWorktreeViaGitFile(t *testing.T) {
+	// 崩溃窗口：worktree 建好了、清单升级写失败（kind 仍是 plain、无 repo_dir）。
+	// 回收必须能从目录自己的 .git 指针找到主仓，不留悬挂注册。
+	root := t.TempDir()
+	repo := newRepo(t)
+	runID := "01RUNGITFILE0000000000000F"
+	dir := filepath.Join(root, runID)
+	branch := RunBranch(runID)
+	gitCmd(t, repo, "worktree", "add", "-B", branch, dir, "HEAD")
+	if err := os.WriteFile(ManifestPath(dir), []byte(
+		`{"schema":1,"created_by":"superade-daemon","run_id":"`+runID+`","kind":"plain","created_at":"2000-01-01T00:00:00Z"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rep, err := Pass(Options{Root: root, Now: time.Now, Retention: time.Nanosecond})
+	if err != nil {
+		t.Fatalf("Pass: %v", err)
+	}
+	if rep.Reclaimed != 1 || rep.Worktrees != 1 || rep.Failed != 0 {
+		t.Fatalf("report = %+v", rep)
+	}
+	if got := worktreeList(t, repo); len(got) != 1 {
+		t.Fatalf("注册表应干净: %v", got)
+	}
+	// plain 清单没记分支，但 worktree 形态副本的分支名可由 run 标识推出（superade/run/<runID>），
+	// 不残留孤儿分支。
+	if branchExists(t, repo, branch) {
+		t.Fatalf("孤儿分支 %s 应被回收", branch)
+	}
+}
+
+func TestCloneAndPlainKindsReclaimed(t *testing.T) {
+	root := t.TempDir()
+	cloneDir := filepath.Join(root, "clonerun")
+	if err := os.MkdirAll(cloneDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cloneDir, "f.txt"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-2 * DefaultRetention)
+	_ = os.Chtimes(cloneDir, old, old)
+	if err := WriteManifest(cloneDir, Manifest{RunID: "clonerun", Kind: KindClone, CreatedAt: old}); err != nil {
+		t.Fatal(err)
+	}
+	rep, err := Pass(Options{Root: root, Now: time.Now, Retention: DefaultRetention})
+	if err != nil {
+		t.Fatalf("Pass: %v", err)
+	}
+	if rep.Reclaimed != 1 || rep.Dirs != 1 || rep.Failed != 0 {
+		t.Fatalf("clone 目录应被回收: %+v", rep)
+	}
+	if _, err := os.Lstat(cloneDir); !os.IsNotExist(err) {
+		t.Fatal("clone 目录应被删除")
+	}
+}
+
+func TestRunBranchNaming(t *testing.T) {
+	if got := RunBranch("abc123"); got != "superade/run/abc123" {
+		t.Fatalf("RunBranch = %q", got)
+	}
+	if validRunID("../escape") || validRunID("") || validRunID("a/b") || !validRunID("01ABC_def-9") {
+		t.Fatal("validRunID 判定不对")
+	}
+}
+
+func TestRemoveCreatedUnitBoundaries(t *testing.T) {
+	root := t.TempDir()
+	// 不存在的目录：幂等成功。
+	if err := RemoveCreatedUnit(root, "wsA", "notyet"); err != nil {
+		t.Fatalf("不存在的单元应幂等: %v", err)
+	}
+	// 非法键拒绝（防路径逃逸）。
+	if err := RemoveCreatedUnit(root, "../up", "run1"); err == nil {
+		t.Fatal("非法分区键应被拒绝")
+	}
+	if err := RemoveCreatedUnit(root, "wsA", "a/b"); err == nil {
+		t.Fatal("含分隔符的 run 标识应被拒绝")
+	}
+	// 真实目录 + 空分区：一并清掉（分区只在空时删）。
+	dir := filepath.Join(root, "wsA", "run1")
+	if err := os.MkdirAll(filepath.Join(dir, "x"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := RemoveCreatedUnit(root, "wsA", "run1"); err != nil {
+		t.Fatalf("RemoveCreatedUnit: %v", err)
+	}
+	if _, err := os.Lstat(dir); !os.IsNotExist(err) {
+		t.Fatal("单元目录应被删")
+	}
+	if _, err := os.Lstat(filepath.Join(root, "wsA")); !os.IsNotExist(err) {
+		t.Fatal("空分区目录应被删")
+	}
+	// symlink 只删链接本身，不跟随。
+	outside := t.TempDir()
+	if err := os.WriteFile(filepath.Join(outside, "keep.txt"), []byte("v"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(root, "wsB"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(root, "wsB", "run2")
+	if err := os.Symlink(outside, link); err != nil {
+		t.Fatal(err)
+	}
+	if err := RemoveCreatedUnit(root, "wsB", "run2"); err != nil {
+		t.Fatalf("RemoveCreatedUnit(symlink): %v", err)
+	}
+	if _, err := os.Lstat(link); !os.IsNotExist(err) {
+		t.Fatal("symlink 本身应被删")
+	}
+	if _, err := os.Stat(filepath.Join(outside, "keep.txt")); err != nil {
+		t.Fatal("symlink 指向的外部目录不应被动")
+	}
+	// 平铺布局（partition 为空）。
+	flat := filepath.Join(root, "runflat")
+	if err := os.MkdirAll(flat, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := RemoveCreatedUnit(root, "", "runflat"); err != nil {
+		t.Fatalf("RemoveCreatedUnit(flat): %v", err)
+	}
+	if _, err := os.Lstat(flat); !os.IsNotExist(err) {
+		t.Fatal("平铺单元目录应被删")
+	}
+}

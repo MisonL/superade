@@ -227,11 +227,12 @@ func TestMison22ReworkPromptAcrossRealDaemon(t *testing.T) {
 	if err := os.WriteFile(claudePath, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
+	m22Work, m22Repo := t.TempDir(), gitRepo(t)
 	client, err := daemon.New(daemon.Config{
 		ServerURL: "ws" + strings.TrimPrefix(f.srv.URL, "http") + "/api/v1/daemon/ws",
 		Token:     agentTok, WorkspaceID: wsID,
 		RuntimeName: "rt-rework", Slots: 1, Adapter: harness.ClaudeCodeAdapter{ExecPath: claudePath},
-		Workdir: t.TempDir(), RepoDir: gitRepo(t), TestCmd: "true",
+		Workdir: m22Work, RepoDir: m22Repo, TestCmd: "true",
 		IdleTimeout: 30 * time.Second, WallTimeout: 30 * time.Second,
 		HeartbeatEvery: 200 * time.Millisecond, ReconnectBackoff: 100 * time.Millisecond,
 	})
@@ -318,6 +319,9 @@ func TestMison22ReworkPromptAcrossRealDaemon(t *testing.T) {
 	if deref(secondRun.HeadSha) == "" {
 		t.Fatalf("二次 run 应带回自己的 head_sha: %+v", secondRun)
 	}
+	// MISON-40：两个 run 都到过终态（review），收尾前等 daemon 的工作副本回收落定
+	// （回收是终态 ack 后的异步 git 操作，避免与 t.TempDir 清理抢同一个 .git 目录）。
+	waitWorkcopyReclaimed(t, m22Work, m22Repo, run1, run2)
 }
 
 // readPromptRounds 按分隔标记切出每轮 harness 实际收到的 prompt。
