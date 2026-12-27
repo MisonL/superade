@@ -112,6 +112,7 @@ superade version | init | login | migrate up|down|ls
 superade issue create|list|show        # 多行描述走 --description-file，不用 here-doc
 superade sample                        # 一键建示例项目：项目 + 3 条带 DoR 验收与意图示例的需求
 superade run list|show|log             # log = 转录回放（--tail 只看最后一段）
+superade run cancel|interrupt          # 服务端下发取消/打断（--reason 进审计；返回当前态，终态等 daemon 回执）
 superade review list|approve|reject    # reject 必须 --reason；评审门由服务端强制仅 user 可决策
 superade claim list|bind|dismiss       # 外部身份待认领队列（飞书/Gitee 来件挂起后绑到成员）
 superade skill list|get|create|bind    # 技能最简集：建技能、整组绑定 agent（run 注入正文）

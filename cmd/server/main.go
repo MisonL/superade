@@ -113,6 +113,7 @@ func mountAPI(mux *http.ServeMux, db *pgxpool.Pool, keys *keystore.Store, webhoo
 		VCS:            vcs.NewRouter(vcs.NewGitLab(), vcs.NewGitee()),
 		VCSTokens:      &service.SecretRepoTokenSource{Env: env},
 		Steer:          hub,
+		RunControl:     hub,
 		Secrets:        &service.EnvelopeSecrets{Env: env},
 		WebhookBaseURL: webhookBaseURL,
 		Log:            log.Default(),

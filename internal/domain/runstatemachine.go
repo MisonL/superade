@@ -62,6 +62,13 @@ func Occupied(state string) bool {
 	}
 }
 
+// WindingDown 报告该状态是否"执行体可能仍在收尾"：占用态之外，cancelling 也算——
+// 服务端已下达 run.cancel，daemon 还要发尾部事件、续租与最终 ack（MISON-41）。
+// 它不等于 Occupied：cancelling 不主张"我还在跑"，不参与认领串行与是否重派的判定。
+func WindingDown(state string) bool {
+	return Occupied(state) || state == RunCancelling
+}
+
 // UserOnly 报告该迁移是否只允许人类 actor（SPEC-P1-03 §1 端点级鉴权）。
 // review -> queued（打回返工）必须 user；review -> merged 在 ADR-019 分级验收门下
 // 放行实现 agent（见 Guard 的 GateSatisfied），其余进 merged 的口子不放开。

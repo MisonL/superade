@@ -25,8 +25,35 @@ func cmdRun(args []string, stdout, stderr io.Writer) int {
 		return runCommand(name, args[1:], stdout, stderr, runShow)
 	case "log":
 		return runCommand(name, args[1:], stdout, stderr, runLog)
+	case "cancel":
+		return runCommand(name, args[1:], stdout, stderr, runStop("cancel"))
+	case "interrupt":
+		return runCommand(name, args[1:], stdout, stderr, runStop("interrupt"))
 	default:
-		return reportError(stdout, stderr, "json", invalidArgs(name+": 未知子命令（可用 list|show|log）"))
+		return reportError(stdout, stderr, "json", invalidArgs(name+": 未知子命令（可用 list|show|log|cancel|interrupt）"))
+	}
+}
+
+// runStop 把"取消/打断一个在跑的 run"暴露成一条命令（MISON-41）：服务端落意图后
+// 经 WS 控制帧下发给持有它的 daemon，返回的是当前态（cancel 可能是 cancelling，
+// 终态 cancelled 要等 daemon 回执），所以这里回显服务端给出的状态而不是猜结果。
+func runStop(action string) func(*flag.FlagSet) func(*api, []string) *cliError {
+	return func(fs *flag.FlagSet) func(*api, []string) *cliError {
+		reason := fs.String("reason", "", "为什么要"+action+"（进审计与回放时间线）")
+		return func(a *api, pos []string) *cliError {
+			if len(pos) != 1 {
+				return invalidArgs("用法: superade run " + action + " <run-id> [--reason ...]")
+			}
+			body := map[string]any{}
+			if *reason != "" {
+				body["reason"] = *reason
+			}
+			data, e := a.call("POST", "/runs/"+url.PathEscape(pos[0])+"/"+action, nil, body)
+			if e != nil {
+				return e
+			}
+			return a.writeOK(data)
+		}
 	}
 }
 

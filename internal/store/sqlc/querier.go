@@ -249,6 +249,8 @@ type Querier interface {
 	InsertGateDelivery(ctx context.Context, arg InsertGateDeliveryParams) error
 	InsertPendingClaim(ctx context.Context, arg InsertPendingClaimParams) (PendingClaim, error)
 	IssueRequestReview(ctx context.Context, arg IssueRequestReviewParams) (Issue, error)
+	// 取某类事件的最新一条（重连补投时回读原始控制意图的 request_id / source / reason）。
+	LatestRunEventByKind(ctx context.Context, arg LatestRunEventByKindParams) (RunEvent, error)
 	// 出站长连接监督器轮询用：只取已验证（active）的配置行。
 	ListActiveIntegrationsByProvider(ctx context.Context, provider string) ([]Integration, error)
 	// mention-candidates（SPEC-P1-03 §5）：当前空间可见 agent 的候选集，模糊过滤在 service 层做。
@@ -359,6 +361,8 @@ type Querier interface {
 	ListRuns(ctx context.Context, arg ListRunsParams) ([]Run, error)
 	ListRunsByIssue(ctx context.Context, arg ListRunsByIssueParams) ([]Run, error)
 	ListRunsByIssueForUpdate(ctx context.Context, arg ListRunsByIssueForUpdateParams) ([]Run, error)
+	// 重连补投用（MISON-41）：该 agent 名下仍待执行控制意图的 run（取消中 / 已中断）。
+	ListRunsWithPendingControl(ctx context.Context, arg ListRunsWithPendingControlParams) ([]Run, error)
 	ListRuntimes(ctx context.Context, workspaceID string) ([]ListRuntimesRow, error)
 	ListSkills(ctx context.Context, workspaceID string) ([]ListSkillsRow, error)
 	ListTriggerOutcomesByComment(ctx context.Context, arg ListTriggerOutcomesByCommentParams) ([]TriggerOutcome, error)

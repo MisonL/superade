@@ -206,3 +206,13 @@ LIMIT $3;
 -- name: GetRunUsage :one
 -- 读单 run 的累计用量（验收/测试与后续计费展示用）。
 SELECT * FROM run_usage WHERE run_id = $1;
+
+-- name: ListRunsWithPendingControl :many
+-- 重连补投用（MISON-41）：该 agent 名下仍待执行控制意图的 run（取消中 / 已中断）。
+SELECT * FROM run
+WHERE workspace_id = $1 AND agent_id = $2 AND state IN ('cancelling', 'interrupted')
+ORDER BY updated_at;
+
+-- name: LatestRunEventByKind :one
+-- 取某类事件的最新一条（重连补投时回读原始控制意图的 request_id / source / reason）。
+SELECT * FROM run_event WHERE run_id = $1 AND kind = $2 ORDER BY seq DESC LIMIT 1;

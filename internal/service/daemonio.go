@@ -17,14 +17,17 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/superade/superade/internal/authz"
+	"github.com/superade/superade/internal/daemon/protocol"
 	"github.com/superade/superade/internal/domain"
 	"github.com/superade/superade/internal/ids"
 	"github.com/superade/superade/internal/store/sqlc"
 )
 
-// maxRunEventPayload 是单条转录事件的正文字节上限（SPEC-P1-03 §2：超限走对象存储引用，
-// 这里先拒收并让 daemon 改发引用，不把大输出塞进事件表）。
-const maxRunEventPayload = 256 * 1024
+// maxRunEventPayload 是单条转录事件的正文字节上限（SPEC-P1-03 §2）。超限事件由
+// daemon 按 protocol.SplitEventChunks 分块/截断后上报（MISON-41，不再提"对象存储
+// 引用"——Phase 1 零外部依赖）；这里拒收只是兜底：非法/旧版 daemon 的超限直发
+// 显式 nack，不静默丢。
+const maxRunEventPayload = protocol.MaxEventPayloadBytes
 
 // HarnessCapability 是 daemon 自报的单个 harness 能力。
 type HarnessCapability struct {
@@ -304,10 +307,17 @@ func (s *Service) ReportRunEvent(ctx context.Context, sub authz.Subject, in RunE
 		payload = []byte("{}")
 	}
 	if len(payload) > maxRunEventPayload {
-		return false, errInvalid("payload_too_large", "单条事件超过大小上限，应改发对象存储引用")
+		return false, errInvalid("payload_too_large", "单条事件超过大小上限，应由 daemon 分块/截断后上报（MISON-41）")
 	}
 	if !json.Valid(payload) {
 		return false, errInvalid("payload_invalid", "事件 payload 不是合法 JSON")
+	}
+	// 分块封套的自报头要核（MISON-41）：计数/区间/哈希形态/未截断必须全留。
+	// 未核的自报值直接进证据链等于让 daemon 自己给自己发证明。
+	if meta, ok := protocol.ChunkMetaOf(payload); ok {
+		if cerr := protocol.ValidateChunk(meta, maxRunEventPayload); cerr != nil {
+			return false, errInvalid("chunk_invalid", cerr.Error())
+		}
 	}
 	err = s.wsTx(ctx, wsID, func(tx pgx.Tx, q *sqlc.Queries) error {
 		run, err := q.GetRunForUpdate(ctx, sqlc.GetRunForUpdateParams{WorkspaceID: wsID, ID: in.RunID})
@@ -320,7 +330,7 @@ func (s *Service) ReportRunEvent(ctx context.Context, sub authz.Subject, in RunE
 		if err := requireAgentOwnsRun(sub, run); err != nil {
 			return err
 		}
-		if !domain.Occupied(run.State) {
+		if !domain.WindingDown(run.State) {
 			return errConflict("run_not_occupied", "run 不在占用态，拒绝写入事件").
 				withDetails("run_id", run.ID, "state", run.State)
 		}
@@ -398,7 +408,7 @@ func (s *Service) ReportRunUsage(ctx context.Context, sub authz.Subject, in RunU
 		if err := requireAgentOwnsRun(sub, run); err != nil {
 			return err
 		}
-		if !domain.Occupied(run.State) {
+		if !domain.WindingDown(run.State) {
 			return errConflict("run_not_occupied", "run 不在占用态，拒绝上报用量")
 		}
 		if err := s.fence(ctx, tx, run, &in.Epoch); err != nil {
@@ -452,6 +462,11 @@ type RunAttachResult struct {
 	StoredMaxSeq   int64
 	LeaseEpoch     int64
 	LeaseExpiresAt time.Time
+	// Control 非空表示该 run 有待生效的取消/打断意图（MISON-41）：重连的 daemon
+	// 不必等补投，attach 应答就带回原始意图（与意图事件同一 request_id）。
+	Control *RunControlCommand
+	// ControlKind 是 Control 的类型（cancel | interrupt）。
+	ControlKind string
 }
 
 // AttachRun 校验 epoch 后返回 run 现状与已落库最大 daemon seq（只读）。
@@ -472,7 +487,26 @@ func (s *Service) AttachRun(ctx context.Context, sub authz.Subject, in RunAttach
 		if err := requireAgentOwnsRun(sub, run); err != nil {
 			return err
 		}
-		if !domain.Occupied(run.State) {
+		// 已收口的 run（服务端把它落定终态，daemon 却可能还以为在跑）：attach 不报错，
+		// 回一条取消指令把本地进程收掉——否则"取消已被租约过期兜底完成"的 run 会在
+		// daemon 上继续跑到自然结束（MISON-41）。
+		if domain.Terminal(run.State) || run.State == domain.RunReview || run.State == domain.RunFailed {
+			lease, _ := q.GetLease(ctx, run.ID)
+			maxSeq, merr := q.MaxDaemonRunEventSeq(ctx, run.ID)
+			if merr != nil {
+				return newError(httpStatusInternal, "max_daemon_seq", merr.Error())
+			}
+			cmd := RunControlCommand{
+				RunID: run.ID, Source: "system", Reason: "run_already_" + run.State, Epoch: lease.Epoch,
+			}
+			out = RunAttachResult{
+				RunState: run.State, StoredMaxSeq: maxSeq,
+				LeaseEpoch: lease.Epoch, LeaseExpiresAt: lease.ExpiresAt,
+				Control: &cmd, ControlKind: stopKindCancel,
+			}
+			return nil
+		}
+		if !domain.WindingDown(run.State) {
 			return errConflict("run_not_occupied", "run 不在占用态，无需 attach").
 				withDetails("state", run.State)
 		}
@@ -490,6 +524,11 @@ func (s *Service) AttachRun(ctx context.Context, sub authz.Subject, in RunAttach
 		out = RunAttachResult{
 			RunState: run.State, StoredMaxSeq: maxSeq,
 			LeaseEpoch: lease.Epoch, LeaseExpiresAt: lease.ExpiresAt,
+		}
+		// 取消中 / 已中断的 run：把待生效的控制意图随 attach 应答带回（MISON-41）。
+		if cmd, ok := s.controlForRun(ctx, run); ok {
+			out.Control = &cmd
+			out.ControlKind = stopControlType(run.State)
 		}
 		return nil
 	})
@@ -521,7 +560,10 @@ func (s *Service) RunDone(ctx context.Context, sub authz.Subject, in RunDoneInpu
 	}
 	// 断线重放/重连重发 run.done：run 已结束则幂等成功，不报错也不重复迁移。
 	// 终态成本核验由 TransitionRun 出口单点触发（见 run.go），重放路径不再补核。
-	if cur.State == domain.RunReview || cur.State == domain.RunMerged {
+	// cancelling/cancelled（取消先到）同样吸收：先到者为准，不产生第二个终态，
+	// 取消回执（run.cancelled）负责把它收成 cancelled（MISON-41）。
+	switch cur.State {
+	case domain.RunReview, domain.RunMerged, domain.RunCancelling, domain.RunCancelled:
 		return cur, nil
 	}
 	ev := in.Evidence
@@ -562,6 +604,11 @@ func (s *Service) DaemonRunFailed(ctx context.Context, sub authz.Subject, in Run
 	}
 	if !domain.Occupied(cur.State) {
 		return cur, nil // 终态重放：幂等
+	}
+	if cur.State == domain.RunCancelling {
+		// 取消中：failed 没有从 cancelling 出发的边，回执由 run.cancelled 收口
+		// （cancel 先到者为准）；这里吸收而不是 nack，免得 daemon 把正常竞态当失败。
+		return cur, nil
 	}
 	// 终态成本核验由 TransitionRun 出口单点触发（见 run.go）；failed 也是本轮收尾，
 	// retryable 重试成功后终态核验会按新用量指纹重锚。

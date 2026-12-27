@@ -116,6 +116,65 @@ func (f *Failure) Error() string {
 
 func (f *Failure) Unwrap() error { return f.Err }
 
+// 进程树收口的终局标签（run.cancelled / run.interrupted 的 escalation 字段口径）。
+const (
+	EscalationSigint      = "sigint"       // SIGINT 就收住了
+	EscalationSigterm     = "sigterm"      // 升级到 SIGTERM 才收住
+	EscalationSigkill     = "sigkill"      // 升级到 SIGKILL 才收住
+	EscalationAlreadyGone = "already_gone" // 下达时子进程已退出
+	EscalationNoProcess   = "no_process"   // 这个会话还没起过子进程
+	EscalationKillNoGroup = "kill"         // 非 Unix：无进程组语义，只终止直接子进程
+)
+
+// ReapResult 报告一次进程树收口的过程与终局（MISON-41：取消要能说清怎么收的、
+// 收干净没有，不能只回一句"已取消"）。
+type ReapResult struct {
+	// Escalation 是最后生效的信号（见上面的常量）。
+	Escalation string
+	// TreeGone 表示有界轮询内该执行体已不可寻址。Unix 按进程组确认（含 harness
+	// 自己拉起的工具子进程）；Windows 无进程组语义，只确认直接子进程，
+	// 孙进程残留属 ADR-020 记下的已知边界（Job Object 后续项）。
+	TreeGone bool
+	// ResidualPIDs 是残留进程的下界：0 = 确认收干净；≥1 = 仍有成员可寻址
+	// （无进程组枚举接口时按"至少一个"报，绝不报 0 冒充收干净）。
+	ResidualPIDs int
+}
+
+// ReapRequest 是一次进程树收口的参数。
+type ReapRequest struct {
+	// Grace 是每一级信号后的宽限期（SIGINT → SIGTERM → SIGKILL 逐级用它计时）。
+	Grace time.Duration
+	// StopKind 写进会话的停止标记（cancelled | interrupted），决定 execute
+	// 回给上层的 Failure.Reason 口径。
+	StopKind string
+}
+
+// Reaper 是会话的分级收进程能力：SIGINT → SIGTERM → SIGKILL，每级给宽限期，
+// 收完再回报 escalation（Session.Interrupt 只发一次 SIGINT，看门狗用它；
+// 取消/打断要的是"确保停了 + 知道是怎么停的"）。
+type Reaper interface {
+	Reap(ctx context.Context, in ReapRequest) ReapResult
+}
+
+// WaitReapTarget 在 grace 窗口内等会话登记当前子进程：Run 已调用但子进程还没
+// Start 完的那条窄缝里到达的取消，不能当作"没进程可收"直接放过，否则一个已取消
+// 的 run 的 harness 会在后台跑完。返回 nil 表示窗口内始终没有子进程。
+func WaitReapTarget[T any](get func() *T, grace time.Duration) *T {
+	if grace <= 0 {
+		grace = 500 * time.Millisecond
+	}
+	deadline := time.Now().Add(grace)
+	for {
+		if p := get(); p != nil {
+			return p
+		}
+		if time.Now().After(deadline) {
+			return nil
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
 // Session 是一个 run 的会话抽象（统一 chat/terminal 型 harness，绝不 scrape PTY）。
 type Session interface {
 	Run(ctx context.Context, spec LaunchSpec) (RunResult, error)

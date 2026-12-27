@@ -34,6 +34,7 @@ commands:
   issue create|list|show          需求：建（多行走 --description-file）/列/看
   sample                          一键建示例项目（项目+3 条带验收与意图示例的需求）
   run list|show|log               run：列（--issue/--active）/看/转录回放
+  run cancel|interrupt            run：服务端下发取消/打断（--reason 进审计与回放；返回当前态）
   review list|approve|reject      人审：待评审清单/批准/打回（reject 必须 --reason）
   gate request|verdict|show|merge 验收门（ADR-019）：关键路径第二路评审请求/Verifier 结论/状态/实现 agent 过门自合并
   claim list|bind|dismiss         外部身份待认领队列：列/绑定（--me 或 --user）/忽略

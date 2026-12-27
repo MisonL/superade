@@ -24,6 +24,7 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/superade/superade/internal/authz"
+	"github.com/superade/superade/internal/daemon/protocol"
 	"github.com/superade/superade/internal/domain"
 	"github.com/superade/superade/internal/store/sqlc"
 )
@@ -62,6 +63,12 @@ const (
 	MarkerRework          = "rework"         // 返工要求落进上下文（reason_code）
 	MarkerGate            = "gate_review"    // 第二路评审请求/结论（ADR-019）
 	MarkerGateDowngrade   = "gate_downgrade" // 验收门降级合并（超窗未评审，含返工单）
+	// MISON-41：取消/打断控制面的落点，以及大输出分块的截断标记。
+	MarkerCancelRequested = "cancel_requested" // 取消意图已下达（带来源）
+	MarkerCancelAck       = "cancel_ack"       // daemon 已收掉进程树（带 escalation）
+	MarkerInterrupt       = "interrupt"        // 打断意图已下达
+	MarkerInterruptAck    = "interrupt_ack"    // daemon 已停执行体（run 挂起）
+	MarkerTruncated       = "truncated"        // 该条转录超限，已截断留痕
 )
 
 // ReplayUsage 是一条用量上报的逐段值。
@@ -81,6 +88,17 @@ type ReplayTool struct {
 	IsError bool   `json:"is_error,omitempty"`
 }
 
+// ReplayChunk 是一条超限转录事件的分块留痕（payload.chunk 的投影）。
+type ReplayChunk struct {
+	Index      int    `json:"index"`
+	Count      int    `json:"count"`
+	TotalBytes int    `json:"total_bytes"`
+	KeptBytes  int    `json:"kept_bytes"`
+	FullSHA256 string `json:"full_sha256"`
+	KeptSHA256 string `json:"kept_sha256"`
+	Truncated  bool   `json:"truncated"`
+}
+
 // ReplayItem 是时间线的一个节点。
 type ReplayItem struct {
 	At      string `json:"at"`
@@ -97,6 +115,9 @@ type ReplayItem struct {
 	Usage          *ReplayUsage    `json:"usage,omitempty"`
 	Tool           *ReplayTool     `json:"tool,omitempty"`
 	CumulativeCost *int64          `json:"cumulative_cost_microusd,omitempty"`
+	// Chunk 非空表示这条正文是超限分块上报的（MISON-41）；Truncated 是它的便捷位。
+	Chunk     *ReplayChunk `json:"chunk,omitempty"`
+	Truncated bool         `json:"truncated,omitempty"`
 }
 
 // ReplayAttempt 是单次尝试的汇总（多 attempt 切换对比用）。
@@ -133,18 +154,21 @@ type ReplayTotals struct {
 
 // ReplayResult 是 GET /runs/{id}/replay 的服务端结果。
 type ReplayResult struct {
-	RunID            string          `json:"run_id"`
-	IssueID          string          `json:"issue_id"`
-	State            string          `json:"state"`
-	Attempt          int32           `json:"attempt"`
-	LastErrorCode    string          `json:"last_error_code,omitempty"`
-	Timeline         []ReplayItem    `json:"timeline"`
-	Attempts         []ReplayAttempt `json:"attempts"`
-	Failure          *ReplayFailure  `json:"failure,omitempty"`
-	Truncated        bool            `json:"truncated"`
-	ContextRevision  int32           `json:"context_revision"`
-	ContextAvailable bool            `json:"context_available"`
-	Totals           ReplayTotals    `json:"totals"`
+	RunID         string          `json:"run_id"`
+	IssueID       string          `json:"issue_id"`
+	State         string          `json:"state"`
+	Attempt       int32           `json:"attempt"`
+	LastErrorCode string          `json:"last_error_code,omitempty"`
+	Timeline      []ReplayItem    `json:"timeline"`
+	Attempts      []ReplayAttempt `json:"attempts"`
+	Failure       *ReplayFailure  `json:"failure,omitempty"`
+	Truncated     bool            `json:"truncated"`
+	// OutputTruncated 报告本场回放里存在被截断的超限转录（MISON-41；与上面按取回
+	// 条数上限的 Truncated 是两件事，不能混成一个布尔）。
+	OutputTruncated  bool         `json:"output_truncated"`
+	ContextRevision  int32        `json:"context_revision"`
+	ContextAvailable bool         `json:"context_available"`
+	Totals           ReplayTotals `json:"totals"`
 }
 
 // mergeNode 是归并内部节点：保留真实时间做排序键（RFC3339 字符串的字典序与
@@ -408,6 +432,9 @@ func (s *Service) RunReplay(ctx context.Context, sub authz.Subject, runID string
 		if it.Marker != "" {
 			res.Totals.Markers++
 		}
+		if it.Truncated {
+			res.OutputTruncated = true
+		}
 	}
 	res.Totals.Events = len(events)
 	res.Totals.InTok = usageRow.InTok
@@ -424,13 +451,16 @@ func (s *Service) RunReplay(ctx context.Context, sub authz.Subject, runID string
 func auditItem(ev sqlc.Event) (ReplayItem, *attemptBoundary) {
 	reason := derefStr(ev.Reason)
 	var p struct {
-		From       string `json:"from"`
-		To         string `json:"to"`
-		Attempt    *int32 `json:"attempt"`
-		LeaseEpoch int64  `json:"lease_epoch"`
-		VerifiedBy string `json:"verified_by"`
-		RuntimeID  string `json:"runtime_id"`
-		MsgType    string `json:"msg_type"`
+		From             string `json:"from"`
+		To               string `json:"to"`
+		Attempt          *int32 `json:"attempt"`
+		LeaseEpoch       int64  `json:"lease_epoch"`
+		VerifiedBy       string `json:"verified_by"`
+		RuntimeID        string `json:"runtime_id"`
+		MsgType          string `json:"msg_type"`
+		CancelSource     string `json:"cancel_source"`
+		CancelEscalation string `json:"cancel_escalation"`
+		CancelTreeGone   *bool  `json:"cancel_tree_gone"`
 	}
 	// 脊柱 payload 由写入侧自产，结构演进时缺字段只影响节点信息量，不算读失败。
 	_ = json.Unmarshal(ev.Payload, &p)
@@ -447,6 +477,16 @@ func auditItem(ev sqlc.Event) (ReplayItem, *attemptBoundary) {
 		switch p.To {
 		case domain.RunCancelling, domain.RunCancelled:
 			it.Marker = MarkerCancel
+			if p.CancelSource != "" {
+				it.Text += "（取消来源=" + sourceOf(p.CancelSource)
+				if p.CancelEscalation != "" {
+					it.Text += "，信号链=" + escalationOf(p.CancelEscalation)
+				}
+				if p.CancelTreeGone != nil && !*p.CancelTreeGone {
+					it.Text += "，进程树未确认收干净"
+				}
+				it.Text += "）"
+			}
 		case domain.RunFailed:
 			it.Marker = MarkerFail
 			it.ReasonCode = reason
@@ -487,6 +527,10 @@ func auditItem(ev sqlc.Event) (ReplayItem, *attemptBoundary) {
 	case "run.cancel":
 		it.Marker = MarkerCancel
 		it.Text = "租约过期兜底取消"
+	case "run.interrupt":
+		it.Marker = MarkerInterruptAck
+		it.Text = "打断已确认（执行体已停，run 挂起）"
+		it.ReasonCode = reason
 	case "run.fenced_reject":
 		it.Marker = MarkerFencedReject
 		it.ReasonCode = reason
@@ -534,6 +578,12 @@ func (s *Service) transcriptItem(ctx context.Context, q *sqlc.Queries, wsID stri
 		Payload: json.RawMessage(append([]byte(nil), re.Payload...)),
 	}
 	switch re.Kind {
+	case runEventCancelRequested, runEventCancelAcked,
+		runEventInterruptRequested, runEventInterruptAcked:
+		it.Marker, it.Text = stopEventNode(re.Kind, re.Payload)
+		if it.Text == "" {
+			it.Text = re.Kind
+		}
 	case "usage":
 		var u struct {
 			Model       string `json:"model"`
@@ -575,7 +625,73 @@ func (s *Service) transcriptItem(ctx context.Context, q *sqlc.Queries, wsID stri
 		it.Tool = tool
 		it.Text = text
 	}
+	// 超限分块：把留痕头投影出来，回放里能直接看出"这条被截了、原文多大、哈希是什么"。
+	if meta, ok := protocol.ChunkMetaOf(re.Payload); ok {
+		it.Chunk = &ReplayChunk{
+			Index: meta.Index, Count: meta.Count, TotalBytes: meta.TotalBytes,
+			KeptBytes: meta.KeptBytes, FullSHA256: meta.FullSHA256,
+			KeptSHA256: meta.KeptSHA256, Truncated: meta.Truncated,
+		}
+		it.Truncated = meta.Truncated
+		it.Marker = MarkerTruncated
+		it.Text = protocol.ChunkSummary(meta)
+	}
 	return it
+}
+
+// stopEventNode 把取消/打断的意图与 ack 事件映射成回放节点（来源、信号链、是否收干净）。
+func stopEventNode(kind string, raw []byte) (marker, text string) {
+	var intent stopIntentEvent
+	var ack stopAckEvent
+	_ = json.Unmarshal(raw, &intent)
+	_ = json.Unmarshal(raw, &ack)
+	switch kind {
+	case runEventCancelRequested:
+		return MarkerCancelRequested, clipText("取消已下达（来源 "+sourceOf(intent.Source)+
+			"，reason="+intent.Reason+"）", replayTextRunes)
+	case runEventCancelAcked:
+		src := ack.Source
+		if src == "" {
+			src = intent.Source
+		}
+		return MarkerCancelAck, clipText("取消已确认（来源 "+sourceOf(src)+"，信号链="+
+			escalationOf(ack.Escalation)+"，进程树"+goneWord(ack.TreeGone, ack.ResidualPIDs)+"）", replayTextRunes)
+	case runEventInterruptRequested:
+		return MarkerInterrupt, clipText("打断已下达（来源 "+sourceOf(intent.Source)+
+			"，reason="+intent.Reason+"）", replayTextRunes)
+	case runEventInterruptAcked:
+		return MarkerInterruptAck, clipText("打断已确认（来源 "+sourceOf(ack.Source)+
+			"，信号链="+escalationOf(ack.Escalation)+"，执行体"+goneWord(ack.TreeGone, ack.ResidualPIDs)+"）", replayTextRunes)
+	}
+	return "", ""
+}
+
+func sourceOf(s string) string {
+	if s == "" {
+		return "unknown"
+	}
+	return s
+}
+
+func escalationOf(e string) string {
+	if e == "" {
+		return "unknown"
+	}
+	return e
+}
+
+func goneWord(gone bool, residual int) string {
+	if gone {
+		return "已收干净"
+	}
+	return fmt.Sprintf("未确认收干净（残留≥%d）", maxInt(residual, 1))
+}
+
+func maxInt(a, b int) int {
+	if a > b {
+		return a
+	}
+	return b
 }
 
 // extractToolText 从 harness 流式事件 payload 里找工具块与可读文本。兼容形态：
