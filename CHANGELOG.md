@@ -160,6 +160,31 @@
     边界、迁移编号表更新；`docs/observability.md` 补两指标目录、Gitee 回读失败告警与
     飞书断线（5.6）/推送失败定位（5.7）runbook。
 
+### Changed
+
+- **依赖基线收口**（MISON-42，M3.1-D）：清掉自 12-23 挂着的 5 条 dependabot PR，逐条核过上游
+  破坏性变更后合入，依赖线上不再有长期 open 的升级 PR。
+  - `github.com/jackc/pgx/v5` 5.7.6 → 5.13.0：拿满 4 个安全修复——dollar-quoted 字面量导致的
+    占位符混淆 SQL 注入（GHSA-j88v-2chj-qfwx，5.9.2）、simple 协议 batch 的 SQL 注入
+    GHSA-j38q-h3ph-jjpq 与 `require_auth`/`channel_binding=require` 绕过 GHSA-95fj-3fxw-g62g
+    （5.12.0）、畸形服务端响应让 `Rows.Values` 越界 panic（GHSA-w9rp-vfrh-q8vv，5.13.0）。
+    行为变更逐条核过：5.9.0 起要求 Go 1.25+（本仓 `go 1.27.3`）；5.11.0 把 URI 与
+    keyword-value 连接串解析重写为对齐 libpq（本仓 DSN 均为
+    `postgres://user[:pw]@host:port/db?sslmode=...` 简单形态，未踩到 `+`、裸 IPv6 这类边界）；
+    5.11.0 的 `Rows` 新增 `TypeMap` 只影响自定义实现，本仓只消费该接口。
+  - `github.com/golang-jwt/jwt/v5` 5.2.1 → 5.4.0：修 header 解析内存放大 DoS
+    GHSA-mh63-6h87-95cp（CVSS 7.5 high，5.2.2 起修复，此前 main 一直带着这个洞）。
+    5.4.0 的三项校验收紧（段内含 CR/LF 判畸形、`MapClaims` 的 `exp=0` 视为过期、非法 `aud`
+    报 `ErrInvalidType`）不触及 `internal/identity/tokens.go` 的 HS256 + `WithIssuer` +
+    `WithExpirationRequired` 签发与校验路径。
+  - CI 与发布工作流：`actions/checkout` v4 → v7、`actions/setup-go` v5 → v7、
+    `softprops/action-gh-release` v2 → v3（三者都跑在 Node 24 运行时，hosted runner 下限
+    v2.327.1，`ubuntu-latest` 满足）。checkout v6 起 `persist-credentials` 不再写仓库本地
+    git config、改存 `$RUNNER_TEMP` 下独立文件，本仓工作流没有需要认证 git 的 step；
+    v7 拦的是 `pull_request_target` / `workflow_run` 检出 fork PR，本仓触发器用不到这条路径。
+    发版链路里 `softprops/action-gh-release@v3` 的首次真实执行发生在下一个 `v*` tag push
+    （MISON-44 v0.2.0），失败按 revert 回 v2 重打 tag 处理。
+
 ### Fixed
 
 - **ci_mode=ci 的 daemon run.done 无法进 Review**（MISON-37 联合验收发现）：`RunDone`
