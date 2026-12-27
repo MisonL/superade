@@ -44,7 +44,7 @@ jobs:
           "/tmp/superade_${ver}_linux_amd64/superade" version -json | grep -q "\"version\": \"${ver}\""
           cd dist && sha256sum -c "superade_${ver}_checksums.txt"
       - name: Create draft GitHub Release with artifacts
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           draft: true
           body_path: release-notes.md
