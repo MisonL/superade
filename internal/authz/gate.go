@@ -66,6 +66,13 @@ const (
 	// 因此与集成凭据（MISON-35）同口径：仅 workspace owner/admin 的真人可改，
 	// agent token 一律 403。读侧不受影响（成员可读，Web 要展示）。
 	VerbGateTrust = "gate.trust_config"
+	// MISON-46：技能绑定写面。绑定决定「这个 agent 的每一个后续 run 读到什么正文」
+	// （internal/service/daemonio_run.go 按 agent_skill_binding 现读拼装），与集成凭据
+	// （MISON-35）、验收门信任根（MISON-39 返修）同属"谁来配置评审者的输入"这一类：
+	// 若实现 agent 可写，它就能把 Verifier 的口径换成自己写的技能（PUT 还会整组擦掉
+	// 原有绑定），第二路结论的判定依据就落到实现方手里。因此仅 workspace owner/admin
+	// 的真人可写（含全解绑），agent/system 一律 403。读绑定视图不受影响。
+	VerbSkillBind = "skill.bind_manage"
 )
 
 // rolesFor 是 verb -> 允许的 membership 角色。
@@ -111,6 +118,8 @@ var rolesFor = map[string]map[string]bool{
 	VerbGateVerdict: {"owner": true, "admin": true, "member": true},
 	// 信任根配置收紧到 owner/admin（说明见动词注册处注释）。
 	VerbGateTrust: {"owner": true, "admin": true},
+	// MISON-46：技能绑定是治理面（见动词注册处注释），member/readonly 不可写。
+	VerbSkillBind: {"owner": true, "admin": true},
 }
 
 // actorsFor 是 verb -> 允许的 actor 类型。缺省 = user/agent/system 均可（角色表继续收紧）。
@@ -150,6 +159,9 @@ var actorsFor = map[string]map[string]bool{
 	// MISON-39 返修的边界：验收门信任根（项目 Verifier 指派、agent harness）只由人配置。
 	// 缺省矩阵会放行 agent/system，这里必须显式收口，否则实现方可以自己签发异构判定。
 	VerbGateTrust: {"user": true},
+	// MISON-46 的边界：技能绑定写面同属信任根配置——agent token 不得改任何 agent
+	// （包括它自己）将读到什么，否则第二路评审者的判定依据由实现方书写。
+	VerbSkillBind: {"user": true},
 }
 
 // RBAC 是 M1 最小权限矩阵的 Gate 实现（ADR-014 §2：判定收口单一入口）。

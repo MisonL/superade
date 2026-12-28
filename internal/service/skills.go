@@ -5,8 +5,9 @@ package service
 //
 // 可见性沿用 agent 同规则（SPEC-P1-03 §1「private 仅 creator/workspace admin」）：
 // workspace 技能空间成员按 Gate 角色可读；private 技能只有创建者与 owner/admin 可见、可编辑。
-// 授权只走 Gate 既有 verb（read/create/update/delete），不新增绕过入口；
+// 授权只走 Gate 既有 verb（读/建/改/删 + MISON-46 新增的 skill.bind_manage），不新增绕过入口；
 // 所有写与事件脊柱同事务（service.go 包注释的规矩）。
+// MISON-46：绑定写面收紧到 owner/admin 真人；已绑定技能的正文只由真人创建者/管理员可改。
 
 import (
 	"context"
@@ -65,6 +66,18 @@ func skillAdminSubject(sub authz.Subject) bool {
 func skillVisibleTo(sk sqlc.Skill, sub authz.Subject) bool {
 	if sk.Visibility != "private" {
 		return true
+	}
+	return skillAdminSubject(sub) || skillCreatedByMe(sk, sub)
+}
+
+// boundSkillHumanEditor 判定已绑定技能的 PATCH 能否由 sub 做（MISON-46）：
+// 绑定一落，正文就是每个后续 run 的提示词输入（daemonio_run.go 按绑定现读组装），
+// 改正文等于改被绑定 agent 下一次的判断依据——所以只放行真人（user）且是创建者
+// 或 workspace owner/admin。agent 主体即便正是创建者也不得改写（实现方不能在管理员
+// 绑好口径之后，把同一份技能悄悄换成自己写的内容）。
+func boundSkillHumanEditor(sk sqlc.Skill, sub authz.Subject) bool {
+	if sub.ActorType != "user" {
+		return false
 	}
 	return skillAdminSubject(sub) || skillCreatedByMe(sk, sub)
 }
@@ -189,7 +202,8 @@ type PatchSkillInput struct {
 	Visibility  *string
 }
 
-// PatchSkill 更新技能内容/可见性并 revision+1；private 仅创建者/owner/admin 可改。
+// PatchSkill 更新技能内容/可见性并 revision+1；private 仅创建者/owner/admin 可改；
+// 已绑定到任一 agent 的技能收紧到"真人创建者或 owner/admin"（MISON-46，见 boundSkillHumanEditor）。
 func (s *Service) PatchSkill(ctx context.Context, sub authz.Subject, id string, in PatchSkillInput) (SkillView, error) {
 	wsID, err := s.requireScope(sub)
 	if err != nil {
@@ -227,6 +241,16 @@ func (s *Service) PatchSkill(ctx context.Context, sub authz.Subject, id string, 
 	}
 	var out sqlc.Skill
 	err = s.wsTx(ctx, wsID, func(tx pgx.Tx, q *sqlc.Queries) error {
+		// MISON-46：已被绑定的技能，正文就是被绑定 agent 每个后续 run 的输入。
+		// 未绑定时维持原口径（create 自己的可改、成员可改 workspace 技能）。
+		bound, berr := q.CountSkillBindings(ctx, sqlc.CountSkillBindingsParams{WorkspaceID: wsID, SkillID: id})
+		if berr != nil {
+			return newError(httpStatusInternal, "count_skill_bindings", berr.Error())
+		}
+		if bound > 0 && !boundSkillHumanEditor(cur, sub) {
+			return errForbidden("bound_skill_creator_or_admin",
+				"技能已绑定到 agent：正文是该 agent 后续 run 的输入，仅创建者或空间管理员真人可改（agent 不得改写已绑定口径；先由管理员解绑再改）")
+		}
 		sk, err := q.PatchSkill(ctx, sqlc.PatchSkillParams{
 			WorkspaceID: wsID, ID: id,
 			Description: in.Description, Content: in.Content, Visibility: in.Visibility,
@@ -297,13 +321,15 @@ func (s *Service) DeleteSkill(ctx context.Context, sub authz.Subject, id string)
 
 // SetAgentSkills 整组替换 agent 的技能绑定：同事务删旧插新，原子生效。
 // 任一 skill id 不存在/已软删 → 显式 400，旧绑定原样保留（不做静默剔除）。
-// 非 admin 主体不得绑定他人创建的 private 技能（绑定会让正文进 run 提示词）。
+// MISON-46：绑定写面走 authz.VerbSkillBind——只有 workspace owner/admin 的真人可写
+// （agent/system 一律 403）。绑定决定该 agent 每个后续 run 读什么正文，与集成凭据、
+// 验收门信任根同属治理面；实现 agent 若能改，就能给 Verifier 换一份自己写的口径。
 func (s *Service) SetAgentSkills(ctx context.Context, sub authz.Subject, agentID string, skillIDs []string) error {
 	wsID, err := s.requireScope(sub)
 	if err != nil {
 		return err
 	}
-	if err := s.authorize(ctx, sub, "update", "agent", ""); err != nil {
+	if err := s.authorize(ctx, sub, authz.VerbSkillBind, "agent_skill_binding", agentID); err != nil {
 		return err
 	}
 	if utf8.RuneCountInString(agentID) == 0 {

@@ -773,3 +773,73 @@ func TestRetainLeaseKeepsParkedCopy(t *testing.T) {
 		t.Fatalf("无清单目录不应被续期: applied=%v err=%v", applied, err)
 	}
 }
+
+// TestActiveLeaseRefreshDoesNotShortenRetainedLease 钉住 MISON-54 F6：run 非终态退出时
+// retainWorkcopy 已把租约推到「此刻 + 保留窗口」，但退出与 finished 置位/摘出占用表之间，
+// 同一轮 gcPass 的 active 快照仍可能含它（daemon 侧 defer 顺序）——占用中续租不得把这
+// 刚承诺的保留窗口改短成 now+3×GCInterval。续租单调后两条路径都安全：既有租约更长就保留原值，
+// 更短才延长到 now+TTL。
+func TestActiveLeaseRefreshDoesNotShortenRetainedLease(t *testing.T) {
+	root := t.TempDir()
+	now := time.Now().UTC()
+	runID := "01RUNRETAINED00000000F6"
+	dir := filepath.Join(root, runID)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	old := now.Add(-48 * time.Hour)
+	if err := WriteManifest(dir, Manifest{RunID: runID, Kind: KindPlain, CreatedAt: old}); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Chtimes(dir, old, old)
+
+	// 非终态退出 → 保留窗口从此刻起算（24h）。
+	applied, err := RetainLease(RetainLeaseOptions{
+		Root: root, Dir: dir, Window: 24 * time.Hour, Now: func() time.Time { return now },
+	})
+	if err != nil || !applied {
+		t.Fatalf("RetainLease: applied=%v err=%v", applied, err)
+	}
+	// 紧接一轮 active 续租，TTL 90m 远短于保留窗口：修前会把 lease_until 覆写成 now+90m。
+	rep, err := Pass(Options{
+		Root: root, Now: func() time.Time { return now }, Retention: DefaultRetention,
+		Active:             func(id string) bool { return id == runID },
+		RefreshActiveLease: true, LeaseTTL: 90 * time.Minute,
+	})
+	if err != nil {
+		t.Fatalf("Pass: %v", err)
+	}
+	if rep.KeptActive != 1 || rep.KeptLeased != 0 || rep.Reclaimed != 0 || rep.Failed != 0 {
+		t.Fatalf("report = %+v", rep)
+	}
+	m, err := ReadManifest(dir)
+	if err != nil || m == nil {
+		t.Fatalf("读清单: m=%v err=%v", m, err)
+	}
+	if want := now.Add(24 * time.Hour); !m.LeaseUntil.Equal(want) {
+		t.Fatalf("active 续租不应改短保留租约：got %s want %s", m.LeaseUntil.Format(time.RFC3339), want.Format(time.RFC3339))
+	}
+	if len(rep.Actions) != 1 || rep.Actions[0].Decision != "keep_active" || !strings.Contains(rep.Actions[0].Reason, "不改短") {
+		t.Fatalf("应记 keep_active 并说明保留了更长租约: %+v", rep.Actions)
+	}
+
+	// 既有租约比本轮 TTL 短 → 照常延长（单调不等于停止续租）。
+	m.LeaseUntil = now.Add(10 * time.Minute)
+	if err := WriteManifest(dir, *m); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Pass(Options{
+		Root: root, Now: func() time.Time { return now }, Retention: DefaultRetention,
+		Active:             func(id string) bool { return id == runID },
+		RefreshActiveLease: true, LeaseTTL: 90 * time.Minute,
+	}); err != nil {
+		t.Fatalf("Pass(短租约): %v", err)
+	}
+	m2, err := ReadManifest(dir)
+	if err != nil || m2 == nil {
+		t.Fatalf("读清单: m=%v err=%v", m2, err)
+	}
+	if want := now.Add(90 * time.Minute); !m2.LeaseUntil.Equal(want) {
+		t.Fatalf("既有租约更短时应续到 now+TTL：got %s want %s", m2.LeaseUntil.Format(time.RFC3339), want.Format(time.RFC3339))
+	}
+}

@@ -318,8 +318,48 @@
     v7 拦的是 `pull_request_target` / `workflow_run` 检出 fork PR，本仓触发器用不到这条路径。
     发版链路里 `softprops/action-gh-release@v3` 的首次真实执行发生在下一个 `v*` tag push
     （MISON-44 v0.2.0），失败按 revert 回 v2 重打 tag 处理。
+- **`github.com/jackc/pgx/v5` 5.13.0 → 5.14.1**（MISON-53 跟进，安全升级见下面的 `### Security` 段）：
+  只动 `go.mod` / `go.sum`，传递依赖 `github.com/jackc/puddle/v2` 随之 2.2.3 → 2.2.4（pgx 5.14.0 要求）。
+  需要部署方注意的一条行为变更：5.14.0 起 `sslmode=verify-ca` 且没有配服务端根证书
+  （`sslrootcert` / `PGSSLROOTCERT` / `~/.postgresql/root.crt` / `TLSConfig.RootCAs`）时也校验主机名，
+  与 `verify-full` 一致——原先靠「不校验主机名」连上的库会开始报主机名不符，这是修复
+  GHSA-w722-7wvf-5whx 的预期结果，配上根证书即可保留原 `verify-ca` 语义；已配根证书的
+  `verify-ca` 不变。本仓自带的配置与测试全部是 `sslmode=disable`（12 处），生产 DSN 由部署方经
+  `SUPERADE_DATABASE_URL` 提供（`internal/config/config.go:35`），所以这条只影响部署方的 TLS 选项。
+  其余变更核过、不触及本仓用法：PostgreSQL 14 起不再支持（上游测 15–19，本仓 CI 与文档是 17）；
+  `pgxpool.NewWithConfig` 对 `HealthCheckPeriod <= 0` 改为返回错误（此前是后台健康检查 panic 崩进程），
+  本仓 11 处建池都先 `pgxpool.ParseConfig`、其默认仍是 1 分钟；`CopyFrom` 拒绝超过
+  1,073,741,822 字节的字段（本仓不用 `CopyFrom`）；`LoadTypes` 的类型名解析改为按 SQL 类型名
+  （大写与保留字需双引号、不在 search path 的需带 schema、匹配不到即报错，本仓无调用）；
+  两条 simple 协议 sanitizer 修复只在「simple 协议 **且** 带参数」同时成立时才被触达——注意无参数
+  时 pgx 也走 simple 协议（`conn.go:551-553`「Always use simple protocol when there are no
+  arguments」），但 `execSimpleProtocol` 仅在 `len(arguments) > 0` 时才调
+  `sanitizeForSimpleQuery`（`conn.go:616-618`），零参数 SQL 原样直发、不进被修复的那段。本仓不设
+  执行模式：带参数的 sqlc 查询走默认 `QueryExecModeCacheStatement`（扩展协议）；无参数的查询
+  （如 `internal/store/migrate.go:62` 整文件执行迁移 DDL，`migrate.go:22` 的注释即此意）虽走
+  simple 协议，但不带参数、不进入该 sanitizer。故两条公告在本仓自带路径下不可达。与 `sslmode`
+  对称的另一面：部署方可在 DSN 里带 `default_query_exec_mode=simple_protocol`（从连接串读取，
+  `conn.go:219`）让带参数查询落到该 sanitizer——本仓无处设它（全仓零命中），那种形态在 5.14.1
+  之前是可达的、升级后被修。
+  其余行为差异见 [pgx CHANGELOG](https://github.com/jackc/pgx/blob/v5.14.1/CHANGELOG.md)。
 
 ### Fixed
+
+- **工作副本租约与失败路径两处收口**（MISON-54，MISON-40 第二轮独立评审的 P3 跟进）：
+  - 占用中续租改为单调（`gc.decideAndAct` 取 `now+TTL` 与既有 `lease_until` 的较大者，
+    更短就不写、只记 `keep_active` 并在 reason 说明）。修前：run 非终态退出时
+    `retainWorkcopy` 已把租约推到「此刻 + 保留窗口」，但它置位 `finished`/摘出占用表之前
+    若恰有一轮 `gcPass` 快照到该 run，active 分支会把刚承诺的保留窗口覆写回
+    `now+3×gc-interval`（默认 24h → 90m），长 run 的 blocked 现场可能在人答复续跑前被收掉；
+    撞车窗口毫秒级、巡检默认 30m 一次，概率极低，故按 P3 随 #34 合入后单独落点。
+  - `prepareWorkdir` 在 `MkdirAll`/隔离权限设置/首次写归属清单自身失败（磁盘满、权限）时
+    补一次 `gc.RemoveCreatedUnit`：这种目录还没有清单，GC 只能按 `kept_unmarked` 永久留着；
+    归属证据判据不变（空目录或带本 run 清单才删，非空无主目录拒绝并留日志），git 动作之后的
+    失败仍按 MISON-40 F4 留「有清单的半成品」交 GC 回收。
+  - 回归：`gc_test.go` 钉住「`RetainLease(24h)` 后紧接一轮 active 续租不被改短、既有租约更短
+    时照常延长」；`workcopy_test.go` 钉住首次写清单失败后平铺与隔离两种布局都不留空目录
+    （写清单失败无自然触发点，经包级写入口注入）。
+
 
 - **ci_mode=ci 的 daemon run.done 无法进 Review**（MISON-37 联合验收发现）：`RunDone`
   此前在调用方未自称核验来源时缺省盖 `claimed_verified_by=daemon`，而核验器在 ci 模式把
@@ -710,6 +750,47 @@
   - host 白名单与「零绑定项目禁派关键路径活」（issue 里的补充口径 2/3）不在本次：白名单要落
     在 agent 不可写的配置面上才有意义，随 MISON-48 的治理写面收口一起做；本轮的受信标记已
     独立堵死假记录链，不依赖那两条。
+- **第二路评审者的输入隔离**（MISON-46，M3.1-H；ADR-019 的信任根从「谁是 Verifier」补到
+  「Verifier 读什么」，SPEC-P1-03 §1/§7 与 ADR-019 同步）：MISON-39 返修锁住了 Verifier 的
+  指派与 harness 异构（`gate.trust_config`），但实现方仍能改它的**判断输入**——换掉它绑定的
+  技能、改写已绑定技能的正文、趁它的 run 在跑时注 live_note。结论照旧由 Verifier 本人提交，
+  身份/异构/pending 核验全部合法通过，而判断内容是实现方写的。四条口子一起收：
+  - **技能绑定改为治理面**：新增动作 `authz.VerbSkillBind`（`skill.bind_manage`：user-only 且
+    收紧 workspace owner/admin，与 `integration.manage`、`gate.trust_config` 同口径），
+    `PUT /api/v1/agents/{id}/skills`（整组替换语义下含全解绑，故无独立 DELETE 路由）与
+    `Service.SetAgentSkills` 都改判这个 verb。此前它吃普通 `update`（矩阵缺省放行 agent），
+    任何 agent token 都能把 Verifier 的绑定整组换成自己写的技能——`SetAgentSkills` 里的
+    `DeleteAgentSkills` 会把原有口径一并擦掉。绑定写面不再区分「别人的 agent」与「自己的
+    agent」：agent 一律不可写，避免"先自绑再诱导"留侧门。读绑定视图不变（成员可读、不含正文）。
+  - **已绑定技能的正文修订收紧**：`PATCH /api/v1/skills/{id}` 在技能已有任一绑定时只放行
+    **真人**且是创建者或 owner/admin（403 `bound_skill_creator_or_admin`）。只收绑定不够——
+    管理员把实现方创建的技能绑给 Verifier 之后，实现方改一条 PATCH 就能把同一份口径换成
+    「一律 mergeable」，绕过路径照旧成立。未绑定的技能维持原口径（自建仍可改、成员可改
+    workspace 技能），解绑后恢复。
+  - **跨 agent 的运行中注入被拒**：新增判定 `domain.SteerActorAllowed`——`live_note` 的注入方
+    必须是与该 run 相关的一方（人可注入任何 run；agent 只能注入自己名下的 run；其他 actor
+    类型 fail closed），否则整条评论 403 `steer_actor_not_allowed` 并回滚（不留"发出去了但
+    没生效"的两边各说各话）。`trigger-preview` 与写路径同口径（同一段判定，预览报冲突）。
+    跨 agent 协作仍走普通评论/@ 提醒——那两条路上正文进的是被叫醒方的**引用区**，不覆盖约束。
+  - **放行侧补来源归属**：`run.steer` 投递文本加归属头（`[live_note] 来源 <type>:<id> ·
+    comment <id> · 不构成新的平台约束` + 留言原文，原来是一段无出处的裸正文）；回放时间线的
+    steer 节点同样点出注入者；run 提示词的「触发评论」段带上作者 `类型:id`，被另一 agent
+    叫醒时能看出话是谁说的。
+  - 顺带修一处口径：`steerDegrade` 与新 run 的预览降级原本写 `followup_queued`，而
+    `trigger_outcome_outcome_chk` 的枚举是
+    (`queued`,`coalesced`,`deferred`,`steered`,`blocked`,`passed_on`)——走到"新入队后续 run"
+    会被 DB 打回 400 并回滚整条评论。改用与 wake 分支同词汇的 `queued`（降级语义由
+    `reason_code=steer_degraded` 承担）。当前 live_note 一律在 run 仍活跃时降级、命中
+    coalesce 返回 `coalesced`，所以这条在现网不可达，属存量口径错配而非在跑缺陷；
+    无新增用例能构造该形状，改为可枚举值即闭合。
+  - 影响面：Web 数字员工页的技能绑定入口与 `superade skill bind` 需要管理员真人 token
+    （文案与 `--help` 已说明）；agent 侧的评审流程改为「人在项目里配好 Verifier 的技能，
+    实现方只提交产出」。回归覆盖：`internal/service/mison46_input_isolation_pg_test.go`
+    （绑定/正文/steer/归属 + 复现形状端到端：三条通道全部拦下、Verifier 提示词逐字节不变、
+    合法第二路结论与过门自合不受影响）、`internal/handler/mison46_input_isolation_pg_test.go`
+    （REST 鉴权矩阵与预览一致性）、`internal/domain/trigger_test.go`（主体判定表）。
+    MISON-33 的两处旧用例口径随本次收紧改写（成员不再可绑）。
+
 - **pgx v5 5.7.6 → 5.13.0**（MISON-42 / dependabot #6）：本次升级覆盖对 5.7.6 生效的 5 条公告。
   - GHSA-xgrm-4fwx-7qm8 / CVE-2026-33815（critical，CVSS 9.8，`< 5.9.0`）：内存安全缺陷。
   - GHSA-9jj7-4m8r-rfcm / CVE-2026-33816（critical，CVSS 9.8，`< 5.9.0`）：内存安全缺陷。
@@ -721,11 +802,35 @@
     `Rows.Values` 越界 panic。
   - 说明：GHSA-95fj-3fxw-g62g（`require_auth` / `channel_binding` 绕过，high）区间是
     `>= 5.9.0, < 5.12.0`，5.7.6 从未受影响，只是升级跨过的版本区间里顺带包含这个修复。
-  - 仍未修：GHSA-w722-7wvf-5whx（high，`sslmode=verify-ca` 未配根证书时接受任意公信 CA 证书）
-    等 4 条公告要 5.14.0 / 5.14.1 才修，5.13.0 仍在范围内，跟进见 MISON-53。
+  - 后续：这次升级停在 5.13.0，其时 GHSA-w722-7wvf-5whx 等 4 条公告仍未修复（要 5.14.0 / 5.14.1
+    才修），已由 MISON-53 升到 5.14.1 覆盖，见下一条。
   - 出处：GHSA-j38q-h3ph-jjpq、GHSA-95fj-3fxw-g62g、GHSA-w9rp-vfrh-q8vv 是 pgx 的仓库级公告
     （`https://github.com/jackc/pgx/security/advisories/<id>`），GitHub 全局公告库查不到，
     别按 404 判成编号不存在。
+- **pgx v5 5.13.0 → 5.14.1**（MISON-53 跟进，含 5.14.0 与 5.14.1 两个上游版本）：本次升级覆盖
+  5.13.0 仍处在受影响区间的 4 条公告。
+  - GHSA-w722-7wvf-5whx（high，`< 5.14.0`）：`sslmode=verify-ca` 且未配根证书文件时只按系统根证书
+    校验链、不校验主机名，链路上的攻击者可用任意公信 CA 签发的证书冒充数据库并取到口令。
+    5.14.0 起这种配置下 `verify-ca` 也校验主机名（与 `verify-full` 一致），**行为变更**：主机名与
+    服务端证书不符的连接会开始失败；要保留原 `verify-ca` 行为需显式配置服务端根证书
+    （`sslrootcert` / `PGSSLROOTCERT` / `~/.postgresql/root.crt` / `TLSConfig.RootCAs`）。
+    已配根证书的 `verify-ca` 行为不变。
+  - GHSA-xj8m-whmx-jxhc（medium，`< 5.14.0`）：simple 协议下未加引号的标识符没有被当作单个 token——
+    以 `$$` / `$tag$` 结尾（如 `column$$`）被当成 dollar-quote 起点，以 `e` 紧邻引号结尾
+    （如 `name'a'` 里的类型名）被当成 `E''` 起点，sanitizer 的 dollar-quote 跟踪随之错位，后面的
+    占位符被替换，攻击可控的字符串参数可闭合字面量执行任意 SQL。
+  - GHSA-6h54-xp68-7vc5（medium，`< 5.14.0`）：`CopyFrom` 写字段长度时按 int32 截断且不检查范围，
+    编码为 2^32+n 字节的字段以长度 n 送出，PostgreSQL 把剩余字节读成额外的行；约 4 GiB 的构造值
+    配合已知列名即可向目标表注入行。5.14.0 起超过 1,073,741,822 字节（PostgreSQL 上限）的字段直接报错。
+  - GHSA-m6r9-8553-h4xj（medium，`< 5.14.1`）：simple 协议下 `E''` 转义字面量跨续行被读成新的标准
+    字符串，其中的 `\'` 对 sanitizer 结束了字符串、对 PostgreSQL 没有，后续 `$1` 因此被替换成参数值。
+    5.14.1 起 sanitizer 按 PostgreSQL 的方式续读该字符串，并对紧跟在 `E''` 字符串与换行之后的
+    字符串 / `[]byte` / `time.Time` 参数直接报错。
+  - 行为变更与部署影响（含 `verify-ca` 从 5.14.0 起也校验主机名这一条）见上面 `### Changed` 的
+    「`github.com/jackc/pgx/v5` 5.13.0 → 5.14.1」条目，本段只列本次升级覆盖的公告。
+  - 出处：这 4 条同样是 pgx 的仓库级公告（见上一条的出处说明），区间与修复版本按
+    `https://github.com/jackc/pgx/security-advisories/<id>` 实查，逐条行为取自
+    `CHANGELOG.md` 的 5.14.0 / 5.14.1 段（`?ref=v5.14.1`）。
 - **golang-jwt/v5 5.2.1 → 5.4.0**（MISON-42 / dependabot #8）：GHSA-mh63-6h87-95cp
   （high，CVSS 7.5，`>= 5.0.0-rc.1, < 5.2.2`，5.2.2 修复）：header 解析阶段内存放大 DoS。
   升级前 main 停在 5.2.1，即在该公告的受影响区间内。

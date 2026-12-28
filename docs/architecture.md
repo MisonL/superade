@@ -204,6 +204,17 @@ crypto/中间件）、数据库迁移 DDL（migrations/）、run 状态机与验
   harness 的建 agent、项目 Verifier 重绑三处。这两个字段若复用普通 `update`（矩阵缺省放行
   agent/system），实现方就能把自己的 harness 改成与 Verifier 不同、或把 Verifier 重绑到自己
   可控的 agent，等于自己签发「异构第二路」结论。项目的改名/可见性等普通字段不受该收紧影响。
+- **评审者的输入面同样只由人配置**（MISON-46）：锁住「谁是 Verifier」还不够，还得锁住
+  「它读什么」——否则结论仍由 Verifier 本人提交、身份/异构/pending 核验全绿，判断的内容却是
+  实现方写的。三处收口：① 技能绑定按 `authz.VerbSkillBind`（`skill.bind_manage`：user-only +
+  workspace owner/admin），`PUT /api/v1/agents/{id}/skills` 是整组替换（含全解绑），旧口径吃
+  普通 `update` 时任何 agent 都能把 Verifier 的绑定换成自己写的技能；② 技能一旦有绑定，正文
+  PATCH 只放行真人创建者或 owner/admin（`bound_skill_creator_or_admin`）——只收绑定会留下
+  「管理员绑好后再改写」的同效路径；③ `live_note` 的注入方必须是与该 run 相关的一方
+  （`domain.SteerActorAllowed`：人不限、agent 只能注自己名下的 run，其余 fail closed），跨 agent
+  注入整条 403 并回滚，`trigger-preview` 同口径。放行的注入一律带来源：`run.steer` 文本头部
+  标 `来源 <type>:<id> · comment <id>`、回放 steer 节点标注入者、run 提示词的触发评论段标作者。
+  读面不受影响（绑定视图与技能正文成员仍可读，Web/诊断要用）。
 - **换绑即撤销**：人把 `project.verifier_agent_id` 换掉（或清空）后，旧 Verifier 名下的授权
   必须同步失效，否则撤销只是账面——三处都按项目**现行**配置复核：幂等重放只认
   「同 head + 同现行 Verifier」，不符则旧 pending 置 `stale` 并开新行重新计时；
@@ -262,19 +273,23 @@ crypto/中间件）、数据库迁移 DDL（migrations/）、run 状态机与验
   清单先于 git 动作落盘（失败留下的是有清单的半成品，GC 认得），回收成功后清清单并顺带删空的
   workspace 分区目录。回收只认带清单的目录；无清单目录一律保留并计入 `kept_unmarked`。
 - 路径在本 daemon 的布局里不等于目录是本 daemon 建的：准备阶段清理（`RemoveCreatedUnit`，隔离单元
-  失败路径）只在目录为空或带本 run 清单时递归删除；隔离布局接管既有目录同样要求「空目录或本 run
-  清单」——既有非空无主目录（旧版本崩溃留下的现场）显式失败、不写清单、不动内容。
+  失败路径，以及 `prepareWorkdir` 的 `MkdirAll`/首次写清单自身失败——那种目录还没有清单，
+  否则只能永远停在 `kept_unmarked`）只在目录为空或带本 run 清单时递归删除；隔离布局接管既有目录
+  同样要求「空目录或本 run 清单」——既有非空无主目录（旧版本崩溃留下的现场）显式失败、不写清单、
+  不动内容。
 - 终态即回收：`run.done` / `run.failed` 被服务端确认（ack）后，daemon 回收该 run 的
   worktree 注册（`git worktree remove --force`，失败退回删目录 + `git worktree prune`）、
   `superade/run/<runID>` 临时分支（先摘 worktree 再删分支）、目录与清单；证据（转录/用量/
   head_sha/测试退出码）此前已入服务端库，口径 = 证据仍在、工作副本可删。`run.done` 被拒
   （证据门未过 → blocked）或投递失败时**保留现场**——blocked 续跑复用同一副本（MISON-11）。
 - 孤儿巡检：daemon 启动即跑一轮、之后按 `GCInterval`（默认 30m，`--gc-interval` /
-  `SUPERADE_GC_INTERVAL`）巡检；占用中副本续租（`lease_until`，3×巡检间隔），租约过期且
+  `SUPERADE_GC_INTERVAL`）巡检；占用中副本续租（`lease_until`，3×巡检间隔）——续租单调，
+  只把租约往后推、不把既有更长租约改短，租约过期且
   距最近活动（清单创建时间与目录 mtime 较大者）超过保留窗口（默认 24h，`--gc-retention` /
   `SUPERADE_GC_RETENTION`）才回收。非终态退出（blocked / 断线 / 超时）保留的现场由 daemon 把
   租约推到「此刻 + 保留窗口」——窗口从进入保留状态起算，而不是从副本创建起算，所以
-  `--wall-timeout` 大于 `--gc-retention` 时 blocked 现场也不会在答复续跑前被收掉。
+  `--wall-timeout` 大于 `--gc-retention` 时 blocked 现场也不会在答复续跑前被收掉；
+  这一窗口不会被同时撞上的 active 续租覆写回 3×巡检间隔（MISON-54）。
 - 安全边界：根校验拒绝空值、文件系统根、用户主目录、根本身是 git 检出，且守卫跑在 symlink
   解析之后的路径上（指向 `$HOME` / 仓库根的 symlink 不能绕过）；symlink 不跟随、解析后越界的
   路径拒绝；分支删除只认清单里与 run 标识一致的 `superade/run/<runID>`。`git worktree prune`

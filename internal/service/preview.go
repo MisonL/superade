@@ -203,8 +203,17 @@ func (s *Service) PreviewCommentTriggers(ctx context.Context, sub authz.Subject,
 }
 
 // previewSteer 镜像 resolveTriggers 的 ActionSteer 分支：
-// 配额内 + 能力协商通过 → steered；否则降级为后续 run（followup_queued/coalesced）。
+// 主体受限 → 冲突（写路径 403）；配额内 + 能力协商通过 → steered；
+// 否则降级为后续 run（queued/coalesced）。
 func (s *Service) previewSteer(ctx context.Context, sub authz.Subject, q *sqlc.Queries, wsID string, tgt MentionInput, run sqlc.Run, res *PreviewResult) error {
+	// MISON-46：与 resolveTriggers 同口径——非相关方主体的 live_note 写路径整条 403。
+	if !domain.SteerActorAllowed(sub.ActorType, sub.ActorID, run.AgentID) {
+		res.Conflicts = append(res.Conflicts, PreviewConflict{
+			Kind: "run", ID: run.ID, Code: "steer_actor_not_allowed",
+			Message: "只有人或该 run 自己的 agent 可以发 live_note；跨 agent 请改用普通评论/@ 提醒",
+		})
+		return nil
+	}
 	// 预览发起者就是发布时的评论作者：per-source 配额按当前 actor 统计，与写路径同口径。
 	authorType := sub.ActorType
 	perSource, err := q.CountSteerOutcomes(ctx, sqlc.CountSteerOutcomesParams{
@@ -241,7 +250,9 @@ func (s *Service) previewSteer(ctx context.Context, sub authz.Subject, q *sqlc.Q
 	if err != nil {
 		return newError(httpStatusInternal, "count_active_runs", err.Error())
 	}
-	outcome := "followup_queued"
+	// 与 steerDegrade 同词汇：新 run 记 queued（trigger_outcome 的枚举里没有
+	// followup_queued），并入既有未终态 run 记 coalesced。
+	outcome := "queued"
 	if n > 0 {
 		outcome = "coalesced"
 	}

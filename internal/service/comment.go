@@ -206,6 +206,15 @@ func (s *Service) resolveTriggers(
 			// notify / ready_to_merge：只留痕，不产生 trigger_outcome（也没有叫醒任何人）。
 			continue
 		case domain.ActionSteer:
+			// MISON-46：运行中注入只放行与本 run 相关的一方——人可注入任何 run，agent
+			// 只能注入自己名下的 run。跨 agent 注入是把判断内容写进别人（可能就是第二路
+			// 评审者）的上下文，而结论仍署被注入方的名；整条拒（含评论），不让"发出去了
+			// 但没生效"两边各说各话。跨 agent 协作请走普通评论/@ 提醒。
+			if !domain.SteerActorAllowed(sub.ActorType, sub.ActorID, run.AgentID) {
+				return errForbidden("steer_actor_not_allowed",
+					"只有人、或该 run 自己的 agent 可以发 live_note；跨 agent 请改用普通评论/@ 提醒").
+					withDetails("run_id", run.ID, "run_agent", run.AgentID)
+			}
 			if err := s.steerRun(ctx, tx, q, wsID, sub, cm, run); err != nil {
 				return err
 			}
