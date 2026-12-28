@@ -376,6 +376,15 @@
     `internal/vcs`/`internal/desktop`/`cmd/desktop` 目录职责、飞书回推与桌面降级两节信任
     边界、迁移编号表更新；`docs/observability.md` 补两指标目录、Gitee 回读失败告警与
     飞书断线（5.6）/推送失败定位（5.7）runbook。
+- **验收门分级：关键依赖清单变更进 critical**（MISON-52，来源 MISON-42 Verifier 评审的
+  口径盲区留档）：`CriticalPathCatalog` 新增第六类 `critical_dependency`，模式
+  `go.mod`/`go.sum`——依赖清单变更整类判关键路径。此前纯清单 PR 不命中任何模式：
+  pgx 5.7.6→5.13.0（带 4 条未修公告、1 条 high，返工出 MISON-53）即以 standard
+  合入。Verifier 原口径是「清单中升级了 jwt/pgx/websocket 等关键类别直接依赖 →
+  critical」，但分级输入只有变更文件清单、看不见 diff 里改了哪个依赖，收窄需要
+  先引入 diff 内容解析这条新信任通道（MISON-45 同源议题），故按「宁误严不漏放」
+  取超集。`pr_ref.gate_categories` 无取值 CHECK，加类别不需迁移；
+  `TestCatalogIsEnumerable` 的类别枚举与 0017 注释同步，用例先红后绿。
 
 ### Changed
 

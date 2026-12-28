@@ -39,6 +39,13 @@ func TestGateCategoriesCatalog(t *testing.T) {
 		{"合并门与 run 编排", []string{"internal/service/pr.go", "internal/service/run.go"}, []string{CategoryStateMachineGate}},
 		{"门回归用例改名旧路径也算（rename 场景由 service 传两侧路径）",
 			[]string{"internal/handler/cleaned.go"}, nil},
+		// MISON-52（Verifier 分级口径盲区）：纯 go.mod/go.sum 的版本跳变不进任何目录模式，
+		// pgx 5.13.0（带 4 条未修公告、1 条 high）就是这样以 standard 合入的（MISON-42 #6
+		// → 返工出 MISON-53）。清单变更一律 critical；口径是本类按文件收紧前的超集，理由见
+		// acceptance.go 目录注释。
+		{"关键依赖清单变更", []string{"go.mod", "go.sum"}, []string{CategoryCriticalDependency}},
+		{"单独 go.sum 也命中", []string{"go.sum"}, []string{CategoryCriticalDependency}},
+		{"npm 清单不在本口径内（后续评估，见 MISON-52）", []string{"web/package-lock.json"}, nil},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -64,10 +71,12 @@ func TestClassGateFromPaths(t *testing.T) {
 }
 
 func TestCatalogIsEnumerable(t *testing.T) {
-	// 目录本身就是"明确清单"：五个类别必须都在表里，少一类即口径漂移。
+	// 目录本身就是"明确清单"：六个类别必须都在表里，少一类即口径漂移
+	// （critical_dependency 为 MISON-52 增补的第六类）。
 	want := map[string]bool{
 		CategoryAuthzTenancy: false, CategoryMigrationDDL: false,
 		CategoryStateMachineGate: false, CategoryInboundVerify: false, CategoryRelease: false,
+		CategoryCriticalDependency: false,
 	}
 	for _, r := range CriticalPathCatalog {
 		if _, ok := want[r.Category]; !ok {

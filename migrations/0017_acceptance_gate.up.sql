@@ -5,7 +5,8 @@
 --   落库的快照（standard|critical|unknown）。unknown = 拿不到变更清单（VCS 不可达或
 --   host 不支持 diff），合并门按 critical 口径 fail closed——宁可多一道评审/降级留痕，
 --   不可让 authz/迁移/状态机/验签/发版这类高风险面裸奔。
--- gate_categories：命中的关键路径类别（JSONB 字符串数组，取值为 domain 的五个类别）。
+-- gate_categories：命中的关键路径类别（JSONB 字符串数组，取值为 domain 枚举的
+--   关键路径类别；类别集以 CriticalPathCatalog 为准，MISON-52 起含 critical_dependency）。
 -- gate_classified_at：判定时间；head 变更后随重复登记重写。
 --
 -- gate_review_request：第二路评审的完整生命周期（请求→结论/降级）。一条 PR 允许多轮
