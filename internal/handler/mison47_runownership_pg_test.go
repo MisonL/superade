@@ -159,3 +159,42 @@ func TestMison47RunViewHidesLeaseFromForeignAgent(t *testing.T) {
 		t.Fatalf("人类 actor 应看到 lease_epoch=%d，实际 %v", epoch, r.Data["lease_epoch"])
 	}
 }
+
+// TestMison47ForeignPRRegisterREST 覆盖评审返修 F1 的 HTTP 面：agent A 对 B 的
+// run 调 POST /runs/{id}/pr → 403 not_your_run，pr_ref 不落库；owner 自己登记放行
+// （项目无仓库绑定时走 legacy 自动建仓路径，门只收归属、不改登记能力本身）。
+func TestMison47ForeignPRRegisterREST(t *testing.T) {
+	f, user, wsID, ownerID := domainFixture(t)
+	otherID := f.seedAgent(wsID, "Bob")
+	ownerTok := agentToken(t, f, user, wsID, ownerID)
+	otherTok := agentToken(t, f, user, wsID, otherID)
+
+	r := f.call("POST", "/api/v1/issues", user, wsID, map[string]any{
+		"title": "PR 登记越权", "ci_mode": "none",
+	})
+	f.mustStatus(r, http.StatusCreated)
+	issID := r.Data["id"].(string)
+	r = f.call("POST", "/api/v1/runs", user, wsID, map[string]any{"issue_id": issID, "agent_id": ownerID})
+	f.mustStatus(r, http.StatusCreated)
+	runID := r.Data["id"].(string)
+	r = f.call("POST", "/api/v1/runs/"+runID+"/claim", ownerTok, wsID, map[string]any{"runtime_id": "rt-1"})
+	f.mustStatus(r, http.StatusOK)
+
+	prBody := map[string]any{
+		"url": "https://gitlab.example.com/grp/pawn/-/merge_requests/9", "head_sha": "sha-forged",
+		"title": "替别人登 PR",
+	}
+	r = f.call("POST", "/api/v1/runs/"+runID+"/pr", otherTok, wsID, prBody)
+	if r.Status != http.StatusForbidden || r.Err == nil || r.Err.Code != "not_your_run" {
+		t.Fatalf("跨 agent 登记 PR: status=%d err=%+v, want 403/not_your_run", r.Status, r.Err)
+	}
+	var n int
+	if err := f.pool.QueryRow(context.Background(), `SELECT count(*) FROM pr_ref WHERE run_id=$1`, runID).Scan(&n); err != nil || n != 0 {
+		t.Fatalf("越权登记不该落 pr_ref: n=%d err=%v", n, err)
+	}
+	// owner 正路：自己登记成功（201）。
+	f.mustStatus(f.call("POST", "/api/v1/runs/"+runID+"/pr", ownerTok, wsID, map[string]any{
+		"url": "https://gitlab.example.com/grp/mine/-/merge_requests/10", "head_sha": "sha-real",
+		"title": "自己的 PR",
+	}), http.StatusCreated)
+}
