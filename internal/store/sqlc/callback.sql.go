@@ -169,7 +169,7 @@ func (q *Queries) GetPendingClaim(ctx context.Context, arg GetPendingClaimParams
 }
 
 const getRepoByID = `-- name: GetRepoByID :one
-SELECT id, workspace_id, host_kind, external_id, clone_url, default_branch, auth_secret_id, created_at FROM repo WHERE id = $1
+SELECT id, workspace_id, host_kind, external_id, clone_url, default_branch, auth_secret_id, created_at, evidence_trusted FROM repo WHERE id = $1
 `
 
 // 入站回调只有 repo id，先按 id 归属 workspace（租户过滤在归属后进行）。
@@ -185,6 +185,7 @@ func (q *Queries) GetRepoByID(ctx context.Context, id string) (Repo, error) {
 		&i.DefaultBranch,
 		&i.AuthSecretID,
 		&i.CreatedAt,
+		&i.EvidenceTrusted,
 	)
 	return i, err
 }

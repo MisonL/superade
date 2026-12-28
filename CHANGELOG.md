@@ -686,6 +686,30 @@
 
 ### Security
 
+- **关键路径证据与分级的受信源收口（MISON-45，M3.1-G）**：修掉 ADR-019 验收门的一条
+  整段绕过链（MISON-39 复核时自查发现）。此前 `POST /runs/{id}/pr` 在 issue 无项目或项目
+  零 repo 绑定时，会按 agent 自带 URL 自动建一条 `repo` 行——host 不受白名单约束、不带
+  `auth_secret_id`、从未 `verify` 过，而 CI 证据回读（`verified_by=ci`）与分级清单
+  （`gate_class`）都无条件把该行指向的 host 当可信源。实现 agent 拿自己的 token 即可在
+  自有主机按 GitLab API 形状自报「MR tip + pipeline=success + 只碰非关键文件的变更清单」，
+  凑出「CI 绿 + standard + 自合并」的完整假记录，不经 Verifier、不留降级痕、不建返工单，
+  真实仓库从头到尾没被碰过。与 MISON-35 入站验签、ADR-014「不信任内部网络」同一条原则：
+  **受信任的是管理员的配置动作，不是记录存在本身**。
+  - 新列 `repo.evidence_trusted`（迁移 0019，expand-only，默认 TRUE——管理员预置行与既有
+    数据行为不变）；`resolvePRRepo` 自建的行由服务层显式落 FALSE。
+  - 未受信 repo 三处 fail closed：证据回读拒给 `verified_by=ci`（`repo_untrusted`，run 落
+    blocked 留痕）；分级不再向该 host 取变更清单、直接 `unknown`（critical 口径）；agent
+    自合并在合并门复核受信标记（409 `repo_untrusted`，旁路写 standard 也拦）。人终审
+    （直接合并 / human_override）不受影响——人是最高判定。
+  - 转正路径：`POST /repos/{id}/verify` 且 token 校验通过、调用者过 `gate.trust_config`
+    （workspace owner/admin 的真人）才写 TRUE；agent 或普通成员调 verify 只配置 webhook、
+    不授信任。管理员转正后同 head 幂等重放即重算分级（复用 MISON-39 的 unknown 重放重算），
+    无须重推提交。verify 动词的 agent 可达收口另见 MISON-48，本条不依赖它成立。
+  - 部署口径：默认对既有行宽松（视为管理员预置）。更严的部署可在升级后执行
+    `UPDATE repo SET evidence_trusted = false` 再逐库 `verify`，收成显式受信。
+  - host 白名单与「零绑定项目禁派关键路径活」（issue 里的补充口径 2/3）不在本次：白名单要落
+    在 agent 不可写的配置面上才有意义，随 MISON-48 的治理写面收口一起做；本轮的受信标记已
+    独立堵死假记录链，不依赖那两条。
 - **pgx v5 5.7.6 → 5.13.0**（MISON-42 / dependabot #6）：本次升级覆盖对 5.7.6 生效的 5 条公告。
   - GHSA-xgrm-4fwx-7qm8 / CVE-2026-33815（critical，CVSS 9.8，`< 5.9.0`）：内存安全缺陷。
   - GHSA-9jj7-4m8r-rfcm / CVE-2026-33816（critical，CVSS 9.8，`< 5.9.0`）：内存安全缺陷。

@@ -579,14 +579,41 @@ func (s *Service) VerifyRepo(ctx context.Context, sub authz.Subject, repoID stri
 	}
 	out := map[string]any{"repo_id": repo.ID, "vcs": repo.HostKind}
 	// token 校验：客户端支持 Ping 才验；不支持就明说"未验证"，绝不标 verified。
+	tokenVerified := false
 	if pinger, ok := s.vcs.(vcs.Pinger); ok {
 		if perr := pinger.Ping(ctx, ref); perr != nil {
 			return nil, newError(http.StatusUnprocessableEntity, "repo_token_invalid", "仓库凭据校验失败: "+perr.Error())
 		}
+		tokenVerified = true
 		out["token_verified"] = true
 	} else {
 		out["token_verified"] = false
 		out["token_note"] = "vcs 客户端不支持凭据校验，跳过（未验证）"
+	}
+	// MISON-45：受信转正。repo 行只有经管理员核验才配作为 CI 证据回读与验收门分级
+	// 的可信源；PR 登记时 agent 自建的行默认未受信。转正条件两条缺一不可：
+	//   - token 校验通过（上面 Ping 成功；不支持 Pinger 的客户端不算验过）；
+	//   - 调用者过 gate.trust_config 授权（仅 workspace owner/admin 的真人，与
+	//     MISON-39 信任根同口径）。agent 或未提级的人调 verify 只完成 webhook 配置，
+	//     evidence_trusted 不变——否则实现方可以自己给自己签发证据源。
+	// verify 动词本身的 agent 可达收口在 MISON-48；这里不依赖它。
+	trusted := repo.EvidenceTrusted
+	trustPromoted := false
+	if tokenVerified && !trusted {
+		if aerr := s.authorize(ctx, sub, authz.VerbGateTrust, "repo", repo.ID); aerr == nil {
+			updated, uerr := q.SetRepoEvidenceTrusted(ctx, sqlc.SetRepoEvidenceTrustedParams{
+				WorkspaceID: wsID, ID: repo.ID, EvidenceTrusted: true,
+			})
+			if uerr != nil {
+				return nil, newError(httpStatusInternal, "set_repo_trust", uerr.Error())
+			}
+			trusted = updated.EvidenceTrusted
+			trustPromoted = true
+		}
+	}
+	out["evidence_trusted"] = trusted
+	if !trusted && tokenVerified {
+		out["trust_note"] = "token 已验证，但转正受信需 workspace owner/admin 的用户身份（MISON-45）"
 	}
 	secretID, plaintext, err := s.ensureWebhookSecret(ctx, wsID, repo.ID)
 	if err != nil {
@@ -624,7 +651,8 @@ func (s *Service) VerifyRepo(ctx context.Context, sub authz.Subject, repoID stri
 	}
 	out["webhook"] = hook
 	s.auditInboundBestEffort(ctx, wsID, repo.HostKind, repo.ID, "repo.verify",
-		map[string]any{"webhook_configured": hook["configured"]})
+		map[string]any{"webhook_configured": hook["configured"],
+			"evidence_trusted": trusted, "evidence_trust_promoted": trustPromoted})
 	return out, nil
 }
 

@@ -95,21 +95,25 @@ func (q *Queries) CreatePRRef(ctx context.Context, arg CreatePRRefParams) (PrRef
 }
 
 const createRepo = `-- name: CreateRepo :one
-INSERT INTO repo (id, workspace_id, host_kind, external_id, clone_url, default_branch, auth_secret_id)
-VALUES ($1, $2, $3, $4, $5, $6, $7)
-RETURNING id, workspace_id, host_kind, external_id, clone_url, default_branch, auth_secret_id, created_at
+INSERT INTO repo (id, workspace_id, host_kind, external_id, clone_url, default_branch, auth_secret_id, evidence_trusted)
+VALUES ($1, $2, $3, $4, $5, $6, $7, COALESCE($8::boolean, TRUE))
+RETURNING id, workspace_id, host_kind, external_id, clone_url, default_branch, auth_secret_id, created_at, evidence_trusted
 `
 
 type CreateRepoParams struct {
-	ID            string  `json:"id"`
-	WorkspaceID   string  `json:"workspace_id"`
-	HostKind      string  `json:"host_kind"`
-	ExternalID    string  `json:"external_id"`
-	CloneUrl      string  `json:"clone_url"`
-	DefaultBranch string  `json:"default_branch"`
-	AuthSecretID  *string `json:"auth_secret_id"`
+	ID              string  `json:"id"`
+	WorkspaceID     string  `json:"workspace_id"`
+	HostKind        string  `json:"host_kind"`
+	ExternalID      string  `json:"external_id"`
+	CloneUrl        string  `json:"clone_url"`
+	DefaultBranch   string  `json:"default_branch"`
+	AuthSecretID    *string `json:"auth_secret_id"`
+	EvidenceTrusted *bool   `json:"evidence_trusted"`
 }
 
+// evidence_trusted（MISON-45）：CI 证据回读与验收门分级的受信标记。sqlc.narg 缺省
+// （NULL）走列默认 TRUE——管理员预置/既有数据保持受信；agent 在 PR 登记时自建的行
+// 由服务层显式落 false，不得作为 verified_by=ci 与 standard 分级的依据。
 func (q *Queries) CreateRepo(ctx context.Context, arg CreateRepoParams) (Repo, error) {
 	row := q.db.QueryRow(ctx, createRepo,
 		arg.ID,
@@ -119,6 +123,7 @@ func (q *Queries) CreateRepo(ctx context.Context, arg CreateRepoParams) (Repo, e
 		arg.CloneUrl,
 		arg.DefaultBranch,
 		arg.AuthSecretID,
+		arg.EvidenceTrusted,
 	)
 	var i Repo
 	err := row.Scan(
@@ -130,6 +135,7 @@ func (q *Queries) CreateRepo(ctx context.Context, arg CreateRepoParams) (Repo, e
 		&i.DefaultBranch,
 		&i.AuthSecretID,
 		&i.CreatedAt,
+		&i.EvidenceTrusted,
 	)
 	return i, err
 }
@@ -228,7 +234,7 @@ func (q *Queries) GetActiveUnitByRun(ctx context.Context, arg GetActiveUnitByRun
 }
 
 const getFirstProjectRepo = `-- name: GetFirstProjectRepo :one
-SELECT r.id, r.workspace_id, r.host_kind, r.external_id, r.clone_url, r.default_branch, r.auth_secret_id, r.created_at FROM project_repo pr
+SELECT r.id, r.workspace_id, r.host_kind, r.external_id, r.clone_url, r.default_branch, r.auth_secret_id, r.created_at, r.evidence_trusted FROM project_repo pr
 JOIN repo r ON r.id = pr.repo_id AND r.workspace_id = pr.workspace_id
 WHERE pr.workspace_id = $1 AND pr.project_id = $2
 ORDER BY r.created_at
@@ -252,6 +258,7 @@ func (q *Queries) GetFirstProjectRepo(ctx context.Context, arg GetFirstProjectRe
 		&i.DefaultBranch,
 		&i.AuthSecretID,
 		&i.CreatedAt,
+		&i.EvidenceTrusted,
 	)
 	return i, err
 }
@@ -399,7 +406,7 @@ func (q *Queries) GetPRRefForUpdate(ctx context.Context, arg GetPRRefForUpdatePa
 
 const getRepo = `-- name: GetRepo :one
 
-SELECT id, workspace_id, host_kind, external_id, clone_url, default_branch, auth_secret_id, created_at FROM repo WHERE workspace_id = $1 AND id = $2
+SELECT id, workspace_id, host_kind, external_id, clone_url, default_branch, auth_secret_id, created_at, evidence_trusted FROM repo WHERE workspace_id = $1 AND id = $2
 `
 
 type GetRepoParams struct {
@@ -420,12 +427,13 @@ func (q *Queries) GetRepo(ctx context.Context, arg GetRepoParams) (Repo, error) 
 		&i.DefaultBranch,
 		&i.AuthSecretID,
 		&i.CreatedAt,
+		&i.EvidenceTrusted,
 	)
 	return i, err
 }
 
 const getRepoByExternal = `-- name: GetRepoByExternal :one
-SELECT id, workspace_id, host_kind, external_id, clone_url, default_branch, auth_secret_id, created_at FROM repo WHERE workspace_id = $1 AND host_kind = $2 AND external_id = $3
+SELECT id, workspace_id, host_kind, external_id, clone_url, default_branch, auth_secret_id, created_at, evidence_trusted FROM repo WHERE workspace_id = $1 AND host_kind = $2 AND external_id = $3
 `
 
 type GetRepoByExternalParams struct {
@@ -446,6 +454,7 @@ func (q *Queries) GetRepoByExternal(ctx context.Context, arg GetRepoByExternalPa
 		&i.DefaultBranch,
 		&i.AuthSecretID,
 		&i.CreatedAt,
+		&i.EvidenceTrusted,
 	)
 	return i, err
 }
@@ -528,7 +537,7 @@ func (q *Queries) ListPRRefsByRun(ctx context.Context, arg ListPRRefsByRunParams
 }
 
 const listRepos = `-- name: ListRepos :many
-SELECT id, workspace_id, host_kind, external_id, clone_url, default_branch, auth_secret_id, created_at FROM repo WHERE workspace_id = $1 ORDER BY created_at LIMIT $2 OFFSET $3
+SELECT id, workspace_id, host_kind, external_id, clone_url, default_branch, auth_secret_id, created_at, evidence_trusted FROM repo WHERE workspace_id = $1 ORDER BY created_at LIMIT $2 OFFSET $3
 `
 
 type ListReposParams struct {
@@ -555,6 +564,7 @@ func (q *Queries) ListRepos(ctx context.Context, arg ListReposParams) ([]Repo, e
 			&i.DefaultBranch,
 			&i.AuthSecretID,
 			&i.CreatedAt,
+			&i.EvidenceTrusted,
 		); err != nil {
 			return nil, err
 		}
@@ -700,6 +710,37 @@ func (q *Queries) MarkPRRefMerged(ctx context.Context, arg MarkPRRefMergedParams
 		&i.GateClass,
 		&i.GateCategories,
 		&i.GateClassifiedAt,
+	)
+	return i, err
+}
+
+const setRepoEvidenceTrusted = `-- name: SetRepoEvidenceTrusted :one
+UPDATE repo SET evidence_trusted = $3
+WHERE workspace_id = $1 AND id = $2
+RETURNING id, workspace_id, host_kind, external_id, clone_url, default_branch, auth_secret_id, created_at, evidence_trusted
+`
+
+type SetRepoEvidenceTrustedParams struct {
+	WorkspaceID     string `json:"workspace_id"`
+	ID              string `json:"id"`
+	EvidenceTrusted bool   `json:"evidence_trusted"`
+}
+
+// MISON-45：管理员（gate.trust_config 口径）经 POST /repos/{id}/verify 且 token
+// 校验通过时把 repo 转正为受信证据源；只改这一列，不动其它字段。
+func (q *Queries) SetRepoEvidenceTrusted(ctx context.Context, arg SetRepoEvidenceTrustedParams) (Repo, error) {
+	row := q.db.QueryRow(ctx, setRepoEvidenceTrusted, arg.WorkspaceID, arg.ID, arg.EvidenceTrusted)
+	var i Repo
+	err := row.Scan(
+		&i.ID,
+		&i.WorkspaceID,
+		&i.HostKind,
+		&i.ExternalID,
+		&i.CloneUrl,
+		&i.DefaultBranch,
+		&i.AuthSecretID,
+		&i.CreatedAt,
+		&i.EvidenceTrusted,
 	)
 	return i, err
 }

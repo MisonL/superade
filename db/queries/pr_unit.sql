@@ -61,8 +61,18 @@ ON CONFLICT (unit_id, external_url) DO NOTHING;
 SELECT * FROM repo WHERE workspace_id = $1 AND id = $2;
 
 -- name: CreateRepo :one
-INSERT INTO repo (id, workspace_id, host_kind, external_id, clone_url, default_branch, auth_secret_id)
-VALUES ($1, $2, $3, $4, $5, $6, sqlc.narg('auth_secret_id'))
+-- evidence_trusted（MISON-45）：CI 证据回读与验收门分级的受信标记。sqlc.narg 缺省
+-- （NULL）走列默认 TRUE——管理员预置/既有数据保持受信；agent 在 PR 登记时自建的行
+-- 由服务层显式落 false，不得作为 verified_by=ci 与 standard 分级的依据。
+INSERT INTO repo (id, workspace_id, host_kind, external_id, clone_url, default_branch, auth_secret_id, evidence_trusted)
+VALUES ($1, $2, $3, $4, $5, $6, sqlc.narg('auth_secret_id'), COALESCE(sqlc.narg('evidence_trusted')::boolean, TRUE))
+RETURNING *;
+
+-- name: SetRepoEvidenceTrusted :one
+-- MISON-45：管理员（gate.trust_config 口径）经 POST /repos/{id}/verify 且 token
+-- 校验通过时把 repo 转正为受信证据源；只改这一列，不动其它字段。
+UPDATE repo SET evidence_trusted = $3
+WHERE workspace_id = $1 AND id = $2
 RETURNING *;
 
 -- name: CreatePRRef :one

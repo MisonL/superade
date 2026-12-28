@@ -234,6 +234,24 @@ crypto/中间件）、数据库迁移 DDL（migrations/）、run 状态机与验
   （`internal/service/replay.go`）。托管侧 PR 评论走 `gate_pr_delivery` outbox：与降级状态
   同事务入队，只在合并事务提交成功后由投递循环（`MergePR` 即时补投 + `RunGateDeliveryLoop`
   周期兜底）送出，失败退避重试、触顶 `failed` 留 `last_error`——合并回滚绝不留下"已合并"假评论。
+- **证据与分级只读受信源（MISON-45）**：上面两条可信输入（CI 证据、分级清单）读的
+  都是 PR 所属 `repo` 行指向的 host，所以「这条 repo 行是谁建的」必须先于「它答什么」。
+  `POST /runs/{id}/pr` 在项目零绑定时会按 agent 自带 URL 自动建 repo 行——host 不受白名单
+  约束、无凭据、从未核验，若直接当 oracle，实现方拿自己的 token 就能在假 host 上按 GitLab
+  API 形状自报「pipeline=success + 只碰非关键文件」，凑出整条自合并记录。口径（对齐
+  MISON-35 入站验签与 ADR-014「不信任内部网络」）：**受信任的是管理员的配置动作，不是
+  记录存在本身**。落点 `repo.evidence_trusted`（迁移 0019，默认 TRUE——管理员预置行不变；
+  服务层自建行显式落 false）：
+  - 未受信 repo：证据回读直接拒（`repo_untrusted`，拿不到 `verified_by=ci`）、分级不调
+    该 host 直接落 `unknown`（fail closed）、合并门对 agent 再复核一次（409
+    `repo_untrusted`，即便快照被旁路写成 standard 也拦）；人终审不受该标记限制。
+  - 转正只认管理员动作：`POST /repos/{id}/verify` 且 token 校验通过、调用者过
+    `gate.trust_config`（user 且 workspace owner/admin）才写 TRUE；agent 或普通成员调
+    verify 只完成 webhook 配置、不授信（verify 动词本身的 agent 可达收口在 MISON-48，
+    本条不依赖它成立）。
+  - 幂等重放接住转正：unknown 是临时态，管理员 verify 后同 head 重登即重算分级（复用
+    MISON-39 的重放重算机制），无须重推提交；更严的部署可在升级后
+    `UPDATE repo SET evidence_trusted = false` 再逐库 verify，把「默认受信」收成「显式受信」。
 - 人类终审口（review/done/human-override）不经这套门：人仍是最高判定，人工评审打回仍是
   user-only；验收门的自动返修派发走上面 `GateRejectAuthorized` 的服务端专用口。
 

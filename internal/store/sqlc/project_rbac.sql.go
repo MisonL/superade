@@ -238,7 +238,7 @@ func (q *Queries) ListProjectMembers(ctx context.Context, arg ListProjectMembers
 }
 
 const listProjectRepos = `-- name: ListProjectRepos :many
-SELECT r.id, r.workspace_id, r.host_kind, r.external_id, r.clone_url, r.default_branch, r.auth_secret_id, r.created_at FROM project_repo pr
+SELECT r.id, r.workspace_id, r.host_kind, r.external_id, r.clone_url, r.default_branch, r.auth_secret_id, r.created_at, r.evidence_trusted FROM project_repo pr
 JOIN repo r ON r.workspace_id = pr.workspace_id AND r.id = pr.repo_id
 WHERE pr.workspace_id = $1 AND pr.project_id = $2
 ORDER BY r.created_at, r.id
@@ -267,6 +267,7 @@ func (q *Queries) ListProjectRepos(ctx context.Context, arg ListProjectReposPara
 			&i.DefaultBranch,
 			&i.AuthSecretID,
 			&i.CreatedAt,
+			&i.EvidenceTrusted,
 		); err != nil {
 			return nil, err
 		}

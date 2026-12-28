@@ -85,6 +85,9 @@ type Querier interface {
 	CreateNotification(ctx context.Context, arg CreateNotificationParams) (Notification, error)
 	CreatePRRef(ctx context.Context, arg CreatePRRefParams) (PrRef, error)
 	CreateProject(ctx context.Context, arg CreateProjectParams) (Project, error)
+	// evidence_trusted（MISON-45）：CI 证据回读与验收门分级的受信标记。sqlc.narg 缺省
+	// （NULL）走列默认 TRUE——管理员预置/既有数据保持受信；agent 在 PR 登记时自建的行
+	// 由服务层显式落 false，不得作为 verified_by=ci 与 standard 分级的依据。
 	CreateRepo(ctx context.Context, arg CreateRepoParams) (Repo, error)
 	CreateReviewDecision(ctx context.Context, arg CreateReviewDecisionParams) (ReviewDecision, error)
 	// run / lease / run_event 的领域查询（MISON-8：入队 + 状态机 + 租约 CAS）。
@@ -450,6 +453,9 @@ type Querier interface {
 	SetGateRequestVerdict(ctx context.Context, arg SetGateRequestVerdictParams) (GateReviewRequest, error)
 	// 登记/更新 PR 时重写判定快照（head 变了类别可能变）。
 	SetPRGateClass(ctx context.Context, arg SetPRGateClassParams) error
+	// MISON-45：管理员（gate.trust_config 口径）经 POST /repos/{id}/verify 且 token
+	// 校验通过时把 repo 转正为受信证据源；只改这一列，不动其它字段。
+	SetRepoEvidenceTrusted(ctx context.Context, arg SetRepoEvidenceTrustedParams) (Repo, error)
 	SetRunEvidenceOverride(ctx context.Context, arg SetRunEvidenceOverrideParams) (Run, error)
 	SetRunUnitID(ctx context.Context, arg SetRunUnitIDParams) (Run, error)
 	// 终态核验成功（一致或已按价目重算出权威值）后清除 unknown 标记；

@@ -280,9 +280,14 @@ func (s *Service) resolvePRRepo(ctx context.Context, q *sqlc.Queries, wsID strin
 	} else if !errors.Is(err, pgx.ErrNoRows) {
 		return sqlc.Repo{}, "", newError(httpStatusInternal, "get_repo", err.Error())
 	}
+	// MISON-45：agent 在 PR 登记时自建的 repo 行不是受信证据源——host 由 agent
+	// 自带 URL 决定、无凭据、未经管理员核验，只能落 evidence_trusted=false：
+	// 证据回读拒给 verified_by=ci、分级一律 unknown（fail closed）、agent 自合并拒绝。
+	// 管理员经 POST /repos/{id}/verify（token 校验通过）后转正（inbound.go VerifyRepo）。
+	untrusted := false
 	created, err := q.CreateRepo(ctx, sqlc.CreateRepoParams{
 		ID: ids.New(), WorkspaceID: wsID, HostKind: kind, ExternalID: externalID,
-		CloneUrl: cloneURL, DefaultBranch: "main",
+		CloneUrl: cloneURL, DefaultBranch: "main", EvidenceTrusted: &untrusted,
 	})
 	if err != nil {
 		if isUniqueViolation(err) {
@@ -395,6 +400,7 @@ type MergePRInput struct {
 //  2. 证据必须已核验（verified_by 非空），且 PR head 与证据 head 一致（否则 head_sha_mismatch）；
 //  3. ExpectedHeadSHA 给了就必须等于 PR head；
 //  4. agent 自合再走验收门（acceptance.go）：非实现者 403，非 CI 证据 403，
+//     repo 未受信 409（MISON-45：证据与分级的读侧信任根），
 //     关键路径无结论 409（gate_verdict_missing/pending/blocked/stale）；
 //  5. 若装配了 VCS 客户端：先核 MR 实际 tip 仍等于 head（防评审后 PR 又被推进），再调合并 API；
 //  6. 同事务：PR 标 merged、run 推 merged（attempt/消耗、ended_at）、review_decision 留痕
@@ -508,6 +514,18 @@ func (s *Service) mergePRTx(ctx context.Context, tx pgx.Tx, q *sqlc.Queries, wsI
 			return sqlc.PrRef{}, sqlc.Run{}, errForbidden("requires_human_review",
 				"证据非 CI 可信源（无流水线降级或人工旁路），合并必须由人终审").
 				withDetails("verified_by", derefStr(run.EvidenceVerifiedBy), "run_id", run.ID)
+		}
+		// MISON-45：证据与分级这两个可信输入都读 repo 行的 host——自合并前复核受信
+		// 标记，未受信（agent 自建、未经管理员 verify 转正）的 repo 不得成为 agent
+		// 自合并的依据；查不到 repo 同样按未受信 fail closed。人终审不受此限。
+		gateRepo, gerr := q.GetRepo(ctx, sqlc.GetRepoParams{WorkspaceID: wsID, ID: pr.RepoID})
+		if gerr != nil && !errors.Is(gerr, pgx.ErrNoRows) {
+			return sqlc.PrRef{}, sqlc.Run{}, newError(httpStatusInternal, "get_repo", gerr.Error())
+		}
+		if gerr != nil || !gateRepo.EvidenceTrusted {
+			return sqlc.PrRef{}, sqlc.Run{}, errConflict("repo_untrusted",
+				"PR 指向的仓库未受信（agent 自建 repo 行未经管理员 verify 转正），不能作为 CI 证据源与分级依据").
+				withDetails("repo_id", pr.RepoID, "run_id", run.ID)
 		}
 		mode, gerr := s.evaluateGateForAgentMerge(ctx, tx, q, wsID, sub, pr, run, reason)
 		if gerr != nil {

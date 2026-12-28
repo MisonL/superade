@@ -406,14 +406,15 @@ type ProjectRepo struct {
 }
 
 type Repo struct {
-	ID            string    `json:"id"`
-	WorkspaceID   string    `json:"workspace_id"`
-	HostKind      string    `json:"host_kind"`
-	ExternalID    string    `json:"external_id"`
-	CloneUrl      string    `json:"clone_url"`
-	DefaultBranch string    `json:"default_branch"`
-	AuthSecretID  *string   `json:"auth_secret_id"`
-	CreatedAt     time.Time `json:"created_at"`
+	ID              string    `json:"id"`
+	WorkspaceID     string    `json:"workspace_id"`
+	HostKind        string    `json:"host_kind"`
+	ExternalID      string    `json:"external_id"`
+	CloneUrl        string    `json:"clone_url"`
+	DefaultBranch   string    `json:"default_branch"`
+	AuthSecretID    *string   `json:"auth_secret_id"`
+	CreatedAt       time.Time `json:"created_at"`
+	EvidenceTrusted bool      `json:"evidence_trusted"`
 }
 
 type RepoWebhook struct {

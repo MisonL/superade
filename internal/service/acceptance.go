@@ -476,7 +476,13 @@ func (s *Service) GetGateStatus(ctx context.Context, sub authz.Subject, prID str
 //     完整，没有任何文件被核对过，判 standard 就是 fail open。
 func (s *Service) classifyPRGateAtRegister(ctx context.Context, q *sqlc.Queries, wsID string, repo sqlc.Repo, pr sqlc.PrRef) (class string, categories []string, note string, err error) {
 	class = domain.GateClassUnknown
-	if s.vcs == nil {
+	if !repo.EvidenceTrusted {
+		// MISON-45：未受信 repo（agent 在 PR 登记时自建、未经管理员核验）的 host
+		// 不是可信分级 oracle——不再向它取变更清单，直接 unknown fail closed
+		// （合并门按 critical 口径处理）。假 host 把清单说成"只改了非关键文件"
+		// 也换不来 standard。
+		note = "repo_untrusted"
+	} else if s.vcs == nil {
 		note = "vcs_unassembled"
 	} else if dp, ok := s.vcs.(vcs.ChangeFilesProvider); !ok {
 		note = "host_changefiles_unsupported"
