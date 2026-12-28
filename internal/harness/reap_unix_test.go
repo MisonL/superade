@@ -114,6 +114,29 @@ wait
 	}
 }
 
+func TestReapEscalatesWhenLeaderExitsButChildIgnoresSigint(t *testing.T) {
+	// 组长按 SIGINT 退出了，但它用 & 拉起的子进程明确忽略 SIGINT（非交互 shell 的
+	// 异步命令本来就继承 SIGINT=ignore，这里显式写出来让行为与 /bin/sh 实现无关）：
+	// 进程组没空就不能报"sigint 收住了"，要升级到 SIGTERM 把子进程带走。
+	cmd, done, pidFile := startGroup(t, `
+( trap '' INT; exec sleep 60 ) &
+echo $$ > __PIDFILE__
+echo $! >> __PIDFILE__
+wait
+`)
+	pids := pidsFrom(t, pidFile, 3*time.Second)
+	res := reapGroup(cmd, done, 300*time.Millisecond)
+	if res.Escalation != EscalationSigterm {
+		t.Fatalf("组长退出但组内仍有忽略 SIGINT 的子进程时应升级到 SIGTERM，实际 %s", res.Escalation)
+	}
+	if !res.TreeGone || res.ResidualPIDs != 0 {
+		t.Fatalf("升级后应确认整组收干净: %+v", res)
+	}
+	for _, pid := range pids {
+		waitGone(t, pid, 3*time.Second)
+	}
+}
+
 func TestReapEscalatesToSigkill(t *testing.T) {
 	// SIGINT 与 SIGTERM 都被忽略：必须走到 SIGKILL。
 	cmd, done, pidFile := startGroup(t, `
@@ -137,9 +160,17 @@ wait
 }
 
 func TestReapSigintEnoughAndAlreadyGone(t *testing.T) {
-	// 不 trap：SIGINT 一级就收住。
-	cmd, done, _ := startGroup(t, `sleep 60 & wait`)
-	res := reapGroup(cmd, done, 200*time.Millisecond)
+	// 收到 SIGINT 自己把子进程带走再退出：SIGINT 一级就收住。
+	// 不写裸 `sleep 60 & wait`：非交互 shell 的后台命令按 POSIX 继承 SIGINT=ignore，
+	// 组长退了子进程还在，是否升级取决于 /bin/sh 的实现（dash 与 bash 行为不同）。
+	cmd, done, _ := startGroup(t, `
+child=""
+trap 'kill $child 2>/dev/null; exit 0' INT
+sleep 60 &
+child=$!
+wait
+`)
+	res := reapGroup(cmd, done, 500*time.Millisecond)
 	if res.Escalation != EscalationSigint {
 		t.Fatalf("默认应按 SIGINT 收住，实际 %s", res.Escalation)
 	}

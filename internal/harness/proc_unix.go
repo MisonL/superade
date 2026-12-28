@@ -56,6 +56,9 @@ func terminateGroup(cmd *exec.Cmd, grace time.Duration) {
 //     那一瞬读成已清（假绿）。
 //   - 进程组清空用 kill(-pgid,0)==ESRCH 轮询：组长退出后进程组只要还有成员就仍可
 //     寻址，所以这一步专门用来抓 harness 拉起的孙进程。
+//
+// 每一级信号要"组长已退出 + 组已清空"同时成立才算收住；组长退了但组里还有成员
+// （典型：后台子进程忽略 SIGINT）要升级到下一级信号，而不是带着残留收手。
 func reapGroup(cmd *exec.Cmd, done <-chan struct{}, grace time.Duration) ReapResult {
 	if grace <= 0 {
 		grace = defaultKillGrace
@@ -88,8 +91,13 @@ func reapGroup(cmd *exec.Cmd, done <-chan struct{}, grace time.Duration) ReapRes
 		if !waitDone(done, grace) {
 			continue // 子进程没退，升级下一个信号
 		}
-		gone, residual := waitGroupGone(pg, grace)
-		return ReapResult{Escalation: st.name, TreeGone: gone, ResidualPIDs: residual}
+		// 组长退出了不等于组空了：非交互 shell 用 & 拉起的后台子进程按 POSIX 继承
+		// SIGINT=ignore，组长按 SIGINT 退出后它们还活着（CI 的 dash 上实测）。这一级
+		// 要"组长已退出 + 进程组清空"同时成立才算收住；组没空就升级下一级信号，
+		// 不能报一个 sigint + 残留就收手、把还活着的子进程留在机器上。
+		if gone, _ := waitGroupGone(pg, grace); gone {
+			return ReapResult{Escalation: st.name, TreeGone: true}
+		}
 	}
 	// 三级信号都没能收掉（不可中断等待、或子进程已成僵尸等着被 Wait）：
 	// 如实报残留，绝不回 TreeGone=true。
