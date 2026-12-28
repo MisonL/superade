@@ -536,10 +536,11 @@ func TestMison37M3ExitJointE2E(t *testing.T) {
 	reg.Register(harness.QwenCodeAdapter{ExecPath: m37FakeQwen(t, promptFile)})
 	reg.Register(harness.ClaudeCodeAdapter{ExecPath: writeFakeClaude(t)})
 	wsURL := "ws" + strings.TrimPrefix(f.srv.URL, "http") + "/api/v1/daemon/ws"
+	m37WorkRoot := t.TempDir()
 	client, err := daemon.New(daemon.Config{
 		ServerURL: wsURL, Token: agentTok, WorkspaceID: wsID,
 		RuntimeName: "rt-m37", Slots: 1, Registry: reg, HarnessName: "auto",
-		Workdir: t.TempDir(), RepoDir: repoDir, TestCmd: "true",
+		Workdir: m37WorkRoot, RepoDir: repoDir, TestCmd: "true",
 		IdleTimeout: 30 * time.Second, WallTimeout: 30 * time.Second,
 		HeartbeatEvery: 200 * time.Millisecond, ReconnectBackoff: 100 * time.Millisecond,
 	})
@@ -549,6 +550,9 @@ func TestMison37M3ExitJointE2E(t *testing.T) {
 	dctx, dcancel := context.WithCancel(context.Background())
 	defer dcancel()
 	go func() { _ = client.Run(dctx) }()
+	// MISON-40：runA 终态（review）后工作副本应被 daemon 回收；收尾前先等回收落定
+	// （异步 git 操作与 t.TempDir 清理抢同一 .git 会假失败），runB 的 blocked 副本另行断言。
+	t.Cleanup(func() { waitWorkcopyReclaimed(t, m37WorkRoot, repoDir, runA) })
 
 	// --- (11) 国产 harness 跑完 → Gitee CI 回读核验 head_sha → 进待评审（review）。
 	m37WaitRunState(t, f, wsID, runA, "review")
@@ -643,6 +647,19 @@ func TestMison37M3ExitJointE2E(t *testing.T) {
 	}
 	if gotB.EvidenceVerifiedBy != nil && *gotB.EvidenceVerifiedBy == "ci" {
 		t.Fatalf("回读失败不得标 ci 核验通过: %+v", gotB)
+	}
+
+	// MISON-40 反向口径：blocked 不是终态（run.done 被证据门拒），daemon 保留工作副本现场——
+	// 等人答复续跑复用同一副本（MISON-11「blocked 保留 active」），不在此处回收。
+	m37Real := m37WorkRoot
+	if rr, rerr := filepath.EvalSymlinks(m37WorkRoot); rerr == nil {
+		m37Real = rr
+	}
+	if _, serr := os.Stat(filepath.Join(m37Real, runB)); serr != nil {
+		t.Fatalf("blocked 的工作副本应保留现场（续跑复用同一副本）: %v", serr)
+	}
+	if _, serr := os.Stat(filepath.Join(m37Real, runB) + ".superade-workcopy.json"); serr != nil {
+		t.Fatalf("blocked 的归属清单应保留: %v", serr)
 	}
 
 	// --- (15) 观测收口（MISON-37）：指标按有限枚举标签入账。

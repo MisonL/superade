@@ -25,6 +25,7 @@ import (
 
 	"github.com/gorilla/websocket"
 
+	"github.com/superade/superade/internal/daemon/gc"
 	"github.com/superade/superade/internal/daemon/isolation"
 	"github.com/superade/superade/internal/daemon/protocol"
 	"github.com/superade/superade/internal/harness"
@@ -69,6 +70,11 @@ type Config struct {
 	HeartbeatEvery time.Duration
 	// ReconnectBackoff 重连退避起点；测试可调小。
 	ReconnectBackoff time.Duration
+
+	// MISON-40 工作副本回收：GCInterval 是孤儿巡检间隔（0 = 默认 30m；<0 = 关掉巡检，
+	// 终态即时回收仍生效）；GCRetention 是孤儿保留窗口（0 = 默认 24h；<0 = 租约过期即收）。
+	GCInterval  time.Duration
+	GCRetention time.Duration
 }
 
 // Client 是 daemon 客户端。
@@ -107,11 +113,26 @@ func New(cfg Config) (*Client, error) {
 		cfg.Slots = 1
 	}
 	if cfg.Workdir == "" {
-		dir, err := os.MkdirTemp("", "superade-daemon-*")
-		if err != nil {
-			return nil, err
-		}
-		cfg.Workdir = dir
+		// MISON-40：默认根固定为 <临时目录>/superade-daemon，而不是每次 MkdirTemp 的随机目录——
+		// 进程崩溃/被杀留下的工作副本要在下次启动的同一根下才能被启动 GC 收掉（随机根等于永久失联）。
+		cfg.Workdir = filepath.Join(os.TempDir(), "superade-daemon")
+	}
+	// GC 根规范化（绝对路径 + 解析 symlink，macOS 的 /var → /private/var）：daemon 拼出来的
+	// 工作目录路径与 gc 包的越界判定必须同一口径，否则根下路径会因符号链接被误判为越界。
+	if abs, err := filepath.Abs(cfg.Workdir); err == nil {
+		cfg.Workdir = abs
+	}
+	if err := os.MkdirAll(cfg.Workdir, 0o700); err != nil {
+		return nil, err
+	}
+	if real, err := filepath.EvalSymlinks(cfg.Workdir); err == nil {
+		cfg.Workdir = real
+	}
+	if cfg.GCInterval == 0 {
+		cfg.GCInterval = 30 * time.Minute
+	}
+	if cfg.GCRetention == 0 {
+		cfg.GCRetention = gc.DefaultRetention
 	}
 	if cfg.HeartbeatEvery <= 0 {
 		cfg.HeartbeatEvery = 15 * time.Second
@@ -155,7 +176,11 @@ func normalizeHarnesses(cfg Config) ([]harnessEntry, error) {
 }
 
 // Run 是 daemon 主循环：连接 → 服务 → 断线重连，直到 ctx 结束。
+// MISON-40：并行跑工作副本 GC（启动即一轮收崩溃残留，之后按 GCInterval 巡检）。
 func (c *Client) Run(ctx context.Context) error {
+	if c.cfg.GCInterval > 0 {
+		go c.gcLoop(ctx)
+	}
 	backoff := c.cfg.ReconnectBackoff
 	for {
 		if ctx.Err() != nil {
@@ -348,6 +373,7 @@ type runHandle struct {
 	seq        atomic.Int64
 	ackedSeq   atomic.Int64
 	finished   atomic.Bool
+	terminal   atomic.Bool // 已把终态结论（done/failed）上报出 attempt：退出即回收工作副本
 	mu         sync.Mutex
 	journal    []journalEntry // 未确认/重放用的事件日志
 	workdir    string
@@ -469,14 +495,23 @@ func (c *Client) runLoop(conn *wsConn, rh *runHandle) {
 		c.failRun(ctx, rh, "prepare", "isolation_failed", isoErr.Error(), false)
 		return
 	}
-	if unit != nil {
-		defer unit.Recycle()
-	}
 	workdir := filepath.Join(c.cfg.Workdir, rh.runID)
 	if unit != nil {
 		workdir = unit.Dir
+		// 代理随 runLoop 退出必关；目录按下面的终态/保留窗口口径回收（MISON-40 起不再随手删）。
+		defer unit.CloseProxy()
 	}
-	if err := c.prepareWorkdir(ctx, workdir); err != nil {
+	// MISON-40：终态退出（done/failed 已上报，log/diff 已入库）→ 即时回收工作副本；
+	// 非终态退出（blocked 被拒、断线、等 run.prepare/run.start 超时）→ 保留现场，并把保留窗口
+	// 从「进入保留状态」起算（F3），续跑复用同一副本；租约过期后由 GC 巡检按保留窗口收掉。
+	defer func() {
+		if rh.terminal.Load() {
+			c.releaseWorkcopy(workdir)
+			return
+		}
+		c.retainWorkcopy(workdir)
+	}()
+	if err := c.prepareWorkdir(ctx, workdir, rh.runID, unit != nil); err != nil {
 		c.failRun(ctx, rh, "prepare", "workdir_failed", err.Error(), true)
 		return
 	}
@@ -687,8 +722,12 @@ drained:
 	})
 	dcancel()
 	if derr != nil {
-		c.log.Printf("daemon: run.done 上报失败: %v", derr)
+		// 服务端没确认终态（证据门未过 → 落 blocked；或投递失败）：保留工作副本，
+		// 等 blocked 答复后续跑复用同一副本（MISON-11）；长期没人续跑由 GC 保留窗口收掉。
+		c.log.Printf("daemon: run.done 上报失败: %v（工作副本保留，待续跑复用或 GC 保留窗口回收）", derr)
+		return
 	}
+	rh.terminal.Store(true)
 }
 
 const welcomeRenewEvery = 20 // 默认续租间隔（秒）；服务端 welcome 会覆盖
@@ -738,8 +777,10 @@ func (c *Client) failRun(ctx context.Context, rh *runHandle, stage, reason, msg 
 		FailureStage: stage, ReasonCode: reason, Message: msg, Retryable: retryable,
 	})
 	if err != nil {
-		c.log.Printf("daemon: run.failed 上报失败: %v", err)
+		c.log.Printf("daemon: run.failed 上报失败: %v（工作副本保留，待 GC 保留窗口回收）", err)
+		return
 	}
+	rh.terminal.Store(true) // 服务端确认 failed 终态：runLoop 退出时回收工作副本（MISON-40）
 }
 
 func asFailure(err error) *harness.Failure {
@@ -767,42 +808,259 @@ func (c *Client) prepareUnit(runID string) (*isolation.Unit, error) {
 	if err != nil {
 		return nil, err
 	}
-	u, err := pol.PrepareUnit()
+	u, created, err := pol.PrepareUnit()
 	if err != nil {
+		// PrepareUnit 可能已建出（半）目录：按校验过的分区键清理——但只有「空目录」或「带本 run 清单」
+		// 才会真删；既有非空无主目录原样保留、原因落日志（MISON-40 F1，不碰别人的目录）。
+		c.cleanupPreparedDir(ws, runID)
 		return nil, err
 	}
 	u.ChildEnv = pol.Env(u)
 	u.ProcAttr = pol.SysProcAttr()
+	// MISON-40：隔离单元一建好就落归属清单（GC 只认带清单的目录；kind=plain 表示工作副本尚未拉起）。
+	// 已有合法清单（续跑复用同一单元）时不覆盖——worktree 清单里记着 RepoDir/Branch，覆盖会丢续跑信息。
+	m, merr := gc.ReadManifest(u.Dir)
+	if merr != nil {
+		// 无效清单的目录来路不明：不覆盖不接管，显式失败（终止回收路径会保留并记日志）。
+		return nil, fmt.Errorf("isolation: 已有目录的归属清单无效: %w", merr)
+	}
+	if m != nil && m.RunID != runID {
+		return nil, fmt.Errorf("isolation: 目录 %s 的归属清单属于 run %s（本 run %s）", u.Dir, m.RunID, runID)
+	}
+	if m == nil {
+		// MISON-40 F1：没有清单的既有目录不认领——可能是旧版本崩溃留下的唯一现场。
+		// 只有本次新建的空壳（或碰巧空着的既有目录）才写清单接管。
+		if !created && !dirIsEmpty(u.Dir) {
+			return nil, fmt.Errorf("isolation: 目录 %s 已存在、非空且没有 superade 归属清单，拒绝接管（不动既有内容）", u.Dir)
+		}
+		if werr := gc.WriteManifest(u.Dir, gc.Manifest{RunID: runID, WorkspaceID: ws, Kind: gc.KindPlain}); werr != nil {
+			// 清单写不出 = 该目录从此无主（GC 不敢收）：只在新建空壳时收掉它并显式失败。
+			if created {
+				_ = u.Recycle()
+			}
+			return nil, fmt.Errorf("isolation: 写工作副本清单失败: %w", werr)
+		}
+	}
 	c.log.Printf("daemon: run %s 隔离机制: %v -> %s", runID, pol.Applied(u), u.Dir)
 	return u, nil
 }
 
-// prepareWorkdir 准备隔离工作目录：本机仓库 → git worktree（不污染主检出）；
-// 远端地址 → clone；都没有 → 空目录（无仓库场景，证据里的 head_sha 会缺失）。
-func (c *Client) prepareWorkdir(ctx context.Context, workdir string) error {
+// cleanupPreparedDir 清掉 prepareUnit 失败时可能建出的分区目录（按校验过的分区键拼接，只删自己的布局）。
+// gc.RemoveCreatedUnit 自带归属证据要求：非空且无本 run 清单的既有目录不会被递归删，错误落日志。
+func (c *Client) cleanupPreparedDir(ws, runID string) {
+	if err := gc.RemoveCreatedUnit(c.cfg.Workdir, ws, runID); err != nil {
+		c.log.Printf("daemon: 隔离单元失败后未清理目录（保留既有内容）: %v", err)
+	}
+}
+
+// dirIsEmpty 报告目录是否为空（只读目录项判断，无权限读时按非空处理——保守不清）。
+func dirIsEmpty(dir string) bool {
+	entries, err := os.ReadDir(dir)
+	return err == nil && len(entries) == 0
+}
+
+// prepareWorkdir 准备隔离工作目录并写归属清单（MISON-40）：
+//   - 已有本 run 的完成态工作副本（清单 kind=worktree/clone）→ 复用（blocked 续跑/中断续跑）；
+//   - 已有本 run 的目录但只是半成品（kind=plain：隔离单元空壳或上次拉起中途失败）→
+//     空壳就地建副本（保住隔离目录 0700 权限），有残留则清掉重建；
+//   - 已有同名目录但无归属清单、或清单属于别的 run → 拒绝复用/覆盖（可见失败，不碰别人的目录）；
+//   - 本机仓库 → git worktree add -B superade/run/<runID>（分支带 run 标识，ADR-010 §1）；
+//     远端地址 → clone；都没有 → 空目录（无仓库场景，证据里的 head_sha 会缺失）。
+func (c *Client) prepareWorkdir(ctx context.Context, workdir, runID string, isolated bool) error {
+	if fi, err := os.Lstat(workdir); err == nil {
+		if fi.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("工作目录 %s 是 symlink，拒绝使用", workdir)
+		}
+		m, merr := gc.ReadManifest(workdir)
+		if merr != nil {
+			return fmt.Errorf("已有目录取不到合法归属清单: %w", merr)
+		}
+		if m == nil {
+			return fmt.Errorf("目录 %s 已存在但没有 superade 归属清单，拒绝复用或覆盖", workdir)
+		}
+		if m.RunID != runID {
+			return fmt.Errorf("目录 %s 的清单属于 run %s（本 run %s），拒绝复用", workdir, m.RunID, runID)
+		}
+		if m.Kind == gc.KindWorktree || m.Kind == gc.KindClone {
+			c.log.Printf("daemon: run %s 复用已有工作副本（%s）: %s", runID, m.Kind, workdir)
+			return nil
+		}
+		// kind=plain：隔离单元空壳或上次拉起中途失败。
+		if !dirIsEmpty(workdir) {
+			// 半成品残留（上次 clone/worktree 中途失败）——本 run 自己的，清掉重建。
+			if rerr := os.RemoveAll(workdir); rerr != nil {
+				return fmt.Errorf("清理半成品工作目录失败: %w", rerr)
+			}
+			c.log.Printf("daemon: run %s 清理半成品工作目录后重建: %s", runID, workdir)
+		}
+		if rerr := os.Remove(gc.ManifestPath(workdir)); rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
+			return fmt.Errorf("清理半成品清单失败: %w", rerr)
+		}
+	}
+	ws := c.cfg.WorkspaceID
+	if ws == "" {
+		ws = "default"
+	}
+	// MISON-40 F4：先建目录并落归属标记，再做 git 动作——中途失败留下的是「有清单的半成品」，
+	// GC 认得、收得掉；先建副本后写清单的旧序在写清单失败时会留下永久无主残账（worktree 注册与
+	// superade/run/<runID> 分支都在，却没有清单，Release/Pass 都不敢碰）。
+	mode := os.FileMode(0o755)
+	if isolated {
+		mode = 0o700
+	}
+	if err := os.MkdirAll(workdir, mode); err != nil {
+		return err
+	}
+	if isolated {
+		// git 按 umask 建目录会丢权限的情况在此一并兜住：隔离单元必须 0700（MISON-12）。
+		if cerr := os.Chmod(workdir, 0o700); cerr != nil {
+			return fmt.Errorf("隔离目录 0700 权限设置失败: %w", cerr)
+		}
+	}
+	if werr := gc.WriteManifest(workdir, gc.Manifest{RunID: runID, WorkspaceID: ws, Kind: gc.KindPlain}); werr != nil {
+		return fmt.Errorf("写归属清单失败: %w", werr)
+	}
+	// finish 把清单升级到实际形态（worktree/clone）；plain 已写好，无需再写。
+	finish := func(m gc.Manifest) error { return gc.WriteManifest(workdir, m) }
 	switch {
 	case c.cfg.RepoDir != "":
-		if err := os.MkdirAll(filepath.Dir(workdir), 0o755); err != nil {
-			return err
+		branch := gc.RunBranch(runID)
+		repo := c.cfg.RepoDir
+		if abs, aerr := filepath.Abs(repo); aerr == nil {
+			repo = abs
 		}
-		out, err := exec.CommandContext(ctx, "git", "-C", c.cfg.RepoDir, "worktree", "add", "--detach", workdir, "HEAD").CombinedOutput()
+		if real, rerr := filepath.EvalSymlinks(repo); rerr == nil {
+			repo = real
+		}
+		// 先 prune 掉本仓的悬挂注册（目录已不在的），避免旧注册挡住同名分支/路径的 add。
+		if out, perr := c.gitRun(ctx, repo, "worktree", "prune"); perr != nil {
+			c.log.Printf("daemon: git worktree prune（建副本前）失败: %v: %s", perr, out)
+		}
+		out, err := c.gitRun(ctx, repo, "worktree", "add", "-B", branch, workdir, "HEAD")
 		if err != nil {
-			return fmt.Errorf("git worktree add: %v: %s", err, strings.TrimSpace(string(out)))
+			return fmt.Errorf("git worktree add: %v: %s", err, strings.TrimSpace(out))
 		}
-		return nil
+		return finish(gc.Manifest{
+			RunID: runID, WorkspaceID: ws, Kind: gc.KindWorktree, RepoDir: repo, Branch: branch,
+		})
 	case c.cfg.RepoURL != "":
 		args := []string{"clone", "--depth", "1"}
 		if c.cfg.Branch != "" {
 			args = append(args, "--branch", c.cfg.Branch)
 		}
 		args = append(args, c.cfg.RepoURL, workdir)
-		out, err := exec.CommandContext(ctx, "git", args...).CombinedOutput()
-		if err != nil {
-			return fmt.Errorf("git clone: %v: %s", err, strings.TrimSpace(string(out)))
+		if out, err := c.gitRun(ctx, "", args...); err != nil {
+			return fmt.Errorf("git clone: %v: %s", err, strings.TrimSpace(out))
 		}
-		return nil
+		return finish(gc.Manifest{RunID: runID, WorkspaceID: ws, Kind: gc.KindClone})
 	default:
-		return os.MkdirAll(workdir, 0o755)
+		return nil // 无仓库场景：plain 清单已写（目录已建好）
+	}
+}
+
+// gitRun 在 dir 执行 git 子命令（带超时；dir 为空时不加 -C，如 clone）。返回合并输出。
+func (c *Client) gitRun(ctx context.Context, dir string, args ...string) (string, error) {
+	cctx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	defer cancel()
+	full := args
+	if dir != "" {
+		full = append([]string{"-C", dir}, args...)
+	}
+	out, err := exec.CommandContext(cctx, "git", full...).CombinedOutput()
+	return strings.TrimSpace(string(out)), err
+}
+
+// ------------------------------------------------------------ MISON-40 工作副本 GC
+
+// gcLoop 周期回收孤儿工作副本：启动即一轮（收上次崩溃/中断的残留），之后按 GCInterval 巡检。
+// 终态 run 的副本由 runLoop 的 release 即时回收，不等巡检。
+func (c *Client) gcLoop(ctx context.Context) {
+	c.gcPass(ctx)
+	t := time.NewTicker(c.cfg.GCInterval)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			c.gcPass(ctx)
+		}
+	}
+}
+
+// gcPass 跑一轮 GC：占用中的 run 不动并续租；其余带清单的副本在租约过期且超过保留窗口后回收。
+// 删除条数与失败原因逐条进日志（observability.md：daemon 侧复用日志约定，指标只在 server）。
+func (c *Client) gcPass(ctx context.Context) {
+	c.mu.Lock()
+	active := make(map[string]bool, len(c.runs))
+	for id, rh := range c.runs {
+		if !rh.finished.Load() {
+			active[id] = true
+		}
+	}
+	c.mu.Unlock()
+	leaseTTL := 3 * c.cfg.GCInterval
+	if leaseTTL < time.Minute {
+		leaseTTL = time.Minute
+	}
+	rep, err := gc.Pass(gc.Options{
+		Ctx: ctx, Root: c.cfg.Workdir, Retention: c.cfg.GCRetention,
+		Active:             func(runID string) bool { return active[runID] },
+		RefreshActiveLease: true, LeaseTTL: leaseTTL,
+		Logf: func(format string, args ...any) { c.log.Printf("daemon: "+format, args...) },
+	})
+	if err != nil {
+		c.log.Printf("daemon: gc 巡检失败: %v", err)
+		return
+	}
+	c.log.Printf("daemon: gc 巡检 %s", rep.Summary())
+}
+
+// releaseWorkcopy 在 run 终态（done/failed 已上报）即时回收它的工作副本：摘 worktree 注册、
+// 删 run 临时分支、删目录、清清单。失败落日志（不静默），由后续 GC 巡检重试。
+func (c *Client) releaseWorkcopy(workdir string) {
+	if workdir == "" {
+		return
+	}
+	act, err := gc.Release(gc.ReleaseOptions{
+		Root: c.cfg.Workdir, Dir: workdir,
+		Logf: func(format string, args ...any) { c.log.Printf("daemon: "+format, args...) },
+	})
+	if err != nil {
+		c.log.Printf("daemon: 工作副本回收失败 %s: %v（留待后续 GC 巡检重试）", workdir, err)
+		return
+	}
+	if act.Decision == "keep_unmarked" {
+		c.log.Printf("daemon: 工作副本未回收 %s: %s", workdir, act.Reason)
+	}
+}
+
+// retainWorkcopy 在 run 非终态退出（blocked/断线/超时）时保留现场，并把保留窗口从此刻起算
+// （MISON-40 F3）：这类 run 已不在占用表里、不会再被续租，若窗口仍从副本创建时刻起算，
+// --wall-timeout > --gc-retention 时 blocked 现场会在答复续跑前被收掉。
+// 窗口取 GCRetention；若配置为 <=0（「租约过期即收」），保底给 3×GCInterval（至少 1 分钟），
+// 免得刚留下的现场下一轮巡检就没了。
+func (c *Client) retainWorkcopy(workdir string) {
+	if workdir == "" {
+		return
+	}
+	window := c.cfg.GCRetention
+	if window <= 0 {
+		window = 3 * c.cfg.GCInterval
+		if window < time.Minute {
+			window = time.Minute
+		}
+	}
+	applied, err := gc.RetainLease(gc.RetainLeaseOptions{
+		Root: c.cfg.Workdir, Dir: workdir, Window: window,
+		Logf: func(format string, args ...any) { c.log.Printf("daemon: "+format, args...) },
+	})
+	if err != nil {
+		c.log.Printf("daemon: 工作副本保留窗口续期失败 %s: %v（现场仍保留，按原窗口判定）", workdir, err)
+		return
+	}
+	if !applied {
+		c.log.Printf("daemon: 非终态退出但目录没有归属清单，保留窗口未续期: %s", workdir)
 	}
 }
 

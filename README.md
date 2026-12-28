@@ -33,6 +33,7 @@ P1b（M3）各项均已交付，入口如下；端到端联合验收见
 | 验收门分级：关键路径 Verifier 第二路评审 / 60 分钟降级留痕（M3.1，ADR-019） | 已交付 | `superade gate` 子命令、`POST /prs/{id}/gate/requests` 与 `/gate/requests/{id}/verdict`、判定目录 `internal/domain/acceptance.go`、`internal/service/mison39_gate_pg_test.go` |
 | 治理地基：事件脊柱 / RBAC / 多租户 / 回调三要件（P1a） | 已交付 | `internal/audit`、`internal/authz`、`docs/observability.md` |
 | 隔离执行与出网 allowlist（P1a） | 已交付 | `internal/daemon/isolation`、`internal/daemon` 单元目录 |
+| run 工作副本回收（终态即收 / 孤儿巡检 / 手动 gc，ADR-010 §1） | 已交付 | `internal/daemon/gc`、`superade daemon gc --workdir <root> [--apply]`、`--gc-interval/--gc-retention` |
 | 小团队 M2：看板 / 成本归因 / 通知收件箱（P1a 收尾） | 已交付 | `/dashboard/progress`、`/usage`、`/notifications`、`docs/architecture.md`（MISON-26/29 段） |
 | Gitee 代码托管适配（P1b） | 已交付 | `internal/vcs/gitee*.go`、`POST /repos/{id}/verify`（host_kind=gitee）、契约测试 `internal/vcs/gitee_test.go`、`internal/handler/mison30_gitee_inbound_pg_test.go` |
 | 第二 harness：Qwen Code（国产 CLI，P1b） | 已交付 | `internal/harness/qwencode.go`、`superade daemon start --harness auto|qwen-code|claude-code`、`superade doctor` 枚举本机 harness |
@@ -116,6 +117,7 @@ superade review list|approve|reject    # reject 必须 --reason；评审门由�
 superade claim list|bind|dismiss       # 外部身份待认领队列（飞书/Gitee 来件挂起后绑到成员）
 superade skill list|get|create|bind    # 技能最简集：建技能、整组绑定 agent（run 注入正文）
 superade daemon start                  # --harness auto|claude-code|qwen-code；agent token 走 SUPERADE_AGENT_TOKEN
+superade daemon gc --workdir <root>    # 回收 run 工作副本：缺省 dry-run 列清单，--apply 才删；--retention 24h
 superade doctor                        # 四查：server 可达、凭据有效、runtime 在线、本机 harness 枚举
 ```
 
@@ -210,7 +212,7 @@ make clean        # 清掉 bin/ dist/
 | `cmd/desktop` | `superade-desktop`：run / doctor / version（MISON-34 桌面开箱） |
 | `internal/desktop` | 本机进程监管、单实例锁、WebView 检测/降级决策（依赖按 build tag 隔离） |
 | `web/` | Web 端（Next.js + TypeScript + React）：闭环 UI、看板、路由预览、评审 |
-| `internal/daemon` | daemon 客户端与 OS 级最小隔离（单元目录/env 洗除/出网 allowlist） |
+| `internal/daemon` | daemon 客户端与 OS 级最小隔离（单元目录/env 洗除/出网 allowlist）；`gc/` 工作副本回收（旁车清单归属、终态即收、孤儿巡检与安全边界，MISON-40） |
 | `internal/harness` | 执行 harness 适配（Claude Code / Qwen Code）与 registry 选型（`--harness auto`） |
 | `internal/vcs` | 代码托管适配：GitLab / Gitee 客户端、webhook 验签与 provider 路由 |
 | `internal/integration` | 外部生态协议：飞书出站长连接、事件规范化与自检（`feishu/`） |

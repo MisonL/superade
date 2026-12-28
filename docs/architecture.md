@@ -237,6 +237,36 @@ crypto/中间件）、数据库迁移 DDL（migrations/）、run 状态机与验
 - 人类终审口（review/done/human-override）不经这套门：人仍是最高判定，人工评审打回仍是
   user-only；验收门的自动返修派发走上面 `GateRejectAuthorized` 的服务端专用口。
 
+## 工作副本回收（MISON-40 / ADR-010 §1）
+
+- 归属靠旁车清单 `<workdir>.superade-workcopy.json`（`internal/daemon/gc`）：daemon 建 run 工作副本
+  （worktree/clone/plain）时同写，记 run 标识、workspace、kind、主仓路径、临时分支与活跃租约。
+  清单先于 git 动作落盘（失败留下的是有清单的半成品，GC 认得），回收成功后清清单并顺带删空的
+  workspace 分区目录。回收只认带清单的目录；无清单目录一律保留并计入 `kept_unmarked`。
+- 路径在本 daemon 的布局里不等于目录是本 daemon 建的：准备阶段清理（`RemoveCreatedUnit`，隔离单元
+  失败路径）只在目录为空或带本 run 清单时递归删除；隔离布局接管既有目录同样要求「空目录或本 run
+  清单」——既有非空无主目录（旧版本崩溃留下的现场）显式失败、不写清单、不动内容。
+- 终态即回收：`run.done` / `run.failed` 被服务端确认（ack）后，daemon 回收该 run 的
+  worktree 注册（`git worktree remove --force`，失败退回删目录 + `git worktree prune`）、
+  `superade/run/<runID>` 临时分支（先摘 worktree 再删分支）、目录与清单；证据（转录/用量/
+  head_sha/测试退出码）此前已入服务端库，口径 = 证据仍在、工作副本可删。`run.done` 被拒
+  （证据门未过 → blocked）或投递失败时**保留现场**——blocked 续跑复用同一副本（MISON-11）。
+- 孤儿巡检：daemon 启动即跑一轮、之后按 `GCInterval`（默认 30m，`--gc-interval` /
+  `SUPERADE_GC_INTERVAL`）巡检；占用中副本续租（`lease_until`，3×巡检间隔），租约过期且
+  距最近活动（清单创建时间与目录 mtime 较大者）超过保留窗口（默认 24h，`--gc-retention` /
+  `SUPERADE_GC_RETENTION`）才回收。非终态退出（blocked / 断线 / 超时）保留的现场由 daemon 把
+  租约推到「此刻 + 保留窗口」——窗口从进入保留状态起算，而不是从副本创建起算，所以
+  `--wall-timeout` 大于 `--gc-retention` 时 blocked 现场也不会在答复续跑前被收掉。
+- 安全边界：根校验拒绝空值、文件系统根、用户主目录、根本身是 git 检出，且守卫跑在 symlink
+  解析之后的路径上（指向 `$HOME` / 仓库根的 symlink 不能绕过）；symlink 不跟随、解析后越界的
+  路径拒绝；分支删除只认清单里与 run 标识一致的 `superade/run/<runID>`。`git worktree prune`
+  的作用域是整个所绑仓库的注册表（不只 superade 的）：只删指向已消失目录的注册、不删工作树
+  内容，可能顺带清掉其他来源的悬挂注册（如指向未挂载外置盘的）。
+- 运维口子：`superade daemon gc --workdir <root>` 缺省 dry-run 只列动作清单（`--apply` 才删）；
+  每轮删除条数 / 保留原因 / 失败逐条进 daemon 日志，部分失败以 `gc_partial_failure` 非 0 退出。
+- 默认工作目录根固定为 `<TMPDIR>/superade-daemon`（不再每次进程随机 MkdirTemp），
+  崩溃残留才能被下次启动的同一根收掉。
+
 ## 数据库
 
 - PostgreSQL 17；DDL 在 `migrations/NNNN_*.up.sql`（附 `.down.sql`）。已编号：`0001_init`、

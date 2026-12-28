@@ -88,10 +88,11 @@ func TestDaemonWSRunEndToEnd(t *testing.T) {
 
 	wsURL := "ws" + strings.TrimPrefix(f.srv.URL, "http") + "/api/v1/daemon/ws"
 	adapter := harness.ClaudeCodeAdapter{ExecPath: writeFakeClaude(t)}
+	workRoot, repoDir := t.TempDir(), gitRepo(t)
 	client, err := daemon.New(daemon.Config{
 		ServerURL: wsURL, Token: agentTok, WorkspaceID: wsID,
 		RuntimeName: "rt-e2e", Slots: 1, Adapter: adapter,
-		Workdir: t.TempDir(), RepoDir: gitRepo(t), TestCmd: "true",
+		Workdir: workRoot, RepoDir: repoDir, TestCmd: "true",
 		IdleTimeout: 30 * time.Second, WallTimeout: 30 * time.Second,
 		HeartbeatEvery: 200 * time.Millisecond, ReconnectBackoff: 100 * time.Millisecond,
 	})
@@ -162,5 +163,81 @@ func TestDaemonWSRunEndToEnd(t *testing.T) {
 	}
 	if run.HeadSha == nil || *run.HeadSha == "" {
 		t.Fatal("head_sha 应来自 worktree 的 git HEAD")
+	}
+
+	// MISON-40 验收：run 上报终态（进 review 必经 done）后，工作副本即时回收——
+	// worktree 目录、主仓注册表、superade/run/<runID> 临时分支、归属清单都要消失；
+	// 证据（转录/head_sha/测试退出码）已入服务端库（上面断言），工作副本可删。
+	realRoot := workRoot
+	if rr, rerr := filepath.EvalSymlinks(workRoot); rerr == nil {
+		realRoot = rr
+	}
+	runDir := filepath.Join(realRoot, runID)
+	deadline = time.Now().Add(10 * time.Second)
+	for {
+		if _, err := os.Lstat(runDir); os.IsNotExist(err) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("终态后 run 工作目录应被回收，仍存在: %s", runDir)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	// 注册表干净：主检出之外没有残留 worktree。
+	out, err := execCommand("git", "-C", repoDir, "worktree", "list", "--porcelain").CombinedOutput()
+	if err != nil {
+		t.Fatalf("git worktree list: %v: %s", err, out)
+	}
+	if n := strings.Count(string(out), "worktree "); n != 1 {
+		t.Fatalf("worktree 注册表应只剩主检出，实际 %d 条:\n%s", n, out)
+	}
+	// 临时分支删净（分支带 run 标识建、终态随回收消失）。
+	out, err = execCommand("git", "-C", repoDir, "branch", "--list", "superade/run/*").CombinedOutput()
+	if err != nil {
+		t.Fatalf("git branch --list: %v: %s", err, out)
+	}
+	if strings.TrimSpace(string(out)) != "" {
+		t.Fatalf("run 临时分支应被回收:\n%s", out)
+	}
+	// 归属清单同批清掉（GC 不留残账）。
+	if _, err := os.Lstat(runDir + ".superade-workcopy.json"); !os.IsNotExist(err) {
+		t.Fatalf("归属清单应被删除: %v", err)
+	}
+}
+
+// waitWorkcopyReclaimed 等 daemon 把指定 run 的工作副本回收干净（终态 ack 后回收是
+// daemon 侧异步 git 操作：摘 worktree、删 superade/run/<id> 分支、删目录与清单）。
+// 测试收尾前调用，既钉住回收结论，也避免 t.TempDir 清理与回收中的 git 子进程抢 .git 目录。
+func waitWorkcopyReclaimed(t *testing.T, workRoot, repoDir string, runIDs ...string) {
+	t.Helper()
+	real := workRoot
+	if rr, err := filepath.EvalSymlinks(workRoot); err == nil {
+		real = rr
+	}
+	deadline := time.Now().Add(15 * time.Second)
+	for _, id := range runIDs {
+		dir := filepath.Join(real, id)
+		for {
+			_, lerr := os.Lstat(dir)
+			br, _ := execCommand("git", "-C", repoDir, "branch", "--list", "superade/run/"+id).CombinedOutput()
+			if os.IsNotExist(lerr) && strings.TrimSpace(string(br)) == "" {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("run %s 的工作副本未在时限内回收（dir=%s branch=%q）", id, dir, strings.TrimSpace(string(br)))
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+	}
+	out, err := execCommand("git", "-C", repoDir, "worktree", "list", "--porcelain").CombinedOutput()
+	if err != nil {
+		t.Fatalf("git worktree list: %v: %s", err, out)
+	}
+	// 这些 run 的 worktree 注册必须已消失（其它 run 的注册不在本断言范围——
+	// 例如 mison37 里 blocked 保留现场的那份）。
+	for _, id := range runIDs {
+		if strings.Contains(string(out), id) {
+			t.Fatalf("run %s 的 worktree 注册应已回收:\n%s", id, out)
+		}
 	}
 }

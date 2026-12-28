@@ -73,52 +73,72 @@ func containsDotSegment(s string) bool {
 // PrepareUnit 建目录（0700）并按需启动出网代理。目录逃逸防护：结果路径必须
 // 仍在 Root 之下（symlink 解析后同判），否则拒绝 —— 这是"读不到别的 workspace"
 // 的物理前提。
-func (p Policy) PrepareUnit() (*Unit, error) {
+//
+// 返回 created 区分「本次新建」与「路径上已有目录」：既有目录可能是旧版本崩溃留下的
+// 唯一现场（无清单、有内容），调用方据此决定能否写清单认领、失败时能否清理
+// （MISON-40 F1：路径属于本 daemon 的布局 ≠ 目录是本 daemon 建的）。
+func (p Policy) PrepareUnit() (*Unit, bool, error) {
 	dir := filepath.Join(p.Root, p.WorkspaceID, p.RunID)
 	absRoot, err := filepath.Abs(p.Root)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	// Root 尚未存在时 MkdirAll 创建；已存在则先解析 symlink 防 Root 本身被换走。
 	if err := os.MkdirAll(absRoot, 0o700); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if real, rerr := filepath.EvalSymlinks(absRoot); rerr == nil {
 		absRoot = real
 	}
+	created := false
+	if _, serr := os.Lstat(dir); serr != nil {
+		if !errors.Is(serr, os.ErrNotExist) {
+			return nil, false, fmt.Errorf("isolation: 单元目录状态不可确认: %w", serr)
+		}
+		created = true
+	}
 	if err := os.MkdirAll(filepath.Dir(dir), 0o700); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return nil, err
+		return nil, created, err
 	}
 	if real, rerr := filepath.EvalSymlinks(dir); rerr == nil {
 		if !within(absRoot, real) {
-			return nil, fmt.Errorf("isolation: 单元目录逸出 Root: %s", real)
+			return nil, created, fmt.Errorf("isolation: 单元目录逸出 Root: %s", real)
 		}
 		dir = real
 	}
 	info, err := os.Stat(dir)
 	if err != nil {
-		return nil, err
+		return nil, created, err
 	}
 	if perm := info.Mode().Perm(); perm&0o077 != 0 {
-		return nil, fmt.Errorf("isolation: 单元目录权限过宽: %o", perm)
+		return nil, created, fmt.Errorf("isolation: 单元目录权限过宽: %o", perm)
 	}
 	u := &Unit{Dir: dir}
 	if len(p.EgressAllow) > 0 {
 		px, err := StartEgressProxy(p.EgressAllow)
 		if err != nil {
-			return nil, err
+			return nil, created, err
 		}
 		u.proxy = px
 	}
-	return u, nil
+	return u, created, nil
 }
 
 func within(root, target string) bool {
 	t, err := filepath.Rel(root, target)
 	return err == nil && t != ".." && !strings.HasPrefix(t, ".."+string(filepath.Separator))
+}
+
+// CloseProxy 只关出网代理、保留单元目录（幂等）。MISON-40 起目录回收按终态/保留窗口
+// 口径由 daemon GC 负责（gc 包），代理关闭与目录删除解耦：runLoop 任何退出路径都要关代理，
+// 但目录在非终态退出时要保留现场。
+func (u *Unit) CloseProxy() {
+	if u != nil && u.proxy != nil {
+		u.proxy.Close()
+	}
 }
 
 // Recycle 删除单元目录并关代理（幂等）。工作产物必须在回收前完成 push——
@@ -127,9 +147,7 @@ func (u *Unit) Recycle() error {
 	if u == nil {
 		return nil
 	}
-	if u.proxy != nil {
-		u.proxy.Close()
-	}
+	u.CloseProxy()
 	return os.RemoveAll(u.Dir)
 }
 
