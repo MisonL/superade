@@ -167,19 +167,27 @@ func TestReapSigintEnoughAndAlreadyGone(t *testing.T) {
 	// 收到 SIGINT 自己把子进程带走再退出：SIGINT 一级就收住。
 	// 不写裸 `sleep 60 & wait`：非交互 shell 的后台命令按 POSIX 继承 SIGINT=ignore，
 	// 组长退了子进程还在，是否升级取决于 /bin/sh 的实现（dash 与 bash 行为不同）。
-	cmd, done, _ := startGroup(t, `
+	// 等 pid 文件写出来（trap 已装、child 已赋值）再发信号：否则信号可能抢在 trap
+	// 生效前送达，组长按默认动作退出，子进程留下来，用例偶发判成 sigterm（CI 实测）。
+	cmd, done, pidFile := startGroup(t, `
 child=""
 trap 'kill $child 2>/dev/null; exit 0' INT
 sleep 60 &
 child=$!
+echo $$ > __PIDFILE__
+echo $child >> __PIDFILE__
 wait
 `)
+	pids := pidsFrom(t, pidFile, 3*time.Second)
 	res := reapGroup(cmd, done, 500*time.Millisecond)
 	if res.Escalation != EscalationSigint {
 		t.Fatalf("默认应按 SIGINT 收住，实际 %s", res.Escalation)
 	}
 	if !res.TreeGone {
 		t.Fatalf("应为已收干净: %+v", res)
+	}
+	for _, pid := range pids {
+		waitGone(t, pid, 3*time.Second)
 	}
 	// 进程已经自己退出：报 already_gone，不谎报信号链。
 	cmd2, done2, _ := startGroup(t, `exit 0`)
