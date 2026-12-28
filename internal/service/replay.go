@@ -18,6 +18,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -69,6 +70,7 @@ const (
 	MarkerInterrupt       = "interrupt"        // 打断意图已下达
 	MarkerInterruptAck    = "interrupt_ack"    // daemon 已停执行体（run 挂起）
 	MarkerTruncated       = "truncated"        // 该条转录超限，已截断留痕
+	MarkerChunkIncomplete = "chunk_incomplete" // 服务端收尾核验发现分块台账有缺口（返修 N5）
 )
 
 // ReplayUsage 是一条用量上报的逐段值。
@@ -578,6 +580,12 @@ func (s *Service) transcriptItem(ctx context.Context, q *sqlc.Queries, wsID stri
 		Payload: json.RawMessage(append([]byte(nil), re.Payload...)),
 	}
 	switch re.Kind {
+	case runEventChunkIncomplete:
+		// 服务端收尾核验发现的台账缺口（返修 N5）：必须能读出"缺哪几块、自报与实收差多少"，
+		// 并把本场标成有输出缺口（与 truncated 同一条便捷位），否则"看得见"只是多一个 kind。
+		it.Marker = MarkerChunkIncomplete
+		it.Text = chunkIncompleteDigest(re.Payload)
+		it.Truncated = true
 	case runEventCancelRequested, runEventCancelAcked,
 		runEventInterruptRequested, runEventInterruptAcked:
 		it.Marker, it.Text = stopEventNode(re.Kind, re.Payload)
@@ -664,6 +672,51 @@ func stopEventNode(kind string, raw []byte) (marker, text string) {
 			"，信号链="+escalationOf(ack.Escalation)+"，执行体"+goneWord(ack.TreeGone, ack.ResidualPIDs)+"）", replayTextRunes)
 	}
 	return "", ""
+}
+
+// chunkIncompleteDigest 把一条 chunk_incomplete 留痕压成一行可读摘要（缺失位置、台账
+// 自报值与实际值）。payload 由本服务自产，解析失败也只退回 kind，不让回放读不出。
+func chunkIncompleteDigest(raw []byte) string {
+	var f chunkIntegrityFinding
+	if err := json.Unmarshal(raw, &f); err != nil {
+		return runEventChunkIncomplete
+	}
+	gap := "无"
+	switch {
+	case len(f.MissingIndexes) > 0:
+		gap = "缺 " + intsLabel(f.MissingIndexes)
+	case len(f.DuplicateIndexes) > 0:
+		gap = "重复 " + intsLabel(f.DuplicateIndexes)
+	}
+	why := f.Reason
+	if why == "" {
+		why = "unknown"
+	}
+	text := fmt.Sprintf("超限分块核验发现缺口（%s）：该场共 %d 块，收到 %d 块，缺/重：%s；"+
+		"自报保留 %d 字节（实收 %d 字节），full=%s",
+		why, f.Count, f.Received, gap, f.KeptBytes, f.ActualKeptBytes, shortDigest(f.FullSHA256))
+	if f.KeptSHA256 != "" && f.ActualKeptSHA256 != "" && f.KeptSHA256 != f.ActualKeptSHA256 {
+		text += fmt.Sprintf("，自报 kept=%s 与实收 kept=%s 不一致",
+			shortDigest(f.KeptSHA256), shortDigest(f.ActualKeptSHA256))
+	}
+	return clipText(text, replayTextRunes)
+}
+
+// shortDigest 取 sha256:<hex> 的前 12 位十六进制，摘要里够区分又不把整行撑爆。
+func shortDigest(h string) string {
+	if len(h) <= 20 {
+		return h
+	}
+	return h[:19] + "…"
+}
+
+// intsLabel 形如 "3,5"（块序号从 1 起算更贴近人读，这里保留 0 基与封套一致）。
+func intsLabel(xs []int) string {
+	parts := make([]string, 0, len(xs))
+	for _, x := range xs {
+		parts = append(parts, strconv.Itoa(x))
+	}
+	return strings.Join(parts, ",")
 }
 
 func sourceOf(s string) string {

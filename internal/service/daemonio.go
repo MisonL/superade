@@ -657,13 +657,21 @@ func (s *Service) checkRunChunkIntegrity(ctx context.Context, wsID, runID string
 		return nil
 	}
 	type chunkGroup struct {
+		src      string
 		kind     string
 		meta     protocol.ChunkMeta
 		seen     map[int]int
 		text     []byte
 		headDiff bool
+		lastSeq  int64
+		full     bool
 	}
-	groups := map[string]*chunkGroup{}
+	// 按 (src, seq) 连续性切组（返修 N3）：一条超限事件的块是同一事件泵连号送出的，
+	// 所以"同流 + 连号 + 同一场（kind/full_sha256）+ 还没数齐"才算同一场分块。只按
+	// kind+full_sha256 分组会把同一 run 里两次内容完全相同的超限输出并成一组，
+	// 于是每块都"重复"——台账其实是完整的，却被报 duplicate_indexes 误报。
+	var groups []*chunkGroup
+	var cur *chunkGroup
 	for _, row := range rows {
 		meta, ok := protocol.ChunkMetaOf(row.Payload)
 		if !ok {
@@ -673,12 +681,13 @@ func (s *Service) checkRunChunkIntegrity(ctx context.Context, wsID, runID string
 		if kind == "" {
 			kind = row.Kind
 		}
-		key := kind + "\x00" + meta.FullSHA256
-		g := groups[key]
-		if g == nil {
-			g = &chunkGroup{kind: kind, meta: meta, seen: map[int]int{}}
-			groups[key] = g
+		if cur == nil || cur.full || cur.src != row.Src || cur.kind != kind ||
+			cur.meta.FullSHA256 != meta.FullSHA256 || row.Seq != cur.lastSeq+1 {
+			cur = &chunkGroup{src: row.Src, kind: kind, meta: meta, seen: map[int]int{}}
+			groups = append(groups, cur)
 		}
+		g := cur
+		g.lastSeq = row.Seq
 		if g.meta.Count != meta.Count || g.meta.KeptBytes != meta.KeptBytes || g.meta.KeptSHA256 != meta.KeptSHA256 {
 			g.headDiff = true
 		}
@@ -688,6 +697,9 @@ func (s *Service) checkRunChunkIntegrity(ctx context.Context, wsID, runID string
 		}
 		if json.Unmarshal(row.Payload, &envelope) == nil {
 			g.text = append(g.text, envelope.Text...)
+		}
+		if len(g.seen) >= g.meta.Count {
+			g.full = true
 		}
 	}
 	var findings []chunkIntegrityFinding

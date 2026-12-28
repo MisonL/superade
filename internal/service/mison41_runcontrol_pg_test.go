@@ -15,6 +15,7 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -694,6 +695,43 @@ func TestLateControlAckOnConcludedRunIsAbsorbed(t *testing.T) {
 // TestRunDoneVerifiesChunkLedger 验返修 F8：超限事件"少送一块"或"正文与自报哈希对不上"
 // 时，收尾必须由服务端自己算出缺口并留 chunk_incomplete 痕（不阻断收尾）；
 // 齐的场次不多留痕。
+// chunkFindings 读回该 run 上的 chunk_incomplete 留痕（服务端核验结果）。
+func chunkFindings(t *testing.T, svc *Service, h *harness, runID string) []chunkIntegrityFinding {
+	t.Helper()
+	evs, err := svc.ListRunEvents(context.Background(), h.user, runID, 200, 0)
+	if err != nil {
+		t.Fatalf("list: %v", err)
+	}
+	var out []chunkIntegrityFinding
+	for _, ev := range evs {
+		if ev.Kind != runEventChunkIncomplete {
+			continue
+		}
+		var f chunkIntegrityFinding
+		if err := json.Unmarshal(ev.Payload, &f); err != nil {
+			t.Fatalf("decode finding: %v", err)
+		}
+		out = append(out, f)
+	}
+	return out
+}
+
+// chunkNodes 取回放里所有 chunk_incomplete 节点（返修 N5：留痕必须在回放里读得出信息）。
+func chunkNodes(t *testing.T, svc *Service, h *harness, runID string) ([]ReplayItem, bool) {
+	t.Helper()
+	replay, err := svc.RunReplay(context.Background(), h.user, runID, 0)
+	if err != nil {
+		t.Fatalf("replay: %v", err)
+	}
+	var out []ReplayItem
+	for _, it := range replay.Timeline {
+		if it.Marker == MarkerChunkIncomplete {
+			out = append(out, it)
+		}
+	}
+	return out, replay.OutputTruncated
+}
+
 func TestRunDoneVerifiesChunkLedger(t *testing.T) {
 	ctx := context.Background()
 	raw := []byte(`{"text":"` + strings.Repeat("<a>", 120*1024) + `"}`)
@@ -724,25 +762,6 @@ func TestRunDoneVerifiesChunkLedger(t *testing.T) {
 			}
 		}
 	}
-	findings := func(t *testing.T, svc *Service, h *harness, runID string) []chunkIntegrityFinding {
-		t.Helper()
-		evs, err := svc.ListRunEvents(ctx, h.user, runID, 200, 0)
-		if err != nil {
-			t.Fatalf("list: %v", err)
-		}
-		var out []chunkIntegrityFinding
-		for _, ev := range evs {
-			if ev.Kind != runEventChunkIncomplete {
-				continue
-			}
-			var f chunkIntegrityFinding
-			if err := json.Unmarshal(ev.Payload, &f); err != nil {
-				t.Fatalf("decode finding: %v", err)
-			}
-			out = append(out, f)
-		}
-		return out
-	}
 
 	// 场景 A：最后一块没送出去 → missing_indexes，且缺口位置、原文指纹都能对上。
 	hA, _, svcA := controlHarness(t)
@@ -756,7 +775,7 @@ func TestRunDoneVerifiesChunkLedger(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("分块缺口只留痕，不该阻断收尾: %v", err)
 	}
-	fs := findings(t, svcA, hA, runA.ID)
+	fs := chunkFindings(t, svcA, hA, runA.ID)
 	if len(fs) != 1 {
 		t.Fatalf("应恰好 1 条 chunk_incomplete，实际 %d", len(fs))
 	}
@@ -773,6 +792,24 @@ func TestRunDoneVerifiesChunkLedger(t *testing.T) {
 	if got, _ := svcA.GetRun(ctx, hA.user, runA.ID); got.State != domain.RunReview {
 		t.Fatalf("留痕不该改变收尾结果: %s", got.State)
 	}
+	// 返修 N5：留痕必须在回放里读得出信息——有节点、有摘要、并置 output_truncated。
+	nodes, outTrunc := chunkNodes(t, svcA, hA, runA.ID)
+	if len(nodes) != 1 {
+		t.Fatalf("回放应有 1 个 chunk_incomplete 节点，实际 %d", len(nodes))
+	}
+	if !outTrunc {
+		t.Fatal("有分块缺口时回放结果应置 output_truncated")
+	}
+	if !nodes[0].Truncated {
+		t.Fatal("chunk_incomplete 节点自身应标 truncated")
+	}
+	wantGap := fmt.Sprintf("缺 %d", len(chunks)-1)
+	if !strings.Contains(nodes[0].Text, "missing_indexes") || !strings.Contains(nodes[0].Text, wantGap) {
+		t.Fatalf("节点摘要要写明缺口的 reason 与块序号: %q", nodes[0].Text)
+	}
+	if !strings.Contains(nodes[0].Text, fmt.Sprintf("共 %d 块", len(chunks))) {
+		t.Fatalf("节点摘要应带台账规模（共几块/收到几块）: %q", nodes[0].Text)
+	}
 
 	// 场景 B：块齐、正文与自报一致 → 不多留痕（守卫不会误报）。
 	hB, _, svcB := controlHarness(t)
@@ -786,8 +823,11 @@ func TestRunDoneVerifiesChunkLedger(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("done: %v", err)
 	}
-	if fs := findings(t, svcB, hB, runB.ID); len(fs) != 0 {
+	if fs := chunkFindings(t, svcB, hB, runB.ID); len(fs) != 0 {
 		t.Fatalf("完整的分块场次不该留痕: %+v", fs)
+	}
+	if nodes, _ := chunkNodes(t, svcB, hB, runB.ID); len(nodes) != 0 {
+		t.Fatalf("完整场次不该在回放里冒出 chunk_incomplete 节点: %+v", nodes)
 	}
 
 	// 场景 C：块齐但正文与自报 kept_sha256 不符 → kept_sha256_mismatch（服务端自己算）。
@@ -802,11 +842,101 @@ func TestRunDoneVerifiesChunkLedger(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("done: %v", err)
 	}
-	fs = findings(t, svcC, hC, runC.ID)
+	fs = chunkFindings(t, svcC, hC, runC.ID)
 	if len(fs) != 1 || fs[0].Reason != "kept_sha256_mismatch" {
 		t.Fatalf("自报哈希与送到的正文不符应留 kept_sha256_mismatch: %+v", fs)
 	}
 	if fs[0].ActualKeptSHA256 == fs[0].KeptSHA256 {
 		t.Fatalf("留痕要同时给出自报值与实际值: %+v", fs[0])
+	}
+	// 摘要里也要能看见"自报与实收哈希不一致"这件事，而不是只有一个 kind 文本。
+	if nodes, _ := chunkNodes(t, svcC, hC, runC.ID); len(nodes) != 1 ||
+		!strings.Contains(nodes[0].Text, "kept_sha256_mismatch") {
+		t.Fatalf("回放节点应写明 kept_sha256_mismatch: %+v", nodes)
+	}
+}
+
+// TestChunkLedgerGroupsBySequence 验返修 N3：同一 run 里两次内容完全相同的超限输出
+// 各自台账都齐时，不能被并成一组误报 duplicate_indexes——分组按 (src, seq) 连续性切，
+// 而不是只按 kind + full_sha256。
+func TestChunkLedgerGroupsBySequence(t *testing.T) {
+	h, _, svc := controlHarness(t)
+	ctx := context.Background()
+	proj := h.project()
+	iss := h.issueWith(h.user, proj.ID, "none")
+	run, _ := h.enqueue(h.user, iss.ID, "agent-1")
+	epoch := h.toWorking(run.ID)
+
+	raw := []byte(`{"text":"` + strings.Repeat("<a>", 120*1024) + `"}`)
+	chunks := protocol.SplitEventChunks("assistant", raw, protocol.MaxEventPayloadBytes)
+	if len(chunks) < 3 {
+		t.Fatalf("用例需要多块，实际 %d", len(chunks))
+	}
+	seq := int64(0)
+	send := func(skip int) {
+		for i, ch := range chunks {
+			if i == skip {
+				continue
+			}
+			payload, perr := ch.Payload()
+			if perr != nil {
+				t.Fatalf("payload: %v", perr)
+			}
+			seq++
+			if _, err := svc.ReportRunEvent(ctx, h.agent1, RunEventInput{
+				RunID: run.ID, Epoch: *epoch, Seq: seq, Kind: "assistant", Payload: payload,
+			}); err != nil {
+				t.Fatalf("seq=%d: %v", seq, err)
+			}
+		}
+	}
+	// 同一场原文连送两遍（第二遍是另一条事件，seq 紧接其后）：两遍都齐 → 无缺口。
+	send(-1)
+	send(-1)
+	if _, err := svc.RunDone(ctx, h.agent1, RunDoneInput{
+		RunID: run.ID, Epoch: *epoch, Evidence: *goodEvidence(),
+	}); err != nil {
+		t.Fatalf("done: %v", err)
+	}
+	if fs := chunkFindings(t, svc, h, run.ID); len(fs) != 0 {
+		t.Fatalf("内容重复不该被误判成同一场的重复块: %+v", fs)
+	}
+
+	// 反向对照：新 run 里送两场、最后一场漏掉最后一块，缺口必须仍然报得出来
+	// （说明"按连续性切组"不是把核验整个关掉）。
+	h2, _, svc2 := controlHarness(t)
+	proj2 := h2.project()
+	iss2 := h2.issueWith(h2.user, proj2.ID, "none")
+	run2, _ := h2.enqueue(h2.user, iss2.ID, "agent-1")
+	epoch2 := h2.toWorking(run2.ID)
+	seq2 := int64(0)
+	sendOne := func(skip int) {
+		for i, ch := range chunks {
+			if i == skip {
+				continue
+			}
+			payload, perr := ch.Payload()
+			if perr != nil {
+				t.Fatalf("payload: %v", perr)
+			}
+			seq2++
+			if _, err := svc2.ReportRunEvent(ctx, h2.agent1, RunEventInput{
+				RunID: run2.ID, Epoch: *epoch2, Seq: seq2, Kind: "assistant", Payload: payload,
+			}); err != nil {
+				t.Fatalf("seq=%d: %v", seq2, err)
+			}
+		}
+	}
+	sendOne(-1)
+	sendOne(len(chunks) - 1)
+	if _, err := svc2.RunDone(ctx, h2.agent1, RunDoneInput{
+		RunID: run2.ID, Epoch: *epoch2, Evidence: *goodEvidence(),
+	}); err != nil {
+		t.Fatalf("done: %v", err)
+	}
+	fs := chunkFindings(t, svc2, h2, run2.ID)
+	if len(fs) != 1 || fs[0].Reason != "missing_indexes" || len(fs[0].MissingIndexes) != 1 ||
+		fs[0].MissingIndexes[0] != len(chunks)-1 {
+		t.Fatalf("漏一块仍要报 missing_indexes，实际 %+v", fs)
 	}
 }

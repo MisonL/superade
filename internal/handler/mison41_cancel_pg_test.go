@@ -222,8 +222,9 @@ func TestMison41CancelRunningHarnessE2E(t *testing.T) {
 	runID := r.Data["id"].(string)
 
 	pidFile := filepath.Join(t.TempDir(), "pids")
+	workRoot := t.TempDir()
 	wsURL := "ws" + strings.TrimPrefix(f.srv.URL, "http") + "/api/v1/daemon/ws"
-	startDaemon(t, f, wsURL, agentTok, wsID, "rt-cancel", writeStubbornHarness(t, pidFile), t.TempDir())
+	startDaemon(t, f, wsURL, agentTok, wsID, "rt-cancel", writeStubbornHarness(t, pidFile), workRoot)
 
 	// 等 run 真跑起来（working）且假 harness 把它自己和一个子进程都登记了。
 	waitRunState(t, f, wsID, runID, "working")
@@ -245,6 +246,10 @@ func TestMison41CancelRunningHarnessE2E(t *testing.T) {
 
 	// 进程树真的没了（harness 本体 + 它拉起的 sleep，脚本会睡 120s，没杀掉就会一直在）。
 	waitPidsGone(t, pids, 10*time.Second)
+
+	// MISON-41 × MISON-40 的接缝（评审 N1）：取消且 tree_gone=true → 终态即收，
+	// daemon 的 runLoop 退出后释放该 run 的工作副本（目录消失）。
+	waitPathGone(t, filepath.Join(workRoot, runID), 15*time.Second)
 
 	// 租约已收（不留一个还能续租的代次给后来者）。
 	lease, err := f.q.GetLease(context.Background(), runID)
@@ -614,8 +619,9 @@ func TestMison41InterruptRunningHarnessE2E(t *testing.T) {
 	runID := r.Data["id"].(string)
 
 	pidFile := filepath.Join(t.TempDir(), "pids")
+	workRoot := t.TempDir()
 	wsURL := "ws" + strings.TrimPrefix(f.srv.URL, "http") + "/api/v1/daemon/ws"
-	startDaemon(t, f, wsURL, agentTok, wsID, "rt-interrupt", writeInterruptibleHarness(t, pidFile), t.TempDir())
+	startDaemon(t, f, wsURL, agentTok, wsID, "rt-interrupt", writeInterruptibleHarness(t, pidFile), workRoot)
 	waitRunState(t, f, wsID, runID, "working")
 	pids := readPids(t, pidFile, 1, 10*time.Second)
 
@@ -649,6 +655,11 @@ func TestMison41InterruptRunningHarnessE2E(t *testing.T) {
 	if ack.SessionRef == "" || ack.RequestID == "" {
 		t.Fatalf("打断 ack 应带回会话引用与 request_id（续跑与配平用）: %+v", ack)
 	}
+	// MISON-41 × MISON-40 的接缝（评审 N1）：打断落非终态 interrupted，持有者后续可能带
+	// 同代次 epoch 续跑、孤儿重派也会复用同一 run 的副本——即便 tree_gone=true 也保留现场，
+	// 不能按终态即收删掉工作副本（否则下面这条 working 续跑就没有副本可用了）。
+	workcopy := filepath.Join(workRoot, runID)
+	keepWorkcopy(t, workcopy, 1500*time.Millisecond)
 	// 返修 F4：打断 ack 不再释放租约——interrupted 仍是占用态，续跑（→working）与
 	// 取消（→cancelling）都要持有者带同一代次 epoch 走，围栏要求租约未过期；
 	// ack 就释放等于把两条边只对发起者以外的人挡死。
@@ -711,6 +722,36 @@ wait $child
 		t.Fatalf("write fake harness: %v", err)
 	}
 	return bin
+}
+
+// waitPathGone 轮询等路径消失（回收/删除是 runLoop 退出后的异步动作）。
+func waitPathGone(t *testing.T, path string, within time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(within)
+	for {
+		if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%s 在 %s 内没有被回收（仍存在）", path, within)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+}
+
+// keepWorkcopy 在窗口内持续确认路径仍存在（应该保留的现场不能悄悄被收掉）。
+func keepWorkcopy(t *testing.T, path string, window time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(window)
+	for {
+		if _, err := os.Stat(path); err != nil {
+			t.Fatalf("工作副本 %s 应被保留但不见了: %v", path, err)
+		}
+		if time.Now().After(deadline) {
+			return
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
 }
 
 func mustData(t *testing.T, r envResp) json.RawMessage {

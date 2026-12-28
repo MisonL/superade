@@ -18,9 +18,16 @@ func TestPrepareUnitPermissionsAndConfinement(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	u, err := p.PrepareUnit()
+	u, created, err := p.PrepareUnit()
 	if err != nil {
 		t.Fatal(err)
+	}
+	if !created {
+		t.Fatal("首次 PrepareUnit 应报 created=true（调用方据此判定能否接管/清理）")
+	}
+	// 既有目录再走一遍：必须报 created=false，否则 daemon 会把别人的现场当半成品清掉（MISON-40 F1）。
+	if _, created2, err := p.PrepareUnit(); err != nil || created2 {
+		t.Fatalf("既有目录 PrepareUnit 应报 created=false: created=%v err=%v", created2, err)
 	}
 	info, err := os.Stat(u.Dir)
 	if err != nil {
@@ -62,7 +69,7 @@ func TestSymlinkEscapeRejected(t *testing.T) {
 		t.Fatal(err)
 	}
 	p, _ := New(Policy{Root: root, WorkspaceID: "ws", RunID: "run1"})
-	if _, err := p.PrepareUnit(); err == nil {
+	if _, _, err := p.PrepareUnit(); err == nil {
 		t.Fatal("symlink escape accepted")
 	}
 	_ = outside
@@ -81,7 +88,7 @@ func TestEnvScrubKeepsSecretsOut(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	u, err := p.PrepareUnit()
+	u, _, err := p.PrepareUnit()
 	if err != nil {
 		t.Fatal(err)
 	}

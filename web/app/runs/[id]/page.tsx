@@ -23,6 +23,7 @@ const markerTone: Partial<Record<ReplayMarker, string>> = {
   inquire: "accent", answered: "ok", rework: "bad", pr: "accent",
   cancel_requested: "warn", cancel_ack: "warn",
   interrupt: "warn", interrupt_ack: "warn", truncated: "warn",
+  chunk_incomplete: "bad",
 };
 
 const srcLabel: Record<ReplayItem["src"], string> = {

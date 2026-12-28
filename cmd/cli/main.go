@@ -39,6 +39,7 @@ commands:
   gate request|verdict|show|merge 验收门（ADR-019）：关键路径第二路评审请求/Verifier 结论/状态/实现 agent 过门自合并
   claim list|bind|dismiss         外部身份待认领队列：列/绑定（--me 或 --user）/忽略
   daemon start                    前台启动本机 runtime（token 走 SUPERADE_AGENT_TOKEN）
+  daemon gc --workdir <root>      回收工作副本（默认 dry-run 列清单，--apply 才删；--retention 24h）
   doctor                          三查：server 可达、凭据有效、runtime 在线
   skill list|get|create|bind      技能：列/看（含正文）/建（多行走 --content-file）/整组绑定 agent（--agent --skills a,b；--skills "" 全解绑）
 

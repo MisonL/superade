@@ -117,7 +117,8 @@ export type ReplayMarker =
   | "rework_queued" | "review_requested" | "merged" | "lease_lost" | "fenced_reject"
   | "override" | "cost_check" | "pr" | "review_approve" | "review_reject"
   | "inquire" | "answered" | "rework" | "gate_review" | "gate_downgrade"
-  | "cancel_requested" | "cancel_ack" | "interrupt" | "interrupt_ack" | "truncated";
+  | "cancel_requested" | "cancel_ack" | "interrupt" | "interrupt_ack" | "truncated"
+  | "chunk_incomplete";
 
 export interface ReplayUsageSeg {
   model?: string; provider_id?: string;

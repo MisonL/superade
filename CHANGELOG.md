@@ -69,6 +69,17 @@
     `cancel_ack` / `interrupt` / `interrupt_ack` / `truncated` 标记，超限分块节点带
     字节数与两个哈希；回放结果新增 `output_truncated` 让"本场有输出被截"在 run 页
     一眼可见，issue 页补「打断」按钮并把「取消」覆盖到 `interrupted`。
+  - 与 MISON-40 工作副本回收的接缝（评审 N1，合并 main 时定口径）：收口回执不一律当
+    "终态即收"——只有「取消 + `tree_gone=true`」才置 `terminal`（runLoop 退出即
+    `releaseWorkcopy`）；`tree_gone=false`（`no_record`/`timeout`/仍有残留）保留现场交 GC
+    保留窗口，打断（非终态挂起）即便 `tree_gone=true` 也保留（`stopReclaimsWorkcopy`）。
+  - 分块核验收口（评审 N3/N5）：`chunk_incomplete` 分组按 `(src, seq)` 连续性切——同一
+    run 里两次内容完全相同的超限输出不再被并成一组误报 `duplicate_indexes`；回放新增
+    `chunk_incomplete` 标记与摘要（缺口 reason、缺/重块序号、自报与实收字节/哈希），并把
+    有缺口的本场置 `output_truncated`（web 补 marker tone）。
+  - 已登记、本期未做的收口项见 ADR-020「边界」：N4 核验一次性把该场正文读进内存且无预算、
+    N6 只在 `run.done` 收尾核验、N7 迟到回执被吸收时不留事件、N9 封套 `v` 与
+    `protocol.Version` 的兼容口径；N8（`queued/deferred/blocked` 跨 agent 取消）登记在 MISON-47。
   - 已知边界（登记 MISON-51，未在本条修复）：`cancelling` 的自动兜底仍走租约过期回收
     （`RecoverExpiredLeases`），没有与租约无关的 ack 超时 sweep——"孤儿 run 被人工取消"
     若那台 daemon 永不再回连，只能靠重连补投或人工 `POST /runs/{id}/transitions` 收口；
@@ -83,6 +94,51 @@
     并落 cancelled、掉线期间的取消重连后补投收口（`no_record` 不谎报收干净）、超限输出
     分块截断且 `log_hash` 不变、打断走 SIGINT 软停并可续跑/再取消收口；另用原始 WS 客户端
     验 attach 应答带回 `control`、非持有者 runtime 不收控制帧、跨 agent 取消/打断 403）。
+- **run 工作副本回收（daemon GC）**（MISON-40，M3.1-B / ADR-010 §1「隔离工作副本，结束回收（并入
+  daemon GC）」）：补齐 P1 遗留的"结束回收"缺口，杜绝任务目录与 worktree 注册无限堆积。
+  - 归属清单：daemon 建 run 工作副本时在同级写 `.superade-workcopy.json` 旁车清单
+    （run 标识、workspace、kind=worktree/clone/plain、主仓路径、临时分支、活跃租约），
+    回收只认带清单的目录；无清单目录一律保留并计入 `kept_unmarked`——绝不递归删除不属于自己的路径。
+    「路径在 daemon 的布局里」不等于目录是 daemon 建的：准备阶段清理（`RemoveCreatedUnit`）
+    只在目录为空或带本 run 清单时递归删；隔离布局接管既有目录同样要求空目录或本 run 清单，
+    既有非空无主目录（崩溃现场）显式失败、不写清单、不动内容。清单先于 git 动作落盘，
+    写/建失败留下的是有清单的半成品（GC 认得），不是永久无主残账；回收成功后顺带删空分区目录。
+  - 终态即回收：`run.done` / `run.failed` 被服务端确认（ack）后回收 worktree 注册（
+    `git worktree remove --force` → 失败退回删目录 + `git worktree prune`，不留悬挂注册）、
+    临时分支 `superade/run/<runID>`（摘注册之后才删，避免 git 拒绝占用分支）、目录与清单；
+    证据链（转录/用量/head_sha/测试退出码）此前已入服务端库，口径 = 证据仍在、工作副本可删。
+    `run.done` 被拒（证据门未过 → 落 blocked）或投递失败时保留现场——blocked 续跑复用同一
+    副本（MISON-11「blocked 保留 active」），长期没人续跑由 GC 保留窗口收掉
+    （mison37 联合验收里现成钉了这条反向口径）。
+  - 工作副本形态对齐 ADR-010 §1：本机仓从 `git worktree add --detach` 改为
+    `-B superade/run/<runID>`（分支带 run 标识，与服务端 `workspace_unit` 记录一致）；
+    崩溃/打回留下的半成品（kind=plain）由同 run 下次认领清掉重建；
+    已有目录无清单/清单属于别的 run 时拒绝复用覆盖（可见失败，不碰别人的目录）。
+  - 孤儿巡检：daemon 启动即跑一轮 GC、之后每 `--gc-interval`（默认 30m，env
+    `SUPERADE_GC_INTERVAL`）巡检；占用中的 run 保留并续租（`lease_until`），租约过期且超过保留
+    窗口（`--gc-retention` 默认 24h，env `SUPERADE_GC_RETENTION`，按清单创建时间与目录 mtime
+    较大者起算）的孤儿才被回收；窗口内保留现场（blocked 续跑复用同一副本、人工排障）。
+    非终态退出（blocked / 断线 / 超时）保留的现场，由 daemon 把租约推到「此刻 + 保留窗口」——
+    窗口从进入保留状态起算而不是从副本创建起算，`--wall-timeout` 大于 `--gc-retention` 时
+    也不会在答复续跑前被收掉。
+  - 默认工作目录根从"每次进程随机 MkdirTemp"改为固定 `<TMPDIR>/superade-daemon`——
+    否则崩溃残留下次启动换了根就永远收不到（桌面端 embedded daemon 同样受益）。
+  - 运维口子：`superade daemon gc --workdir <root>` 手动巡检，缺省 dry-run 只列动作清单
+    （`--apply` 才真删）、`--retention` 调窗口；根校验拒绝空值、文件系统根、用户主目录、
+    根本身是 git 检出（仓库根），守卫跑在 symlink 解析之后（指向主目录/仓库根的 symlink 不能
+    绕过），symlink 目标不跟随、越界路径直接拒绝；每轮删除条数/保留原因/
+    失败逐条进 daemon 日志（`daemon: gc 巡检 …`），部分失败以 `gc_partial_failure` 非 0 退出，
+    不静默吞。
+  - 测试：`internal/daemon/gc/gc_test.go`（worktree+分支+注册表全链路回收、dry-run 只列不动、
+    悬挂注册 prune、租约/保留窗口/占用保护、无清单与 symlink/越界负向、主目录/仓库根拒绝、
+    symlink 指向主目录/仓库根拒绝、`RemoveCreatedUnit` 归属证据、`RetainLease` 挡巡检、
+    空分区清理）；`internal/daemon/workcopy_test.go`（清单归属与复用/半成品重建、崩溃孤儿下一轮
+    收掉、占用中绝不删、隔离布局拒绝接管既有非空无主目录、失败留下可回收清单、保留窗口续期、
+    隔离单元续跑保权限与清单）；`internal/daemon/isolation/isolation_test.go`（`PrepareUnit`
+    的 created 口径）；`cmd/cli/daemon_gc_test.go`（CLI 契约：默认 dry-run、--apply、缺参/危险根）；
+    `internal/handler/daemonws_pg_test.go` 增终态回收断言（真 daemon 端到端：run 进 review 后
+    目录消失、`git worktree list` 只剩主检出、`superade/run/*` 分支与清单清零）。
+
 - **验收门分级：ADR-019 从文档落成产品机制**（MISON-39，M3.1-A / ADR-019、ADR-010 §4 同步）：
   - 关键路径判定目录（`internal/domain/acceptance.go`，表驱动单测）：认证授权多租户、
     迁移 DDL、run 状态机与验收 gate、外部入站验签、发版五类，按 PR 变更文件路径小写
@@ -234,6 +290,32 @@
     `internal/vcs`/`internal/desktop`/`cmd/desktop` 目录职责、飞书回推与桌面降级两节信任
     边界、迁移编号表更新；`docs/observability.md` 补两指标目录、Gitee 回读失败告警与
     飞书断线（5.6）/推送失败定位（5.7）runbook。
+
+### Changed
+
+- **依赖基线收口**（MISON-42，M3.1-D）：清掉自 12-23 挂着的 5 条 dependabot PR，逐条读上游
+  changelog 与破坏性变更后合入，依赖线上不再有长期 open 的升级 PR；升级带来的安全修复单列在下面的
+  `### Security` 段。
+  - `github.com/jackc/pgx/v5` 5.7.6 → 5.13.0。行为变更已核：5.9.0 起要求 Go 1.25+（本仓
+    `go 1.27.3`）；5.11.0 把 URI 与 keyword-value 连接串解析重写为对齐 libpq（`+` 不再解成
+    空格、百分号编码非法即报错、裸 IPv6 需方括号、重复参数取最后一次等），本仓自带配置与测试
+    用例是 `postgres://user[:pw]@host:port/db?sslmode=...` 的简单形态、未踩到这些边界，但
+    生产 DSN 由部署方经 `SUPERADE_DATABASE_URL` 提供（`internal/config/config.go:35`），
+    外部连接串的边界行为以 pgx 5.11.0 release note 为准；5.11.0 的 `Rows` 新增 `TypeMap`、
+    5.12.0 的 `BatchResults` 新增 `Tx` 只影响自定义实现（本仓只消费这两个接口）；`date`
+    开始拒绝非法日期、`timestamptz` 文本扫描改回本地时区（影响 JSON 里的时区呈现）。其余
+    行为差异见 [pgx CHANGELOG](https://github.com/jackc/pgx/blob/v5.13.0/CHANGELOG.md)。
+  - `github.com/golang-jwt/jwt/v5` 5.2.1 → 5.4.0。5.4.0 的三项校验收紧（段内含 CR/LF 判畸形、
+    `MapClaims` 的 `exp=0` 视为过期、非法 `aud` 报 `ErrInvalidType`）不触及
+    `internal/identity/tokens.go` 的 HS256 + `WithIssuer` + `WithExpirationRequired` 签发与
+    校验路径（全仓不使用 `MapClaims`）。
+  - CI 与发布工作流：`actions/checkout` v4 → v7、`actions/setup-go` v5 → v7、
+    `softprops/action-gh-release` v2 → v3（三者都跑在 Node 24 运行时，hosted runner 下限
+    v2.327.1，`ubuntu-latest` 满足）。checkout v6 起 `persist-credentials` 不再写仓库本地
+    git config、改存 `$RUNNER_TEMP` 下独立文件，本仓工作流没有需要认证 git 的 step；
+    v7 拦的是 `pull_request_target` / `workflow_run` 检出 fork PR，本仓触发器用不到这条路径。
+    发版链路里 `softprops/action-gh-release@v3` 的首次真实执行发生在下一个 `v*` tag push
+    （MISON-44 v0.2.0），失败按 revert 回 v2 重打 tag 处理。
 
 ### Fixed
 
@@ -599,6 +681,28 @@
 - daemon OS 级最小隔离（`internal/daemon/isolation`）：每 run 0700 独立工作目录
   （workspace 分区、symlink 逸出拒绝）、环境变量白名单洗除、进程内 CONNECT 出网
   allowlist 代理（默认拒绝）、root 下按 uid 降权（非 root 如实跳过并上报生效机制）。
+
+### Security
+
+- **pgx v5 5.7.6 → 5.13.0**（MISON-42 / dependabot #6）：本次升级覆盖对 5.7.6 生效的 5 条公告。
+  - GHSA-xgrm-4fwx-7qm8 / CVE-2026-33815（critical，CVSS 9.8，`< 5.9.0`）：内存安全缺陷。
+  - GHSA-9jj7-4m8r-rfcm / CVE-2026-33816（critical，CVSS 9.8，`< 5.9.0`）：内存安全缺陷。
+  - GHSA-j88v-2chj-qfwx / CVE-2026-41889（low/medium，`< 5.9.2`）：dollar-quoted 字面量导致的
+    占位符混淆 SQL 注入（需非默认 simple 协议 + 攻击可控的占位符值）。
+  - GHSA-j38q-h3ph-jjpq（high，`>= 5.0.0, < 5.12.0`）：simple 协议 batch 里队列查询以 `--`
+    注释结尾时的 SQL 注入。
+  - GHSA-w9rp-vfrh-q8vv（low，`<= 5.12.0`）：畸形 DataRow（值少于 RowDescription 声明）让
+    `Rows.Values` 越界 panic。
+  - 说明：GHSA-95fj-3fxw-g62g（`require_auth` / `channel_binding` 绕过，high）区间是
+    `>= 5.9.0, < 5.12.0`，5.7.6 从未受影响，只是升级跨过的版本区间里顺带包含这个修复。
+  - 仍未修：GHSA-w722-7wvf-5whx（high，`sslmode=verify-ca` 未配根证书时接受任意公信 CA 证书）
+    等 4 条公告要 5.14.0 / 5.14.1 才修，5.13.0 仍在范围内，跟进见 MISON-53。
+  - 出处：GHSA-j38q-h3ph-jjpq、GHSA-95fj-3fxw-g62g、GHSA-w9rp-vfrh-q8vv 是 pgx 的仓库级公告
+    （`https://github.com/jackc/pgx/security/advisories/<id>`），GitHub 全局公告库查不到，
+    别按 404 判成编号不存在。
+- **golang-jwt/v5 5.2.1 → 5.4.0**（MISON-42 / dependabot #8）：GHSA-mh63-6h87-95cp
+  （high，CVSS 7.5，`>= 5.0.0-rc.1, < 5.2.2`，5.2.2 修复）：header 解析阶段内存放大 DoS。
+  升级前 main 停在 5.2.1，即在该公告的受影响区间内。
 
 ## [0.1.0] - 2026-12-24
 

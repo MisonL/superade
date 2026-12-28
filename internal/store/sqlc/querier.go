@@ -348,7 +348,8 @@ type Querier interface {
 	ListRunAuditEvents(ctx context.Context, arg ListRunAuditEventsParams) ([]Event, error)
 	// 分块留痕完整性核验（MISON-41 返修 F8）：run 收尾时把带 chunk 头的事件读回来，核
 	// count 是否齐、送到的正文与自报 kept_sha256 是否一致。只取 jsonb 里确有 chunk 对象
-	// 的行，不把整条转录搬进内存。
+	// 的行，不把整条转录搬进内存。带上 src：核验按 (src, seq) 的连续性切分同一场分块
+	// （返修 N3），跨流的同名块不能并成一组。
 	ListRunEventChunkRows(ctx context.Context, runID string) ([]ListRunEventChunkRowsRow, error)
 	// 带 workspace 过滤：run_event 本身不带 workspace_id，靠 join run 守住租户边界。
 	// daemon 与 server 各有一条 seq 链（见 0004），转录按落库时间合并。

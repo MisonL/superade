@@ -23,8 +23,11 @@ import (
 // 不作为命令行参数（AGENTS §7：ps/shell 历史会明文留痕）。
 
 func cmdDaemon(args []string, stdout, stderr io.Writer) int {
+	if len(args) > 0 && args[0] == "gc" {
+		return cmdDaemonGC(args[1:], stdout, stderr)
+	}
 	if len(args) == 0 || args[0] != "start" {
-		return reportError(stdout, stderr, "json", invalidArgs("用法: superade daemon start"))
+		return reportError(stdout, stderr, "json", invalidArgs("用法: superade daemon start|gc"))
 	}
 	return runDaemonStart(context.Background(), args[1:], stdout, stderr)
 }
@@ -50,6 +53,10 @@ func runDaemonStart(parent context.Context, args []string, stdout, stderr io.Wri
 	egress := fs.String("egress-allow", envOr("SUPERADE_EGRESS_ALLOW", ""), "逗号分隔出网主机 allowlist")
 	envAllow := fs.String("env-allow", envOr("SUPERADE_ENV_ALLOW", ""), "逗号分隔允许透传的环境变量名")
 	runUID := fs.Uint("run-uid", 0, "非 0 且本进程为 root 时，子进程以该 uid 降权运行")
+	gcInterval := fs.Duration("gc-interval", durationOr("SUPERADE_GC_INTERVAL", 30*time.Minute),
+		"工作副本孤儿巡检间隔（<0 关闭巡检；run 终态即时回收仍生效）")
+	gcRetention := fs.Duration("gc-retention", durationOr("SUPERADE_GC_RETENTION", 24*time.Hour),
+		"孤儿工作副本保留窗口（超过才收；<=0 租约过期即收）")
 
 	pos, err := parseSet(fs, args)
 	if err != nil {
@@ -90,6 +97,7 @@ func runDaemonStart(parent context.Context, args []string, stdout, stderr io.Wri
 		IdleTimeout: *idle, WallTimeout: *wall,
 		Log:         log.New(stderr, "daemon: ", log.LstdFlags),
 		EgressAllow: splitList(*egress), EnvAllow: splitList(*envAllow), RunUID: runUIDP,
+		GCInterval: *gcInterval, GCRetention: *gcRetention,
 	})
 	if derr != nil {
 		return reportError(stdout, stderr, t.Output,
@@ -126,6 +134,21 @@ func envOr(key, def string) string {
 		return v
 	}
 	return def
+}
+
+// durationOr 读时长型环境变量（MISON-40：SUPERADE_GC_INTERVAL / SUPERADE_GC_RETENTION）。
+// 写了非法值时回退默认并打到 stderr——不静默吞。
+func durationOr(key string, def time.Duration) time.Duration {
+	v := os.Getenv(key)
+	if v == "" {
+		return def
+	}
+	d, err := time.ParseDuration(v)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "superade: 环境变量 %s=%q 不是合法时长（%v），用默认 %s\n", key, v, err, def)
+		return def
+	}
+	return d
 }
 
 // splitList 解析逗号分隔清单（与 cmd/daemon 口径一致：去空白、小写、忽略空项）。
