@@ -527,6 +527,9 @@ func auditItem(ev sqlc.Event) (ReplayItem, *attemptBoundary) {
 		it.ReasonCode = reason
 		it.Text = "租约过期，服务端回收重派"
 	case "run.cancel":
+		// 仅历史审计行：MISON-51 起 cancelling 的收口改走 run.transition（扫尾带
+		// cancel_escalation 留痕），RecoverExpiredLeases 不再写这个 verb；保留渲染
+		// 是为了读得动旧数据。
 		it.Marker = MarkerCancel
 		it.Text = "租约过期兜底取消"
 	case "run.interrupt":

@@ -182,6 +182,8 @@ func (s *Service) requestRunStop(
 			// 打断是控制面动作而不是 daemon 的进度写，不要求 epoch；代价是"这个 agent
 			// 只能动自己的 run"这条必须由 runStop 显式核（返修 F1），不能靠围栏代劳。
 			CollabDriven: true, CancelSource: source,
+			// 控制面自落 interrupt_requested；applyRunTransition 不再补写界标（返修 P1）。
+			InterruptIntentRecorded: true,
 		})
 		if aerr != nil {
 			return sqlc.Run{}, aerr
@@ -726,7 +728,15 @@ func (s *Service) sweepStalledCancelling(
 
 		out, aerr := s.applyRunTransition(ctx, tx, q, wsID, sub, run, TransitionInput{
 			To: domain.RunCancelled, Reason: reason,
-			CancelSource: source, CancelEscalation: escalation, CancelTreeGone: &treeGone,
+			// 扫尾是服务端驱动迁移，不主张"还在跑"（与其它服务端路径一致显式
+			// CollabDriven，MISON-51 返修 P3-5）：今天 RecoverExpiredLeases 顶部只放
+			// user/system、cancelling 的围栏也只作用于 agent，本标记不改变现有判定；
+			// 若将来放开 agent 触发回收，没有它会以 lease_epoch_required/lease_missing
+			// 把整个回收事务按同一行反复顶回去。
+			CollabDriven:     true,
+			CancelSource:     source,
+			CancelEscalation: escalation,
+			CancelTreeGone:   &treeGone,
 		})
 		if aerr != nil {
 			// 迟到 ack 已先把 run 收口（CAS 落空）：本条跳过，不算扫尾失败。
@@ -756,6 +766,11 @@ func (s *Service) sweepStalledCancelling(
 // 取消的 from 必须是 interrupted，且最新一轮 interrupt_requested 与最新一条
 // interrupt_acked 按 request_id 配对、ack 报 tree_gone=true。旧 daemon 不带
 // request_id 的 ack（空串）不配对——宁可多等一个窗口，也不把无法归属的确认当事实。
+// 配对的完备性靠"任何入 interrupted 的路径都有 request_id 界标"成立（MISON-51 返修
+// P1）：控制面自落，通用 transitions 直推 `working → interrupted`（不经 runStop、
+// 无控制帧）由 applyRunTransition 补写新 request_id——被打断轮次之后的任何重启或
+// 人工再挂起都会让"最新一轮"换 id，旧确认不再可能被复用。from=orphaned 一律不复用
+// （orphaned 可能来自 working 失联，那条路径没有"树已收"的当轮确认）。
 func interruptAckReusable(ctx context.Context, q *sqlc.Queries, runID string, intent stopIntentEvent) bool {
 	if intent.From != domain.RunInterrupted {
 		return false

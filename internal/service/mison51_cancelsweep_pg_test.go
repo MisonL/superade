@@ -11,7 +11,10 @@ package service
 //     （escalation=interrupt_reuse），不多等一个窗口；配对被新轮打断/无 request_id/
 //     tree_gone=false 打破时不复用，回落到窗口路径；
 //   - REST 直推的 cancelling（无意图事件）同样有锚点（cancel_requested_at 在迁移处
-//     统一落列），超窗照样收口，来源如实记 unknown。
+//     统一落列），超窗照样收口，来源如实记 unknown；
+//   - 评审返修：任何入 `interrupted` 的路径都有 request_id 界标——通用 transitions
+//     直推挂起会让旧轮 `tree_gone=true` 的 ack 配对断裂，不得复用（用例 4b）；
+//     from=orphaned 的取消一律不复用（用例 4c）。
 
 import (
 	"context"
@@ -294,6 +297,131 @@ func TestSweepReusesInterruptAck(t *testing.T) {
 	if ack := lastAckEvent(t, h, run.ID); ack.RequestID != cancelReqID ||
 		ack.Escalation != EscalationInterruptReuse || !ack.TreeGone || ack.ResidualPIDs != 0 {
 		t.Fatalf("复用收口的事件留痕不符: %+v", ack)
+	}
+	// 控制面轮次只落一条 interrupt_requested（InterruptIntentRecorded 抑制补写）。
+	if n := countRunEventKind(t, svc, h, run.ID, RunEventInterruptRequested); n != 1 {
+		t.Fatalf("控制面打断应恰好 1 条 interrupt_requested，实际 %d", n)
+	}
+	h.verifyChain(h.ws)
+}
+
+// --- 用例 4b：REST 直推 interrupted 会补 request_id 界标，旧确认不得复用 ---------
+
+// 评审返修 P1（Verifier）：`working → interrupted` 不在 UserOnly 里，通用 transitions
+// 端点可以不经控制面直推进挂起态——过去这条路径不写任何 interrupt_requested，
+// 最新一轮 request_id 仍是上一轮控制面打断，与它的 tree_gone=true ack 配对成立，
+// 扫尾就会拿旧确认把**被重启过**的执行体记成"已收干净"（终态不可逆）。界标补写后
+// 配对自然断裂：未超窗不收口，超窗按 ack_timeout 记 tree_gone=false。
+func TestSweepManualInterruptBreaksReuse(t *testing.T) {
+	h, router, svc := sweepHarness(t)
+	ctx := context.Background()
+	proj := h.project()
+	iss := h.issueWith(h.user, proj.ID, "none")
+	run, _ := h.enqueue(h.user, iss.ID, "agent-1")
+	epoch := h.toWorking(run.ID)
+	if _, err := svc.InterruptRun(ctx, h.user, run.ID, "控制面打断"); err != nil {
+		t.Fatalf("interrupt: %v", err)
+	}
+	if _, err := svc.DaemonRunInterrupted(ctx, h.agent1, RunInterruptedInput{
+		RunID: run.ID, Epoch: *epoch, RequestID: router.interrupts[0].RequestID,
+		Source: "user", Escalation: "sigterm", TreeGone: true,
+	}); err != nil {
+		t.Fatalf("interrupt ack: %v", err)
+	}
+	// 同代次 epoch 续跑（F4：ack 不释放租约，窗口内可走）。
+	h.clock.Advance(20 * time.Second)
+	if _, err := svc.TransitionRun(ctx, h.agent1, run.ID,
+		TransitionInput{To: domain.RunWorking, LeaseEpoch: epoch}); err != nil {
+		t.Fatalf("resume: %v", err)
+	}
+	// 人工经通用 transitions 直推 interrupted：不经控制面、没有 run.interrupt 帧。
+	if _, err := svc.TransitionRun(ctx, h.user, run.ID,
+		TransitionInput{To: domain.RunInterrupted, Reason: "人工挂起"}); err != nil {
+		t.Fatalf("manual to interrupted: %v", err)
+	}
+	// 界标补写：interrupt_requested 变两条（控制面一轮 + 人工一轮）。
+	if n := countRunEventKind(t, svc, h, run.ID, RunEventInterruptRequested); n != 2 {
+		t.Fatalf("人工直推应补写 request_id 界标，interrupt_requested 应为 2，实际 %d", n)
+	}
+	if _, err := svc.CancelRun(ctx, h.user, run.ID, "取消"); err != nil {
+		t.Fatalf("cancel: %v", err)
+	}
+	// 未超窗：旧轮 ack 的 tree_gone=true 不许复用（配对已断裂）——直接收口即为谎报。
+	h.clock.Advance(1 * time.Minute)
+	if res, err := svc.RecoverExpiredLeases(ctx, h.admin); err != nil || len(res.Cancelled) != 0 {
+		t.Fatalf("界标断裂后未超窗不该收口: %+v err=%v", res, err)
+	}
+	// 超窗：按 ack_timeout 收口，tree_gone=false 留痕。
+	h.clock.Advance(10 * time.Minute)
+	res, err := svc.RecoverExpiredLeases(ctx, h.admin)
+	if err != nil || len(res.Cancelled) != 1 {
+		t.Fatalf("超窗应收口: %+v err=%v", res, err)
+	}
+	if ack := lastAckEvent(t, h, run.ID); ack.Escalation != EscalationAckTimeout || ack.TreeGone {
+		t.Fatalf("人工直推后应落 ack_timeout 且 tree_gone=false: %+v", ack)
+	}
+	done, _ := svc.GetRun(ctx, h.user, run.ID)
+	if done.LastErrorCode == nil || *done.LastErrorCode != "cancel_residual_process" {
+		t.Fatalf("该路径必须留残留码: %v", done.LastErrorCode)
+	}
+	h.verifyChain(h.ws)
+}
+
+// --- 用例 4c：from=orphaned 的取消（续跑后失联）不复用旧确认 -------------------
+
+// 评审返修 P3-1（Verifier）：`From` 判定原来没有正向区分用例守着——摘掉它整套用例
+// 仍全绿。本用例钉住：控制面打断 + tree_gone=true ack 之后续跑、working 失联收成
+// orphaned、再取消——orphaned 可能来自带活进程的 working，旧 ack 不许复用，必须等满
+// 窗口按 ack_timeout 收口（ADR-020「边界」同步按此口径）。
+func TestSweepFromOrphanedAfterResumeNotReused(t *testing.T) {
+	h, router, svc := sweepHarness(t)
+	ctx := context.Background()
+	proj := h.project()
+	iss := h.issueWith(h.user, proj.ID, "none")
+	run, _ := h.enqueue(h.user, iss.ID, "agent-1")
+	epoch := h.toWorking(run.ID)
+	if _, err := svc.InterruptRun(ctx, h.user, run.ID, "打断"); err != nil {
+		t.Fatalf("interrupt: %v", err)
+	}
+	if _, err := svc.DaemonRunInterrupted(ctx, h.agent1, RunInterruptedInput{
+		RunID: run.ID, Epoch: *epoch, RequestID: router.interrupts[0].RequestID,
+		Source: "user", Escalation: "sigterm", TreeGone: true,
+	}); err != nil {
+		t.Fatalf("interrupt ack: %v", err)
+	}
+	// 续跑回 working 后失联（不 ack 任何新轮次）。
+	h.clock.Advance(20 * time.Second)
+	if _, err := svc.TransitionRun(ctx, h.agent1, run.ID,
+		TransitionInput{To: domain.RunWorking, LeaseEpoch: epoch}); err != nil {
+		t.Fatalf("resume: %v", err)
+	}
+	h.clock.Advance(60 * time.Second) // 租约过期
+	if res, err := svc.RecoverExpiredLeases(ctx, h.admin); err != nil || len(res.Orphaned) != 1 {
+		t.Fatalf("working 过期应收成 orphaned: %+v err=%v", res, err)
+	}
+	if got, _ := svc.GetRun(ctx, h.user, run.ID); got.State != domain.RunOrphaned {
+		t.Fatalf("用例前提：应已 orphaned，实际 %s", got.State)
+	}
+	if _, err := svc.CancelRun(ctx, h.user, run.ID, "取消孤儿"); err != nil {
+		t.Fatalf("cancel: %v", err)
+	}
+	// 未超窗：from=orphaned 不复用，不许提前收口。
+	h.clock.Advance(1 * time.Minute)
+	if res, err := svc.RecoverExpiredLeases(ctx, h.admin); err != nil || len(res.Cancelled) != 0 {
+		t.Fatalf("from=orphaned 不该复用旧确认: %+v err=%v", res, err)
+	}
+	// 超窗：ack_timeout + tree_gone=false + 残留码。
+	h.clock.Advance(10 * time.Minute)
+	res, err := svc.RecoverExpiredLeases(ctx, h.admin)
+	if err != nil || len(res.Cancelled) != 1 {
+		t.Fatalf("超窗应收口: %+v err=%v", res, err)
+	}
+	if ack := lastAckEvent(t, h, run.ID); ack.Escalation != EscalationAckTimeout || ack.TreeGone {
+		t.Fatalf("orphaned 取消应落 ack_timeout: %+v", ack)
+	}
+	done, _ := svc.GetRun(ctx, h.user, run.ID)
+	if done.LastErrorCode == nil || *done.LastErrorCode != "cancel_residual_process" {
+		t.Fatalf("该路径必须留残留码: %v", done.LastErrorCode)
 	}
 	h.verifyChain(h.ws)
 }

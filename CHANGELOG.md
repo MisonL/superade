@@ -8,6 +8,55 @@
 
 ### Added
 
+- **run 取消的 ack 超时扫尾：无 live 租约的 `cancelling` 收口补全**（MISON-51，M3.1 / ADR-020
+  「边界」收口项，SPEC-P1-03 §3 同步）：MISON-41 的已知边界——`cancelling` 的自动兜底只看
+  租约到期——在这里闭环。实测口径先摆正：`orphaned` 被人工取消、持有者换机/改名后再取消这两类
+  run 的租约行仍在（`ReleaseLease` 释放不删行），旧的 `ExpireLeases` 其实看得见它们——问题是
+  它按 `lease_expired` 直收：原始取消意图的来源/原因/`request_id` 全丢、不写 `cancel_acked`
+  事件、`tree_gone` 未确认也不留痕，更糟的是租约 TTL（45s~10m）通常短于进程树真实收完加掉线
+  重投的时间，把 `fenceEpochOnly` 明确允许的有效迟到 ack 抢在门外。改法：
+  - `cancelling` 的收口从租约回收手里**移交**给与租约无关的 ack 超时扫尾
+    （`sweepStalledCancelling`，挂在 `RecoverExpiredLeases` 同入口、同事务；`ExpireLeases`
+    的状态过滤不再含 `cancelling`）。候选 = `cancelling` 且没有 live 租约
+    （`NOT EXISTS(lease.expires_at > now)`）——有 live 租约的仍归"持有者回执或租约失效后的
+    扫尾"，一个 run 的收口只有一套机制，不存在租约回收与扫尾双重迁移。触发方随租约回收同入口
+    （`POST /api/v1/runs/recover-expired`，user/system actor），仓库暂无内置 cron——超窗后的实际
+    收口延迟跟着运维/外部调度打这个入口的节奏走（与既有租约回收同前提），接 autopilot/内置调度
+    为后续项。
+  - 计时锚点 = 新列 `run.cancel_requested_at`（迁移 0019，expand-only，历史 `cancelling` 行按
+    最新 `cancel_requested` 事件回填、没有事件的退回 `updated_at`）：`applyRunTransition`
+    在**所有**入态路径统一落列（含无意图事件的 REST `transitions` 直推），窗口默认 30m
+    （`DefaultCancelAckWindow`，`Options.CancelAckWindow` 可覆盖，测试注入小值）。
+  - 超窗收口按**原始意图**落终态：`run.transition(cancelled)` 审计与 `cancel_acked` 事件
+    带原 `request_id`/来源/原因，`cancel_escalation=ack_timeout`、`tree_gone=false`、
+    `residual_pids=1`（下界）——没确认收干净就不写收干净，行内落
+    `last_error_code=cancel_residual_process`（与评审返修 F2 同一诚实口径）；无意图事件的
+    老行来源如实记 `unknown`。收口后补一次终态成本核验，与取消 ack 出口同规格。
+  - **打断确认复用**：取消前是 `interrupted`、且最新一轮 `interrupt_requested` 与最新一条
+    `interrupt_acked` 按 `request_id` 配对、`ack.tree_gone=true` 时，直接收口
+    （`cancel_escalation=interrupt_reuse`、`tree_gone=true`），不再多等一个窗口。配对的完备性
+    靠"任何入 `interrupted` 的路径都带 `request_id` 界标"成立（评审返修 P1）：控制面自落，
+    通用 `transitions` 直推 `working → interrupted` 由 `applyRunTransition` 补写一条新
+    `request_id` 的界标（顺带补上人工直推挂起在 `run_event` 里毫无留痕的回放缺口），被打断
+    轮次之后的任何续跑或人工再挂起都会令"最新一轮"换 id、配对失效；配对不上、旧 daemon 不带
+    `request_id`、ack 报 `tree_gone=false`、或取消意图的 from 不是 `interrupted`（如 `orphaned`——
+    它可能来自 `working` 失联，那条路径没有"树已收"的当轮确认）一律回落窗口路径，宁可多等也
+    不把过期确认当事实。
+  - 未超窗不动：窗口内迟到的有效 daemon ack 仍是第一优先（拿真 `escalation`/`tree_gone`/
+    `residual_pids` 落库），扫尾不抢有效确认。
+  - 同源的"打断后自动续跑"（服务端消费 `session_ref` 自动 `interrupted → working`）一并定案：
+    Phase 1 不做——`session_ref` 只对原持有 daemon 有意义，服务端没有安全依据决定何时唤醒；
+    续跑仍由持有者按状态机走。另按评审 P1-既有摆正一条口径（已登记 MISON-55 跟进单）：
+    "挂起按 TTL 收成 `orphaned` 停放"今日未落地——状态机边集缺 `interrupted → orphaned` 边、
+    回收分支静默跳过，挂起的 run 停在原地（还占住同 agent 同 issue 的串行位）；跟进单补齐前，
+    挂起的出口是持有者续跑或人工取消（取消后的收口由本扫尾接住）。ADR-020 文案已按此修正，
+    决策与理由见 ADR-020「边界」。
+  - 测试：`internal/service/mison51_cancelsweep_pg_test.go`（PG17）钉住超窗收口的留痕口径与
+    幂等（重复扫尾无操作、扫尾后迟到 ack 不产生第二条终态迁移）、未超窗不动且有效 ack 优先、
+    live 租约不被扫尾、确认复用三条反向守卫（新一轮未回执/`tree_gone=false`/无 `request_id`
+    都不许复用）、评审返修两条守卫（人工 `transitions` 直推 `interrupted` 补写界标、令旧轮
+    `tree_gone=true` 确认不可复用且超窗按 `ack_timeout` 收口；from=`orphaned` 的取消不复用、
+    等满窗口）、REST 直推 cancelling 的锚点兜底、与租约回收同入口互不干扰（共 9 组用例）。
 - **run 取消/打断的服务端下发 + 大输出有界分段**（MISON-41，M3.1-C / 新增 ADR-020，SPEC-P1-03 §2/§3/§6/§7 与 SPEC-P1-02 §8 同步）：
   - 服务端主动控制面（`internal/service/runcontrol.go` + 新增 `POST /api/v1/runs/{id}/interrupt`
     与既有 `/cancel` + `superade run cancel|interrupt --reason`）：取消/打断意图先落库
@@ -17,7 +66,8 @@
     daemon 以 `run.cancelled` / `run.interrupted` 回执收口。占用态取消走
     `working/preparing/claimed → cancelling → cancelled`，打断落非终态 `interrupted`
     （ack **不**释放租约：`interrupted → working` 续跑与 `→ cancelling` 都要持有者带
-    同代次 epoch 走，没人续跑则按 TTL 收成 `orphaned`；ack 带回 `session_ref` 留痕）。
+    同代次 epoch 走，没人续跑的挂起今日停在 `interrupted`（`interrupted → orphaned` 的 TTL 收成
+    尚未落地——状态机缺这条边，缺口登记 MISON-55）；ack 带回 `session_ref` 留痕）。
   - 终态写明"谁取消的、怎么收的、收干净没有"（`internal/service/run.go` 的
     `TransitionInput.CancelSource/CancelEscalation/CancelTreeGone`）：`cancelled` 那条
     `run.transition` 审计带 `cancel_source`/`cancel_escalation`/`cancel_tree_gone`，
@@ -96,43 +146,6 @@
     并落 cancelled、掉线期间的取消重连后补投收口（`no_record` 不谎报收干净）、超限输出
     分块截断且 `log_hash` 不变、打断走 SIGINT 软停并可续跑/再取消收口；另用原始 WS 客户端
     验 attach 应答带回 `control`、非持有者 runtime 不收控制帧、跨 agent 取消/打断 403）。
-- **run 取消的 ack 超时扫尾：无 live 租约的 `cancelling` 收口补全**（MISON-51，M3.1 / ADR-020
-  「边界」收口项，SPEC-P1-03 §3 同步）：MISON-41 的已知边界——`cancelling` 的自动兜底只看
-  租约到期——在这里闭环。实测口径先摆正：`orphaned` 被人工取消、持有者换机/改名后再取消这两类
-  run 的租约行仍在（`ReleaseLease` 释放不删行），旧的 `ExpireLeases` 其实看得见它们——问题是
-  它按 `lease_expired` 直收：原始取消意图的来源/原因/`request_id` 全丢、不写 `cancel_acked`
-  事件、`tree_gone` 未确认也不留痕，更糟的是租约 TTL（45s~10m）通常短于进程树真实收完加掉线
-  重投的时间，把 `fenceEpochOnly` 明确允许的有效迟到 ack 抢在门外。改法：
-  - `cancelling` 的收口从租约回收手里**移交**给与租约无关的 ack 超时扫尾
-    （`sweepStalledCancelling`，挂在 `RecoverExpiredLeases` 同入口、同事务；`ExpireLeases`
-    的状态过滤不再含 `cancelling`）。候选 = `cancelling` 且没有 live 租约
-    （`NOT EXISTS(lease.expires_at > now)`）——有 live 租约的仍归"持有者回执或租约失效后的
-    扫尾"，一个 run 的收口只有一套机制，不存在租约回收与扫尾双重迁移。
-  - 计时锚点 = 新列 `run.cancel_requested_at`（迁移 0019，expand-only，历史 `cancelling` 行按
-    最新 `cancel_requested` 事件回填、没有事件的退回 `updated_at`）：`applyRunTransition`
-    在**所有**入态路径统一落列（含无意图事件的 REST `transitions` 直推），窗口默认 30m
-    （`DefaultCancelAckWindow`，`Options.CancelAckWindow` 可覆盖，测试注入小值）。
-  - 超窗收口按**原始意图**落终态：`run.transition(cancelled)` 审计与 `cancel_acked` 事件
-    带原 `request_id`/来源/原因，`cancel_escalation=ack_timeout`、`tree_gone=false`、
-    `residual_pids=1`（下界）——没确认收干净就不写收干净，行内落
-    `last_error_code=cancel_residual_process`（与评审返修 F2 同一诚实口径）；无意图事件的
-    老行来源如实记 `unknown`。收口后补一次终态成本核验，与取消 ack 出口同规格。
-  - **打断确认复用**：取消前是 `interrupted`、且最新一轮 `interrupt_requested` 与最新一条
-    `interrupt_acked` 按 `request_id` 配对、`ack.tree_gone=true` 时，直接收口
-    （`cancel_escalation=interrupt_reuse`、`tree_gone=true`），不再多等一个窗口。安全性：
-    复用成立意味着 ack 之后执行体没重启过——重启要走 `interrupted → working`，之后任何新一轮
-    打断都会写新的 `request_id`、令配对失效；配对不上、旧 daemon 不带 `request_id`、或 ack
-    报 `tree_gone=false` 一律回落窗口路径，宁可多等也不把过期确认当事实。
-  - 未超窗不动：窗口内迟到的有效 daemon ack 仍是第一优先（拿真 `escalation`/`tree_gone`/
-    `residual_pids` 落库），扫尾不抢有效确认。
-  - 同源的"打断后自动续跑"（服务端消费 `session_ref` 自动 `interrupted → working`）一并定案：
-    Phase 1 不做——`session_ref` 只对原持有 daemon 有意义，服务端没有安全依据决定何时唤醒；
-    续跑仍由持有者按状态机走，挂起没人续跑则按 TTL 收成 `orphaned` 停放，决策与理由见
-    ADR-020「边界」。
-  - 测试：`internal/service/mison51_cancelsweep_pg_test.go`（PG17）钉住超窗收口的留痕口径与
-    幂等（重复扫尾无操作、扫尾后迟到 ack 不产生第二条终态迁移）、未超窗不动且有效 ack 优先、
-    live 租约不被扫尾、确认复用三条反向守卫（新一轮未回执/`tree_gone=false`/无 `request_id`
-    都不许复用）、REST 直推 cancelling 的锚点兜底、与租约回收同入口互不干扰。
 - **run 工作副本回收（daemon GC）**（MISON-40，M3.1-B / ADR-010 §1「隔离工作副本，结束回收（并入
   daemon GC）」）：补齐 P1 遗留的"结束回收"缺口，杜绝任务目录与 worktree 注册无限堆积。
   - 归属清单：daemon 建 run 工作副本时在同级写 `.superade-workcopy.json` 旁车清单

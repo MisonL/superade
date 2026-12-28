@@ -379,6 +379,9 @@ type TransitionInput struct {
 	CancelSource     string
 	CancelEscalation string
 	CancelTreeGone   *bool
+	// InterruptIntentRecorded 标明本次进 interrupted 的 `interrupt_requested` 界标事件
+	// 已由控制面（requestRunStop）自落，applyRunTransition 不再补写（MISON-51 返修 P1）。
+	InterruptIntentRecorded bool
 }
 
 // TransitionRun 强制服务端状态机：不在 SPEC-P1-03 §3 边集上的迁移一律 409。
@@ -633,6 +636,26 @@ func (s *Service) applyRunTransition(
 		return transitionOutcome{}, newError(httpStatusInternal, "transition_run", err.Error())
 	}
 	s.metrics.ObserveRunTransition(from, to)
+
+	// MISON-51 返修（Verifier P1）：打断轮次的 `request_id` 界标必须对**所有**入
+	// interrupted 的路径成立。控制面（requestRunStop）自落事件；通用 transitions
+	// 端点直推 `working → interrupted`（这条边不在 UserOnly 里）不经控制面、原来不留
+	// 任何 run_event——取消扫尾的"打断确认复用"按最新一轮 request_id 配对判定，缺一
+	// 条界标就会拿上一轮 `tree_gone=true` 的旧确认去收一个被重启过的执行体（终态
+	// 不可逆，正是返修 F2 的谎报形态）。这里补写一条新 request_id 的界标事件：配对
+	// 自然失效，回放与补投也第一次看得见"人工直推的打断"。
+	if to == domain.RunInterrupted && !in.InterruptIntentRecorded {
+		source := sub.ActorType
+		if source == "" {
+			source = cancelSourceUnknown
+		}
+		if err := s.appendServerEventTx(ctx, q, updated.ID, runEventInterruptRequested, stopIntentEvent{
+			RequestID: "rc_" + ids.New(), Source: source, Reason: in.Reason,
+			ActorType: sub.ActorType, ActorID: sub.ActorID, From: from, To: to,
+		}); err != nil {
+			return transitionOutcome{}, err
+		}
+	}
 
 	// 证据经 VCS CI 核验通过时，把同一 head 的开放 PR 行标 head_sha_verified（评审/合并门的展示依据）。
 	if ciVerifiedHead != "" {
