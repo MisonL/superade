@@ -25,7 +25,9 @@
     `last_error_code=cancel_residual_process` 并记 `residual_pids`，不静默吞残留进程。
   - 进程树收口（`internal/harness`）：新契约 `harness.Reaper`（`Reap(ReapRequest) ReapResult`），
     unix 侧 `proc_unix.go` 按进程组 SIGINT→SIGTERM→SIGKILL 分级、每级宽限期可注入，
-    用有界轮询确认整组消失（不做单点 `kill(pid,0)` 取样——僵尸期它会仍然成功）；
+    用有界轮询确认整组消失（不做单点 `kill(pid,0)` 取样——僵尸期它会仍然成功）；每一级要
+    "组长已退出 + 进程组清空"同时成立才收手，组长退了但组内还有成员（非交互 shell 的后台
+    子进程按 POSIX 继承 SIGINT=ignore，SIGINT 带不走）就升级到下一级，不带着残留收兵；
     claude-code 与 qwen-code 适配器实现 Reap；非 unix（`proc_other.go`）没有进程组语义，
     只终止直接子进程并标 `escalation=kill`（孙进程残留登记为后续项），不支持 Reap 的适配器
     退回 Interrupt+Stop 并标 `stop_fallback`——都不谎报"按进程组收干净"。取消中的 run 允许续租
