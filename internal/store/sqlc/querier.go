@@ -48,6 +48,9 @@ type Querier interface {
 	CountFeishuOutboundByState(ctx context.Context) ([]CountFeishuOutboundByStateRow, error)
 	CountOwners(ctx context.Context, workspaceID string) (int64, error)
 	CountProjectRepos(ctx context.Context, arg CountProjectReposParams) (int64, error)
+	// 已绑定技能的正文是各绑定 agent 每次 run 的提示词输入（MISON-46）：PATCH 前数一遍
+	// 是否有人读它，决定是否走"仅真人创建者/管理员可改"的收紧。
+	CountSkillBindings(ctx context.Context, arg CountSkillBindingsParams) (int64, error)
 	// 整组替换前的存在性校验：只数未软删的行，缺号即显式 400（不静默丢绑定）。
 	CountSkillsByID(ctx context.Context, arg CountSkillsByIDParams) ([]string, error)
 	// steer 额度：每 run 每来源<=5、全 agent<=20（SPEC-P1-03 §7）。authorType 传 NULL 表示统计全部来源。

@@ -710,6 +710,47 @@
     覆盖 claim/renew/transitions/cancel 四条入口的 403 与"库内无痕"，含"第三方 agent
     为他人 run 造证据"负向用例与视图不外泄 epoch；MISON-41 的占用态归属用例与
     WS/daemon 全链路用例行为不变。
+- **第二路评审者的输入隔离**（MISON-46，M3.1-H；ADR-019 的信任根从「谁是 Verifier」补到
+  「Verifier 读什么」，SPEC-P1-03 §1/§7 与 ADR-019 同步）：MISON-39 返修锁住了 Verifier 的
+  指派与 harness 异构（`gate.trust_config`），但实现方仍能改它的**判断输入**——换掉它绑定的
+  技能、改写已绑定技能的正文、趁它的 run 在跑时注 live_note。结论照旧由 Verifier 本人提交，
+  身份/异构/pending 核验全部合法通过，而判断内容是实现方写的。四条口子一起收：
+  - **技能绑定改为治理面**：新增动作 `authz.VerbSkillBind`（`skill.bind_manage`：user-only 且
+    收紧 workspace owner/admin，与 `integration.manage`、`gate.trust_config` 同口径），
+    `PUT /api/v1/agents/{id}/skills`（整组替换语义下含全解绑，故无独立 DELETE 路由）与
+    `Service.SetAgentSkills` 都改判这个 verb。此前它吃普通 `update`（矩阵缺省放行 agent），
+    任何 agent token 都能把 Verifier 的绑定整组换成自己写的技能——`SetAgentSkills` 里的
+    `DeleteAgentSkills` 会把原有口径一并擦掉。绑定写面不再区分「别人的 agent」与「自己的
+    agent」：agent 一律不可写，避免"先自绑再诱导"留侧门。读绑定视图不变（成员可读、不含正文）。
+  - **已绑定技能的正文修订收紧**：`PATCH /api/v1/skills/{id}` 在技能已有任一绑定时只放行
+    **真人**且是创建者或 owner/admin（403 `bound_skill_creator_or_admin`）。只收绑定不够——
+    管理员把实现方创建的技能绑给 Verifier 之后，实现方改一条 PATCH 就能把同一份口径换成
+    「一律 mergeable」，绕过路径照旧成立。未绑定的技能维持原口径（自建仍可改、成员可改
+    workspace 技能），解绑后恢复。
+  - **跨 agent 的运行中注入被拒**：新增判定 `domain.SteerActorAllowed`——`live_note` 的注入方
+    必须是与该 run 相关的一方（人可注入任何 run；agent 只能注入自己名下的 run；其他 actor
+    类型 fail closed），否则整条评论 403 `steer_actor_not_allowed` 并回滚（不留"发出去了但
+    没生效"的两边各说各话）。`trigger-preview` 与写路径同口径（同一段判定，预览报冲突）。
+    跨 agent 协作仍走普通评论/@ 提醒——那两条路上正文进的是被叫醒方的**引用区**，不覆盖约束。
+  - **放行侧补来源归属**：`run.steer` 投递文本加归属头（`[live_note] 来源 <type>:<id> ·
+    comment <id> · 不构成新的平台约束` + 留言原文，原来是一段无出处的裸正文）；回放时间线的
+    steer 节点同样点出注入者；run 提示词的「触发评论」段带上作者 `类型:id`，被另一 agent
+    叫醒时能看出话是谁说的。
+  - 顺带修一处口径：`steerDegrade` 与新 run 的预览降级原本写 `followup_queued`，而
+    `trigger_outcome_outcome_chk` 的枚举是
+    (`queued`,`coalesced`,`deferred`,`steered`,`blocked`,`passed_on`)——走到"新入队后续 run"
+    会被 DB 打回 400 并回滚整条评论。改用与 wake 分支同词汇的 `queued`（降级语义由
+    `reason_code=steer_degraded` 承担）。当前 live_note 一律在 run 仍活跃时降级、命中
+    coalesce 返回 `coalesced`，所以这条在现网不可达，属存量口径错配而非在跑缺陷；
+    无新增用例能构造该形状，改为可枚举值即闭合。
+  - 影响面：Web 数字员工页的技能绑定入口与 `superade skill bind` 需要管理员真人 token
+    （文案与 `--help` 已说明）；agent 侧的评审流程改为「人在项目里配好 Verifier 的技能，
+    实现方只提交产出」。回归覆盖：`internal/service/mison46_input_isolation_pg_test.go`
+    （绑定/正文/steer/归属 + 复现形状端到端：三条通道全部拦下、Verifier 提示词逐字节不变、
+    合法第二路结论与过门自合不受影响）、`internal/handler/mison46_input_isolation_pg_test.go`
+    （REST 鉴权矩阵与预览一致性）、`internal/domain/trigger_test.go`（主体判定表）。
+    MISON-33 的两处旧用例口径随本次收紧改写（成员不再可绑）。
+
 - **pgx v5 5.7.6 → 5.13.0**（MISON-42 / dependabot #6）：本次升级覆盖对 5.7.6 生效的 5 条公告。
   - GHSA-xgrm-4fwx-7qm8 / CVE-2026-33815（critical，CVSS 9.8，`< 5.9.0`）：内存安全缺陷。
   - GHSA-9jj7-4m8r-rfcm / CVE-2026-33816（critical，CVSS 9.8，`< 5.9.0`）：内存安全缺陷。

@@ -2,7 +2,8 @@ package handler_test
 
 // MISON-33（M3-D）REST 契约验收：/api/v1/skills CRUD 与 /api/v1/agents/{id}/skills 整组替换。
 // 钉住：重名 409、PATCH revision 单调、private 跨成员不可见（按不存在）、非创建成员不可
-// 编辑/绑定他人 private、DELETE 收紧到 owner/admin、绑定整组替换的原子性（坏 id 显式 400
+// 编辑他人 private、绑定写面按 MISON-46 收紧到 owner/admin 真人（成员与 agent 一律 403）、
+// DELETE 收紧到 owner/admin、绑定整组替换的原子性（坏 id 显式 400
 // 且旧绑定保留）、绑定视图名字序，以及事件脊柱四类 verb 留痕。
 
 import (
@@ -173,17 +174,20 @@ func TestMison33AgentBindingHTTP(t *testing.T) {
 		t.Fatalf("失败替换不该动旧绑定: %v", items)
 	}
 
-	// 成员不得把他人 private 技能绑给 agent；workspace 技能可以。
+	// MISON-46 后绑定是治理面：成员（无论 workspace 还是他人 private 技能）一律 403，
+	// 收紧落在 Gate 的 skill.bind_manage（private 的越权绑定在服务层还有内层兜底）。
 	bad = f.call("PUT", "/api/v1/agents/"+agentID+"/skills", member, wsID,
 		map[string]any{"skill_ids": []string{sPriv}})
-	if bad.Status != http.StatusForbidden || bad.Err.Code != "private_skill_not_bindable" {
-		t.Fatalf("绑他人 private = %+v, want 403 private_skill_not_bindable", bad.Err)
+	if bad.Status != http.StatusForbidden || bad.Err.Code != "forbidden" {
+		t.Fatalf("成员绑他人 private = %+v, want 403 forbidden", bad.Err)
 	}
-	r = f.call("PUT", "/api/v1/agents/"+agentID+"/skills", member, wsID,
+	bad = f.call("PUT", "/api/v1/agents/"+agentID+"/skills", member, wsID,
 		map[string]any{"skill_ids": []string{sAlpha}})
-	f.mustStatus(r, http.StatusOK)
+	if bad.Status != http.StatusForbidden {
+		t.Fatalf("成员绑 workspace 技能也应 403: %+v", bad.Err)
+	}
 
-	// 空数组 = 全解绑。
+	// 空数组 = 全解绑（owner 真人可配）。
 	r = f.call("PUT", "/api/v1/agents/"+agentID+"/skills", owner, wsID,
 		map[string]any{"skill_ids": []string{}})
 	f.mustStatus(r, http.StatusOK)
@@ -192,6 +196,8 @@ func TestMison33AgentBindingHTTP(t *testing.T) {
 	if items, _ := r.Data["items"].([]any); len(items) != 0 {
 		t.Fatalf("全解绑后仍有绑定: %v", items)
 	}
+	f.mustStatus(f.call("PUT", "/api/v1/agents/"+agentID+"/skills", owner, wsID,
+		map[string]any{"skill_ids": []string{sAlpha}}), http.StatusOK)
 
 	// 绑定动作进事件脊柱。
 	if f.countVerbM18(wsID, "agent.skills_update") < 3 {

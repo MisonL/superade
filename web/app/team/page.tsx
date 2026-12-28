@@ -126,7 +126,7 @@ export default function TeamPage() {
             <button className="primary" disabled={bindSaving} onClick={saveBinding}>保存绑定</button>
             <button style={{ marginLeft: 8 }} onClick={() => setBindAgent("")}>取消</button>
           </div>
-          <p className="muted small">整组替换：保存即以上勾集合为该 agent 的最新绑定；变更从下一次 run 生效。</p>
+          <p className="muted small">整组替换：保存即以上勾集合为该 agent 的最新绑定；变更从下一次 run 生效。绑定决定员工读到什么，只有空间 owner/admin 的真人可改（被数字员工调用的 agent token 与成员一律 403）。</p>
           {bindErr && <div className="error-box">{bindErr}</div>}
         </section>
       )}

@@ -103,7 +103,7 @@ func skillCreate(fs *flag.FlagSet) func(*api, []string) *cliError {
 
 func skillBind(fs *flag.FlagSet) func(*api, []string) *cliError {
 	agent := fs.String("agent", "", "agent id（必填）")
-	skills := fs.String("skills", "", "逗号分隔的技能 id，整组替换；空串 = 全解绑")
+	skills := fs.String("skills", "", "逗号分隔的技能 id，整组替换；空串 = 全解绑（绑定是治理面，需 workspace owner/admin 的真人 token，MISON-46）")
 	return func(a *api, pos []string) *cliError {
 		if len(pos) > 0 {
 			return invalidArgs("skill bind: 不接受位置参数: " + pos[0])
