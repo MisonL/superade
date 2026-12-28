@@ -932,6 +932,10 @@ func (s *Service) ReviewRun(ctx context.Context, sub authz.Subject, runID string
 			ID: ids.New(), WorkspaceID: wsID, RunID: runID, ReviewerID: sub.ActorID,
 			Decision: decision, Reason: in.Reason, HeadSha: headSHA,
 			CiRef: optStr(evidenceCIRef(run)),
+			// MISON-49：decided_at 与 review_requested_at 同钟源（s.now()），
+			// attempt 记被评审的那一轮（applyRunTransition 打回时已 +1，run 仍是旧值）。
+			DecidedAt: s.now().UTC().Truncate(time.Microsecond),
+			Attempt:   run.Attempt,
 		}); err != nil {
 			return newError(httpStatusInternal, "review_decision", err.Error())
 		}

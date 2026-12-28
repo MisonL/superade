@@ -22,6 +22,7 @@ sql:
       - "migrations/0019_pr_report_backflow.up.sql"
       - "migrations/0020_repo_evidence_trust.up.sql"
       - "migrations/0021_run_cancel_requested_at.up.sql"
+      - "migrations/0022_replay_attempt_stamp.up.sql"
     queries: "db/queries"
     gen:
       go:

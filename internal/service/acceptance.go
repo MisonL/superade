@@ -417,6 +417,9 @@ func (s *Service) dispatchGateRework(ctx context.Context, tx pgx.Tx, q *sqlc.Que
 		ID: ids.New(), WorkspaceID: wsID, RunID: run.ID, ReviewerID: sub.ActorID,
 		Decision: "reject", Reason: reason, HeadSha: headSHA,
 		CiRef: optStr(evidenceCIRef(run)),
+		// MISON-49：同 ReviewRun 口径——服务时钟落 decided_at，attempt 记被打回的那一轮。
+		DecidedAt: s.now().UTC().Truncate(time.Microsecond),
+		Attempt:   run.Attempt,
 	}); err != nil {
 		return "", newError(httpStatusInternal, "review_decision", err.Error())
 	}

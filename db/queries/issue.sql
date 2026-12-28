@@ -145,8 +145,11 @@ WHERE workspace_id = $1 AND target_kind = $2 AND target_id = $3
 ORDER BY created_at;
 
 -- name: CreateReviewDecision :one
-INSERT INTO review_decision (id, workspace_id, run_id, reviewer_id, decision, reason, head_sha, ci_ref)
-VALUES ($1, $2, $3, $4, $5, $6, $7, sqlc.narg('ci_ref'))
+-- decided_at 与 attempt 由写侧显式落（MISON-49）：decided_at 走服务时钟 s.now()，
+-- 与 run.review_requested_at 同钟源，指标与回放不再拿库侧 now() 跨钟比较；
+-- attempt 记"被评审的那一轮"（reject 自增前、approve 现值），回放归属不再推断。
+INSERT INTO review_decision (id, workspace_id, run_id, reviewer_id, decision, reason, head_sha, ci_ref, decided_at, attempt)
+VALUES ($1, $2, $3, $4, $5, $6, $7, sqlc.narg('ci_ref'), $8, $9)
 RETURNING *;
 
 -- name: ListReviewDecisionsByRun :many

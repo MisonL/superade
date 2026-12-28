@@ -6,8 +6,12 @@
 //     不按到达时间插尾（那是 transcript 分页端点的兼容口径，保持不动）。
 //   - 事件脊柱（event 表，按 run_id）、review_decision、issue_context 的问答/返工
 //     条目作为带标记节点并入：daemon/server 转录是"过程"，这些是"结论"。
-//   - attempt 归属按时间边界推断：run.transition 的 to=queued 载荷带 attempt
-//     （failed|review -> queued 时 +1），该时刻之后的转录节点归入新 attempt。
+//   - attempt 归属以写侧定号为准（MISON-49）：run_event.attempt 与
+//     review_decision.attempt 在写入事务里由服务端盖 run 当时的轮次，回放直接读列；
+//     时间边界推断（run.transition 的 to=queued 载荷带 attempt）只留给没有写侧
+//     号码的节点（审计脊柱、上下文问答）。此前拿时间戳全量分桶是把 app 侧
+//     event.ts 与库侧 now() 放在同一比较里，跨机时钟偏差一翻转，打回决策与
+//     新一轮转录就落错桶（MISON-49 复现的两条红）。
 //   - issue_context 只读展示（MISON-22 属主）；读不到不失败整条回放，显式降级为
 //     context_available=false，可见而非静默。
 package service
@@ -276,9 +280,11 @@ func (s *Service) RunReplay(ctx context.Context, sub authz.Subject, runID string
 	}
 
 	// 2) 转录两条流（SQL 已按 src,seq 排好；流内即权威序）。
+	// MISON-49：attempt 用写入事务里盖好的定号，不再拿 created_at（库钟）对
+	// 边界 ts（app 钟）做跨源比较。
 	for _, re := range events {
 		it := s.transcriptItem(ctx, q, wsID, re)
-		it.Attempt = attemptOf(re.CreatedAt)
+		it.Attempt = re.Attempt
 		if re.Src == "server" {
 			nodes[1] = append(nodes[1], mergeNode{ts: re.CreatedAt, rank: 1, item: it})
 		} else {
@@ -300,7 +306,7 @@ func (s *Service) RunReplay(ctx context.Context, sub authz.Subject, runID string
 		}
 		nodes[3] = append(nodes[3], mergeNode{ts: d.DecidedAt, rank: 3, item: ReplayItem{
 			At: formatTS(d.DecidedAt), Src: "review", Kind: d.Decision, Marker: marker,
-			Attempt: attemptOf(d.DecidedAt), ReasonCode: reasonCode,
+			Attempt: d.Attempt, ReasonCode: reasonCode, // MISON-49：决策归属取写侧定号
 			Text: clipText(fmt.Sprintf("决策 %s head_sha=%s %s", d.Decision, shortSHA(d.HeadSha), d.Reason), replayTextRunes),
 		}})
 	}
@@ -344,7 +350,9 @@ func (s *Service) RunReplay(ctx context.Context, sub authz.Subject, runID string
 			}
 			nodes[4] = append(nodes[4], mergeNode{ts: at, rank: 4, item: ReplayItem{
 				At: formatTS(at), Src: "context", Kind: "rework", Marker: MarkerRework,
-				Attempt: attemptOf(at), ReasonCode: rw.ReasonCode,
+				// MISON-49：返工条目自带"要在哪一轮被修掉"的写侧号码（issue_context 存值），
+				// 不再拿上下文时间戳（注入时钟）对边界（app 时钟）推断。
+				Attempt: int32(rw.Attempt), ReasonCode: rw.ReasonCode,
 				Text: clipText(fmt.Sprintf("[%s] %s", rw.Source, rw.Reason), replayTextRunes),
 			}})
 		}

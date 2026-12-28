@@ -7,6 +7,7 @@ package sqlc
 
 import (
 	"context"
+	"time"
 )
 
 const countSteerOutcomes = `-- name: CountSteerOutcomes :one
@@ -192,22 +193,27 @@ func (q *Queries) CreateIssueStatus(ctx context.Context, arg CreateIssueStatusPa
 }
 
 const createReviewDecision = `-- name: CreateReviewDecision :one
-INSERT INTO review_decision (id, workspace_id, run_id, reviewer_id, decision, reason, head_sha, ci_ref)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-RETURNING id, workspace_id, run_id, reviewer_id, decision, reason, head_sha, decided_at, ci_ref, created_at
+INSERT INTO review_decision (id, workspace_id, run_id, reviewer_id, decision, reason, head_sha, ci_ref, decided_at, attempt)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $10, $8, $9)
+RETURNING id, workspace_id, run_id, reviewer_id, decision, reason, head_sha, decided_at, ci_ref, created_at, attempt
 `
 
 type CreateReviewDecisionParams struct {
-	ID          string  `json:"id"`
-	WorkspaceID string  `json:"workspace_id"`
-	RunID       string  `json:"run_id"`
-	ReviewerID  string  `json:"reviewer_id"`
-	Decision    string  `json:"decision"`
-	Reason      string  `json:"reason"`
-	HeadSha     string  `json:"head_sha"`
-	CiRef       *string `json:"ci_ref"`
+	ID          string    `json:"id"`
+	WorkspaceID string    `json:"workspace_id"`
+	RunID       string    `json:"run_id"`
+	ReviewerID  string    `json:"reviewer_id"`
+	Decision    string    `json:"decision"`
+	Reason      string    `json:"reason"`
+	HeadSha     string    `json:"head_sha"`
+	DecidedAt   time.Time `json:"decided_at"`
+	Attempt     int32     `json:"attempt"`
+	CiRef       *string   `json:"ci_ref"`
 }
 
+// decided_at 与 attempt 由写侧显式落（MISON-49）：decided_at 走服务时钟 s.now()，
+// 与 run.review_requested_at 同钟源，指标与回放不再拿库侧 now() 跨钟比较；
+// attempt 记"被评审的那一轮"（reject 自增前、approve 现值），回放归属不再推断。
 func (q *Queries) CreateReviewDecision(ctx context.Context, arg CreateReviewDecisionParams) (ReviewDecision, error) {
 	row := q.db.QueryRow(ctx, createReviewDecision,
 		arg.ID,
@@ -217,6 +223,8 @@ func (q *Queries) CreateReviewDecision(ctx context.Context, arg CreateReviewDeci
 		arg.Decision,
 		arg.Reason,
 		arg.HeadSha,
+		arg.DecidedAt,
+		arg.Attempt,
 		arg.CiRef,
 	)
 	var i ReviewDecision
@@ -231,6 +239,7 @@ func (q *Queries) CreateReviewDecision(ctx context.Context, arg CreateReviewDeci
 		&i.DecidedAt,
 		&i.CiRef,
 		&i.CreatedAt,
+		&i.Attempt,
 	)
 	return i, err
 }
@@ -638,7 +647,7 @@ func (q *Queries) ListIssues(ctx context.Context, arg ListIssuesParams) ([]Issue
 }
 
 const listReviewDecisionsByRun = `-- name: ListReviewDecisionsByRun :many
-SELECT id, workspace_id, run_id, reviewer_id, decision, reason, head_sha, decided_at, ci_ref, created_at FROM review_decision
+SELECT id, workspace_id, run_id, reviewer_id, decision, reason, head_sha, decided_at, ci_ref, created_at, attempt FROM review_decision
 WHERE workspace_id = $1 AND run_id = $2
 ORDER BY decided_at
 `
@@ -668,6 +677,7 @@ func (q *Queries) ListReviewDecisionsByRun(ctx context.Context, arg ListReviewDe
 			&i.DecidedAt,
 			&i.CiRef,
 			&i.CreatedAt,
+			&i.Attempt,
 		); err != nil {
 			return nil, err
 		}

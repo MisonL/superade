@@ -49,9 +49,9 @@ func (q *Queries) AcquireLease(ctx context.Context, arg AcquireLeaseParams) (Lea
 }
 
 const appendRunEvent = `-- name: AppendRunEvent :one
-INSERT INTO run_event (run_id, seq, kind, payload, src)
-VALUES ($1, $2, $3, $4, 'server')
-RETURNING run_id, seq, kind, payload, created_at, src
+INSERT INTO run_event (run_id, seq, kind, payload, src, attempt)
+VALUES ($1, $2, $3, $4, 'server', $5)
+RETURNING run_id, seq, kind, payload, created_at, src, attempt
 `
 
 type AppendRunEventParams struct {
@@ -59,15 +59,18 @@ type AppendRunEventParams struct {
 	Seq     int64  `json:"seq"`
 	Kind    string `json:"kind"`
 	Payload []byte `json:"payload"`
+	Attempt int32  `json:"attempt"`
 }
 
 // 服务端注入（live_note）写 server 序列；daemon 事件走 InsertDaemonRunEvent。
+// attempt 由调用方盖写侧定号码（MISON-49：本事务已持有 run 行）。
 func (q *Queries) AppendRunEvent(ctx context.Context, arg AppendRunEventParams) (RunEvent, error) {
 	row := q.db.QueryRow(ctx, appendRunEvent,
 		arg.RunID,
 		arg.Seq,
 		arg.Kind,
 		arg.Payload,
+		arg.Attempt,
 	)
 	var i RunEvent
 	err := row.Scan(
@@ -77,6 +80,7 @@ func (q *Queries) AppendRunEvent(ctx context.Context, arg AppendRunEventParams) 
 		&i.Payload,
 		&i.CreatedAt,
 		&i.Src,
+		&i.Attempt,
 	)
 	return i, err
 }
@@ -395,6 +399,20 @@ func (q *Queries) GetRun(ctx context.Context, arg GetRunParams) (Run, error) {
 	return i, err
 }
 
+const getRunAttempt = `-- name: GetRunAttempt :one
+SELECT attempt FROM run WHERE id = $1
+`
+
+// appendServerEventTx 只有 run_id：盖 attempt 前读当时生效的轮次。
+// 租户边界由调用方保证（都持同事务内已校验的 run 行），这里与 run_event 写入
+// 同款只按 id 取。
+func (q *Queries) GetRunAttempt(ctx context.Context, id string) (int32, error) {
+	row := q.db.QueryRow(ctx, getRunAttempt, id)
+	var attempt int32
+	err := row.Scan(&attempt)
+	return attempt, err
+}
+
 const getRunByIdempotencyKey = `-- name: GetRunByIdempotencyKey :one
 SELECT id, workspace_id, issue_id, agent_id, unit_id, state, attempt, head_sha, ci_mode, evidence_verified_by, evidence_head_sha, review_requested_at, idempotency_key, created_at, updated_at, runtime_id, trigger_comment_id, max_attempts, last_error_code, defer_reason, next_attempt_at, scheduled_at, evidence, started_at, ended_at, cancel_requested_at FROM run
 WHERE workspace_id = $1 AND idempotency_key = $2
@@ -505,10 +523,10 @@ func (q *Queries) GetRunUsage(ctx context.Context, runID string) (RunUsage, erro
 }
 
 const insertDaemonRunEvent = `-- name: InsertDaemonRunEvent :one
-INSERT INTO run_event (run_id, seq, kind, payload, src)
-VALUES ($1, $2, $3, $4, 'daemon')
+INSERT INTO run_event (run_id, seq, kind, payload, src, attempt)
+VALUES ($1, $2, $3, $4, 'daemon', $5)
 ON CONFLICT (run_id, seq, src) DO NOTHING
-RETURNING run_id, seq, kind, payload, created_at, src
+RETURNING run_id, seq, kind, payload, created_at, src, attempt
 `
 
 type InsertDaemonRunEventParams struct {
@@ -516,16 +534,19 @@ type InsertDaemonRunEventParams struct {
 	Seq     int64  `json:"seq"`
 	Kind    string `json:"kind"`
 	Payload []byte `json:"payload"`
+	Attempt int32  `json:"attempt"`
 }
 
 // daemon 转录上报：(run_id, seq, src) 主键即重放去重键。0 行（ErrNoRows）表示
 // 该 seq 已入库 —— 断线重放的正常路径，不算错误，用量等副作用不得二次应用。
+// attempt 取写入时 run.attempt（MISON-49）。
 func (q *Queries) InsertDaemonRunEvent(ctx context.Context, arg InsertDaemonRunEventParams) (RunEvent, error) {
 	row := q.db.QueryRow(ctx, insertDaemonRunEvent,
 		arg.RunID,
 		arg.Seq,
 		arg.Kind,
 		arg.Payload,
+		arg.Attempt,
 	)
 	var i RunEvent
 	err := row.Scan(
@@ -535,12 +556,13 @@ func (q *Queries) InsertDaemonRunEvent(ctx context.Context, arg InsertDaemonRunE
 		&i.Payload,
 		&i.CreatedAt,
 		&i.Src,
+		&i.Attempt,
 	)
 	return i, err
 }
 
 const latestRunEventByKind = `-- name: LatestRunEventByKind :one
-SELECT run_id, seq, kind, payload, created_at, src FROM run_event WHERE run_id = $1 AND kind = $2 ORDER BY seq DESC LIMIT 1
+SELECT run_id, seq, kind, payload, created_at, src, attempt FROM run_event WHERE run_id = $1 AND kind = $2 ORDER BY seq DESC LIMIT 1
 `
 
 type LatestRunEventByKindParams struct {
@@ -559,6 +581,7 @@ func (q *Queries) LatestRunEventByKind(ctx context.Context, arg LatestRunEventBy
 		&i.Payload,
 		&i.CreatedAt,
 		&i.Src,
+		&i.Attempt,
 	)
 	return i, err
 }
@@ -737,7 +760,7 @@ func (q *Queries) ListRunEventChunkRows(ctx context.Context, runID string) ([]Li
 }
 
 const listRunEvents = `-- name: ListRunEvents :many
-SELECT re.run_id, re.seq, re.kind, re.payload, re.created_at, re.src FROM run_event re
+SELECT re.run_id, re.seq, re.kind, re.payload, re.created_at, re.src, re.attempt FROM run_event re
 JOIN run r ON r.id = re.run_id
 WHERE r.workspace_id = $1 AND re.run_id = $2
 ORDER BY re.created_at, re.src, re.seq
@@ -774,6 +797,7 @@ func (q *Queries) ListRunEvents(ctx context.Context, arg ListRunEventsParams) ([
 			&i.Payload,
 			&i.CreatedAt,
 			&i.Src,
+			&i.Attempt,
 		); err != nil {
 			return nil, err
 		}

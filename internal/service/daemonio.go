@@ -340,7 +340,7 @@ func (s *Service) ReportRunEvent(ctx context.Context, sub authz.Subject, in RunE
 			return err
 		}
 		if _, ierr := q.InsertDaemonRunEvent(ctx, sqlc.InsertDaemonRunEventParams{
-			RunID: run.ID, Seq: in.Seq, Kind: kind, Payload: payload,
+			RunID: run.ID, Seq: in.Seq, Kind: kind, Payload: payload, Attempt: run.Attempt,
 		}); ierr != nil {
 			if errors.Is(ierr, pgx.ErrNoRows) {
 				deduped = true
@@ -417,7 +417,7 @@ func (s *Service) ReportRunUsage(ctx context.Context, sub authz.Subject, in RunU
 			return err
 		}
 		if _, ierr := q.InsertDaemonRunEvent(ctx, sqlc.InsertDaemonRunEventParams{
-			RunID: run.ID, Seq: in.Seq, Kind: "usage", Payload: payload,
+			RunID: run.ID, Seq: in.Seq, Kind: "usage", Payload: payload, Attempt: run.Attempt,
 		}); ierr != nil {
 			if errors.Is(ierr, pgx.ErrNoRows) {
 				applied = false // 重放：计费幂等，不重复累加

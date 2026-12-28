@@ -126,7 +126,7 @@ func (s *Service) DaemonPRCreated(ctx context.Context, sub authz.Subject, in Dae
 			"title": in.Title,
 		})
 		if _, ierr := q.InsertDaemonRunEvent(ctx, sqlc.InsertDaemonRunEventParams{
-			RunID: run.ID, Seq: in.Seq, Kind: prReportKind, Payload: reportPayload,
+			RunID: run.ID, Seq: in.Seq, Kind: prReportKind, Payload: reportPayload, Attempt: run.Attempt,
 		}); ierr != nil {
 			if errors.Is(ierr, pgx.ErrNoRows) {
 				// 断线重放：首达的业务写已随其事务提交，回放既有行即可，

@@ -320,7 +320,7 @@ func (s *Service) steerRun(ctx context.Context, tx pgx.Tx, q *sqlc.Queries, wsID
 		return newError(httpStatusInternal, "encode_run_event", err.Error())
 	}
 	if _, err := q.AppendRunEvent(ctx, sqlc.AppendRunEventParams{
-		RunID: run.ID, Seq: int64(seq), Kind: "live_note", Payload: payload,
+		RunID: run.ID, Seq: int64(seq), Kind: "live_note", Payload: payload, Attempt: run.Attempt,
 	}); err != nil {
 		return newError(httpStatusInternal, "append_run_event", err.Error())
 	}

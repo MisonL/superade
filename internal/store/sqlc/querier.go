@@ -18,6 +18,7 @@ type Querier interface {
 	AddUnitReference(ctx context.Context, arg AddUnitReferenceParams) error
 	AppendAuditEvent(ctx context.Context, arg AppendAuditEventParams) (Event, error)
 	// 服务端注入（live_note）写 server 序列；daemon 事件走 InsertDaemonRunEvent。
+	// attempt 由调用方盖写侧定号码（MISON-49：本事务已持有 run 行）。
 	AppendRunEvent(ctx context.Context, arg AppendRunEventParams) (RunEvent, error)
 	// 计费只在 InsertDaemonRunEvent 真正插入新行后同事务执行：重放的 usage 事件
 	// 不会走到这里，杜绝断线重放重复计费（SPEC-P1-03 §2）。多次上报按累加合并
@@ -98,6 +99,9 @@ type Querier interface {
 	// 不得作为 verified_by=ci 与 standard 分级的依据。列默认 TRUE 只兜 raw SQL 写入
 	// （升级前的既有数据），见 migrations/0020。
 	CreateRepo(ctx context.Context, arg CreateRepoParams) (Repo, error)
+	// decided_at 与 attempt 由写侧显式落（MISON-49）：decided_at 走服务时钟 s.now()，
+	// 与 run.review_requested_at 同钟源，指标与回放不再拿库侧 now() 跨钟比较；
+	// attempt 记"被评审的那一轮"（reject 自增前、approve 现值），回放归属不再推断。
 	CreateReviewDecision(ctx context.Context, arg CreateReviewDecisionParams) (ReviewDecision, error)
 	// run / lease / run_event 的领域查询（MISON-8：入队 + 状态机 + 租约 CAS）。
 	CreateRun(ctx context.Context, arg CreateRunParams) (Run, error)
@@ -234,6 +238,10 @@ type Querier interface {
 	GetRepoByID(ctx context.Context, id string) (Repo, error)
 	GetRepoWebhookByRepo(ctx context.Context, repoID string) (RepoWebhook, error)
 	GetRun(ctx context.Context, arg GetRunParams) (Run, error)
+	// appendServerEventTx 只有 run_id：盖 attempt 前读当时生效的轮次。
+	// 租户边界由调用方保证（都持同事务内已校验的 run 行），这里与 run_event 写入
+	// 同款只按 id 取。
+	GetRunAttempt(ctx context.Context, id string) (int32, error)
 	GetRunByIdempotencyKey(ctx context.Context, arg GetRunByIdempotencyKeyParams) (Run, error)
 	GetRunCostCheck(ctx context.Context, arg GetRunCostCheckParams) (RunCostCheck, error)
 	// 状态迁移必须先锁行：并发双写时第二条迁移读到的是已提交的旧状态，CAS 才能判失败。
@@ -262,6 +270,7 @@ type Querier interface {
 	InsertChannelBinding(ctx context.Context, arg InsertChannelBindingParams) (ChannelBinding, error)
 	// daemon 转录上报：(run_id, seq, src) 主键即重放去重键。0 行（ErrNoRows）表示
 	// 该 seq 已入库 —— 断线重放的正常路径，不算错误，用量等副作用不得二次应用。
+	// attempt 取写入时 run.attempt（MISON-49）。
 	InsertDaemonRunEvent(ctx context.Context, arg InsertDaemonRunEventParams) (RunEvent, error)
 	// 入站回调三要件（MISON-12 / SPEC-P1-03 §0）：去重、外部身份映射、未绑定认领、webhook 配置。
 	InsertEventDedup(ctx context.Context, arg InsertEventDedupParams) (ExternalEventDedup, error)
