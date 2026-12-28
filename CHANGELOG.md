@@ -331,8 +331,16 @@
   本仓 11 处建池都先 `pgxpool.ParseConfig`、其默认仍是 1 分钟；`CopyFrom` 拒绝超过
   1,073,741,822 字节的字段（本仓不用 `CopyFrom`）；`LoadTypes` 的类型名解析改为按 SQL 类型名
   （大写与保留字需双引号、不在 search path 的需带 schema、匹配不到即报错，本仓无调用）；
-  两条 simple 协议 sanitizer 修复只影响显式设 `QueryExecMode=SimpleProtocol` 的调用方——
-  本仓不设置执行模式，走 pgx 默认的 `QueryExecModeCacheStatement`（扩展协议），sqlc 生成代码同样。
+  两条 simple 协议 sanitizer 修复只在「simple 协议 **且** 带参数」同时成立时才被触达——注意无参数
+  时 pgx 也走 simple 协议（`conn.go:551-553`「Always use simple protocol when there are no
+  arguments」），但 `execSimpleProtocol` 仅在 `len(arguments) > 0` 时才调
+  `sanitizeForSimpleQuery`（`conn.go:616-618`），零参数 SQL 原样直发、不进被修复的那段。本仓不设
+  执行模式：带参数的 sqlc 查询走默认 `QueryExecModeCacheStatement`（扩展协议）；无参数的查询
+  （如 `internal/store/migrate.go:62` 整文件执行迁移 DDL，`migrate.go:22` 的注释即此意）虽走
+  simple 协议，但不带参数、不进入该 sanitizer。故两条公告在本仓自带路径下不可达。与 `sslmode`
+  对称的另一面：部署方可在 DSN 里带 `default_query_exec_mode=simple_protocol`（从连接串读取，
+  `conn.go:219`）让带参数查询落到该 sanitizer——本仓无处设它（全仓零命中），那种形态在 5.14.1
+  之前是可达的、升级后被修。
   其余行为差异见 [pgx CHANGELOG](https://github.com/jackc/pgx/blob/v5.14.1/CHANGELOG.md)。
 
 ### Fixed
