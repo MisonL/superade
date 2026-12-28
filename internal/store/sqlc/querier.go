@@ -316,6 +316,11 @@ type Querier interface {
 	// (number DESC, id) 收尾钉死，保证分页稳定。可见性过滤与 q 同时生效——搜索不是
 	// 绕过 RBAC 的后门。
 	ListIssues(ctx context.Context, arg ListIssuesParams) ([]Issue, error)
+	// MISON-51：无 live 租约的 cancelling run（ack 超时扫尾的候选集）。这些 run 的取消
+	// 意图不会再等到 daemon 回执（orphaned 被取消、持有者换机/改名后不再回连等），
+	// 由 RecoverExpiredLeases 同入口按 cancel_requested_at 的窗口收口。锚点为空的行
+	// （迁移前入态且回填失败的老数据）由扫尾逻辑退回 updated_at，不静默漏掉。
+	ListLeaselessCancellingRuns(ctx context.Context, arg ListLeaselessCancellingRunsParams) ([]Run, error)
 	ListMembershipsByUser(ctx context.Context, userID string) ([]Membership, error)
 	ListMembershipsByWorkspace(ctx context.Context, workspaceID string) ([]Membership, error)
 	// model 未提供（NULL）时列全部；提供则按模型过滤（含历史版本）。

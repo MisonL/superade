@@ -615,6 +615,11 @@ func (s *Service) applyRunTransition(
 		}
 	case to == domain.RunDeferred:
 		params.DeferReason = optStr(in.Reason)
+	case to == domain.RunCancelling:
+		// MISON-51：进 cancelling 即立 ack 兜底窗口的计时锚点（与租约无关）。
+		// 所有入态路径（取消控制面、REST transitions）都从这里过，锚点不会缺。
+		now := s.now().UTC().Truncate(time.Microsecond)
+		params.CancelRequestedAt = &now
 	}
 	if in.RuntimeID != "" {
 		params.RuntimeID = optStr(in.RuntimeID)

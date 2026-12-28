@@ -680,7 +680,7 @@ func (q *Queries) ListReviewDecisionsByRun(ctx context.Context, arg ListReviewDe
 }
 
 const listRunsByIssueForUpdate = `-- name: ListRunsByIssueForUpdate :many
-SELECT id, workspace_id, issue_id, agent_id, unit_id, state, attempt, head_sha, ci_mode, evidence_verified_by, evidence_head_sha, review_requested_at, idempotency_key, created_at, updated_at, runtime_id, trigger_comment_id, max_attempts, last_error_code, defer_reason, next_attempt_at, scheduled_at, evidence, started_at, ended_at FROM run
+SELECT id, workspace_id, issue_id, agent_id, unit_id, state, attempt, head_sha, ci_mode, evidence_verified_by, evidence_head_sha, review_requested_at, idempotency_key, created_at, updated_at, runtime_id, trigger_comment_id, max_attempts, last_error_code, defer_reason, next_attempt_at, scheduled_at, evidence, started_at, ended_at, cancel_requested_at FROM run
 WHERE workspace_id = $1 AND issue_id = $2
   AND state NOT IN ('merged','cancelled','coalesced')
   AND NOT (state = 'failed' AND attempt >= max_attempts)
@@ -728,6 +728,7 @@ func (q *Queries) ListRunsByIssueForUpdate(ctx context.Context, arg ListRunsByIs
 			&i.Evidence,
 			&i.StartedAt,
 			&i.EndedAt,
+			&i.CancelRequestedAt,
 		); err != nil {
 			return nil, err
 		}

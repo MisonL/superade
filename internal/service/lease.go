@@ -169,11 +169,13 @@ func (s *Service) RenewLease(ctx context.Context, sub authz.Subject, runID strin
 type RecoverResult struct {
 	Requeued  []string // claimed/preparing -> queued
 	Orphaned  []string // working/interrupted -> orphaned
-	Cancelled []string // cancelling -> cancelled（ack 超时兜底）
+	Cancelled []string // cancelling -> cancelled（MISON-51 ack 超时扫尾 / 打断确认复用）
 }
 
-// RecoverExpiredLeases 把过期租约对应的 run 按状态机回收（SPEC-P1-03 §3）。
-// cancel 意图优先：cancelling 的 run 直接落到 cancelled，不再回队列。
+// RecoverExpiredLeases 把过期租约对应的 run 按状态机回收（SPEC-P1-03 §3），
+// 并在同一入口做 cancelling 的 ack 超时扫尾（MISON-51，sweepStalledCancelling）。
+// cancelling 的收口不再挂租约到期：窗口内迟到的 ack 仍是有效结论（fenceEpochOnly），
+// 超窗才按原始取消意图落终态并写明 escalation 与进程树判定。
 func (s *Service) RecoverExpiredLeases(ctx context.Context, sub authz.Subject) (RecoverResult, error) {
 	wsID, err := s.requireScope(sub)
 	if err != nil {
@@ -195,8 +197,6 @@ func (s *Service) RecoverExpiredLeases(ctx context.Context, sub authz.Subject) (
 				to = domain.RunQueued
 			case domain.RunWorking, domain.RunInterrupted:
 				to = domain.RunOrphaned
-			case domain.RunCancelling:
-				to = domain.RunCancelled
 			default:
 				continue // 其它状态不该持有租约：留给链外处理，不静默改写
 			}
@@ -204,10 +204,6 @@ func (s *Service) RecoverExpiredLeases(ctx context.Context, sub authz.Subject) (
 				continue
 			}
 			params := sqlc.TransitionRunStateParams{WorkspaceID: wsID, ID: row.ID, State: row.State, State_2: to}
-			if to == domain.RunCancelled {
-				now := s.now().UTC().Truncate(time.Microsecond)
-				params.EndedAt = &now
-			}
 			updated, err := q.TransitionRunState(ctx, params)
 			if errors.Is(err, pgx.ErrNoRows) {
 				continue
@@ -222,7 +218,7 @@ func (s *Service) RecoverExpiredLeases(ctx context.Context, sub authz.Subject) (
 				return err
 			}
 			// MISON-11：回收路径同样按目标态收尾工作副本（working→orphaned 记 dirty，
-			// claimed/preparing→queued 与 cancelling→cancelled 记 abandoned）。
+			// claimed/preparing→queued 记 abandoned）。
 			if err := s.recycleUnitForTransition(ctx, tx, q, wsID, sub, updated, row.State, to); err != nil {
 				return err
 			}
@@ -231,9 +227,6 @@ func (s *Service) RecoverExpiredLeases(ctx context.Context, sub authz.Subject) (
 			case domain.RunOrphaned:
 				verb = "run.orphan"
 				res.Orphaned = append(res.Orphaned, row.ID)
-			case domain.RunCancelled:
-				verb = "run.cancel"
-				res.Cancelled = append(res.Cancelled, row.ID)
 			default:
 				res.Requeued = append(res.Requeued, row.ID)
 			}
@@ -243,7 +236,18 @@ func (s *Service) RecoverExpiredLeases(ctx context.Context, sub authz.Subject) (
 				return err
 			}
 		}
-		return nil
+		// MISON-51：同事务接上无 live 租约的 cancelling 扫尾（ack 超时 / 打断确认复用）。
+		return s.sweepStalledCancelling(ctx, tx, q, wsID, sub, &res)
 	})
-	return res, err
+	if err != nil {
+		return res, err
+	}
+	// 扫尾收口的 run 落到了完成态：与取消 ack 路径同一出口，补一次终态成本核验
+	// （核验故障不拖累回收结论，warn 日志可见，管理员可经 POST /runs/{id}/cost-check 重核）。
+	for _, runID := range res.Cancelled {
+		if _, cerr := s.FinalRunCostCheck(ctx, wsID, runID); cerr != nil {
+			s.logCostCheckWarn(ctx, runID, cerr)
+		}
+	}
+	return res, nil
 }

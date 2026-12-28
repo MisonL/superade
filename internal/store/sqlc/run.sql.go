@@ -168,7 +168,7 @@ VALUES (
   $1, $2, $3, $4, $10, $11, $12,
   $5, $6, $7, $8, $9, $13, $14
 )
-RETURNING id, workspace_id, issue_id, agent_id, unit_id, state, attempt, head_sha, ci_mode, evidence_verified_by, evidence_head_sha, review_requested_at, idempotency_key, created_at, updated_at, runtime_id, trigger_comment_id, max_attempts, last_error_code, defer_reason, next_attempt_at, scheduled_at, evidence, started_at, ended_at
+RETURNING id, workspace_id, issue_id, agent_id, unit_id, state, attempt, head_sha, ci_mode, evidence_verified_by, evidence_head_sha, review_requested_at, idempotency_key, created_at, updated_at, runtime_id, trigger_comment_id, max_attempts, last_error_code, defer_reason, next_attempt_at, scheduled_at, evidence, started_at, ended_at, cancel_requested_at
 `
 
 type CreateRunParams struct {
@@ -233,6 +233,7 @@ func (q *Queries) CreateRun(ctx context.Context, arg CreateRunParams) (Run, erro
 		&i.Evidence,
 		&i.StartedAt,
 		&i.EndedAt,
+		&i.CancelRequestedAt,
 	)
 	return i, err
 }
@@ -242,9 +243,13 @@ SELECT r.id, r.workspace_id, r.state
 FROM lease l
 JOIN run r ON r.id = l.run_id
 WHERE l.workspace_id = $1 AND l.expires_at <= $2
-  -- 只看在占用态/取消中的 run：已释放的租约行会长期留着（见 ReleaseLease），
+  -- 只看在占用态的 run：已释放的租约行会长期留着（见 ReleaseLease），
   -- 不过滤会让每次回收都重扫历史租约。
-  AND r.state IN ('claimed', 'preparing', 'working', 'interrupted', 'cancelling')
+  -- cancelling 不在这里（MISON-51）：它的收口交给 ListLeaselessCancellingRuns 的
+  -- ack 窗口扫尾——租约到点不等于 daemon 收不完进程树（fenceEpochOnly 明确迟到 ack
+  -- 仍有效），按"进入 cancelling 的时刻 + 窗口"判定才不会把有效 ack 抢在前面，
+  -- 也不会像旧的 lease_expired 直收那样丢掉原始取消意图的来源与收口留痕。
+  AND r.state IN ('claimed', 'preparing', 'working', 'interrupted')
 FOR UPDATE OF l
 `
 
@@ -281,7 +286,7 @@ func (q *Queries) ExpireLeases(ctx context.Context, arg ExpireLeasesParams) ([]E
 }
 
 const getActiveRunByAgentIssue = `-- name: GetActiveRunByAgentIssue :one
-SELECT id, workspace_id, issue_id, agent_id, unit_id, state, attempt, head_sha, ci_mode, evidence_verified_by, evidence_head_sha, review_requested_at, idempotency_key, created_at, updated_at, runtime_id, trigger_comment_id, max_attempts, last_error_code, defer_reason, next_attempt_at, scheduled_at, evidence, started_at, ended_at FROM run
+SELECT id, workspace_id, issue_id, agent_id, unit_id, state, attempt, head_sha, ci_mode, evidence_verified_by, evidence_head_sha, review_requested_at, idempotency_key, created_at, updated_at, runtime_id, trigger_comment_id, max_attempts, last_error_code, defer_reason, next_attempt_at, scheduled_at, evidence, started_at, ended_at, cancel_requested_at FROM run
 WHERE workspace_id = $1 AND agent_id = $2 AND issue_id = $3
   AND state NOT IN ('merged','cancelled','coalesced')
   AND NOT (state = 'failed' AND attempt >= max_attempts)
@@ -324,6 +329,7 @@ func (q *Queries) GetActiveRunByAgentIssue(ctx context.Context, arg GetActiveRun
 		&i.Evidence,
 		&i.StartedAt,
 		&i.EndedAt,
+		&i.CancelRequestedAt,
 	)
 	return i, err
 }
@@ -347,7 +353,7 @@ func (q *Queries) GetLease(ctx context.Context, runID string) (Lease, error) {
 }
 
 const getRun = `-- name: GetRun :one
-SELECT id, workspace_id, issue_id, agent_id, unit_id, state, attempt, head_sha, ci_mode, evidence_verified_by, evidence_head_sha, review_requested_at, idempotency_key, created_at, updated_at, runtime_id, trigger_comment_id, max_attempts, last_error_code, defer_reason, next_attempt_at, scheduled_at, evidence, started_at, ended_at FROM run WHERE workspace_id = $1 AND id = $2
+SELECT id, workspace_id, issue_id, agent_id, unit_id, state, attempt, head_sha, ci_mode, evidence_verified_by, evidence_head_sha, review_requested_at, idempotency_key, created_at, updated_at, runtime_id, trigger_comment_id, max_attempts, last_error_code, defer_reason, next_attempt_at, scheduled_at, evidence, started_at, ended_at, cancel_requested_at FROM run WHERE workspace_id = $1 AND id = $2
 `
 
 type GetRunParams struct {
@@ -384,12 +390,13 @@ func (q *Queries) GetRun(ctx context.Context, arg GetRunParams) (Run, error) {
 		&i.Evidence,
 		&i.StartedAt,
 		&i.EndedAt,
+		&i.CancelRequestedAt,
 	)
 	return i, err
 }
 
 const getRunByIdempotencyKey = `-- name: GetRunByIdempotencyKey :one
-SELECT id, workspace_id, issue_id, agent_id, unit_id, state, attempt, head_sha, ci_mode, evidence_verified_by, evidence_head_sha, review_requested_at, idempotency_key, created_at, updated_at, runtime_id, trigger_comment_id, max_attempts, last_error_code, defer_reason, next_attempt_at, scheduled_at, evidence, started_at, ended_at FROM run
+SELECT id, workspace_id, issue_id, agent_id, unit_id, state, attempt, head_sha, ci_mode, evidence_verified_by, evidence_head_sha, review_requested_at, idempotency_key, created_at, updated_at, runtime_id, trigger_comment_id, max_attempts, last_error_code, defer_reason, next_attempt_at, scheduled_at, evidence, started_at, ended_at, cancel_requested_at FROM run
 WHERE workspace_id = $1 AND idempotency_key = $2
 `
 
@@ -427,12 +434,13 @@ func (q *Queries) GetRunByIdempotencyKey(ctx context.Context, arg GetRunByIdempo
 		&i.Evidence,
 		&i.StartedAt,
 		&i.EndedAt,
+		&i.CancelRequestedAt,
 	)
 	return i, err
 }
 
 const getRunForUpdate = `-- name: GetRunForUpdate :one
-SELECT id, workspace_id, issue_id, agent_id, unit_id, state, attempt, head_sha, ci_mode, evidence_verified_by, evidence_head_sha, review_requested_at, idempotency_key, created_at, updated_at, runtime_id, trigger_comment_id, max_attempts, last_error_code, defer_reason, next_attempt_at, scheduled_at, evidence, started_at, ended_at FROM run WHERE workspace_id = $1 AND id = $2 FOR UPDATE
+SELECT id, workspace_id, issue_id, agent_id, unit_id, state, attempt, head_sha, ci_mode, evidence_verified_by, evidence_head_sha, review_requested_at, idempotency_key, created_at, updated_at, runtime_id, trigger_comment_id, max_attempts, last_error_code, defer_reason, next_attempt_at, scheduled_at, evidence, started_at, ended_at, cancel_requested_at FROM run WHERE workspace_id = $1 AND id = $2 FOR UPDATE
 `
 
 type GetRunForUpdateParams struct {
@@ -470,6 +478,7 @@ func (q *Queries) GetRunForUpdate(ctx context.Context, arg GetRunForUpdateParams
 		&i.Evidence,
 		&i.StartedAt,
 		&i.EndedAt,
+		&i.CancelRequestedAt,
 	)
 	return i, err
 }
@@ -554,8 +563,76 @@ func (q *Queries) LatestRunEventByKind(ctx context.Context, arg LatestRunEventBy
 	return i, err
 }
 
+const listLeaselessCancellingRuns = `-- name: ListLeaselessCancellingRuns :many
+SELECT r.id, r.workspace_id, r.issue_id, r.agent_id, r.unit_id, r.state, r.attempt, r.head_sha, r.ci_mode, r.evidence_verified_by, r.evidence_head_sha, r.review_requested_at, r.idempotency_key, r.created_at, r.updated_at, r.runtime_id, r.trigger_comment_id, r.max_attempts, r.last_error_code, r.defer_reason, r.next_attempt_at, r.scheduled_at, r.evidence, r.started_at, r.ended_at, r.cancel_requested_at FROM run r
+WHERE r.workspace_id = $1
+  AND r.state = 'cancelling'
+  AND NOT EXISTS (
+    SELECT 1 FROM lease l WHERE l.run_id = r.id AND l.expires_at > $2
+  )
+ORDER BY COALESCE(r.cancel_requested_at, r.updated_at)
+LIMIT $3
+`
+
+type ListLeaselessCancellingRunsParams struct {
+	WorkspaceID string    `json:"workspace_id"`
+	ExpiresAt   time.Time `json:"expires_at"`
+	Limit       int32     `json:"limit"`
+}
+
+// MISON-51：无 live 租约的 cancelling run（ack 超时扫尾的候选集）。这些 run 的取消
+// 意图不会再等到 daemon 回执（orphaned 被取消、持有者换机/改名后不再回连等），
+// 由 RecoverExpiredLeases 同入口按 cancel_requested_at 的窗口收口。锚点为空的行
+// （迁移前入态且回填失败的老数据）由扫尾逻辑退回 updated_at，不静默漏掉。
+func (q *Queries) ListLeaselessCancellingRuns(ctx context.Context, arg ListLeaselessCancellingRunsParams) ([]Run, error) {
+	rows, err := q.db.Query(ctx, listLeaselessCancellingRuns, arg.WorkspaceID, arg.ExpiresAt, arg.Limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []Run{}
+	for rows.Next() {
+		var i Run
+		if err := rows.Scan(
+			&i.ID,
+			&i.WorkspaceID,
+			&i.IssueID,
+			&i.AgentID,
+			&i.UnitID,
+			&i.State,
+			&i.Attempt,
+			&i.HeadSha,
+			&i.CiMode,
+			&i.EvidenceVerifiedBy,
+			&i.EvidenceHeadSha,
+			&i.ReviewRequestedAt,
+			&i.IdempotencyKey,
+			&i.CreatedAt,
+			&i.UpdatedAt,
+			&i.RuntimeID,
+			&i.TriggerCommentID,
+			&i.MaxAttempts,
+			&i.LastErrorCode,
+			&i.DeferReason,
+			&i.NextAttemptAt,
+			&i.ScheduledAt,
+			&i.Evidence,
+			&i.StartedAt,
+			&i.EndedAt,
+			&i.CancelRequestedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listOfferableRuns = `-- name: ListOfferableRuns :many
-SELECT r.id, r.workspace_id, r.issue_id, r.agent_id, r.unit_id, r.state, r.attempt, r.head_sha, r.ci_mode, r.evidence_verified_by, r.evidence_head_sha, r.review_requested_at, r.idempotency_key, r.created_at, r.updated_at, r.runtime_id, r.trigger_comment_id, r.max_attempts, r.last_error_code, r.defer_reason, r.next_attempt_at, r.scheduled_at, r.evidence, r.started_at, r.ended_at FROM run r
+SELECT r.id, r.workspace_id, r.issue_id, r.agent_id, r.unit_id, r.state, r.attempt, r.head_sha, r.ci_mode, r.evidence_verified_by, r.evidence_head_sha, r.review_requested_at, r.idempotency_key, r.created_at, r.updated_at, r.runtime_id, r.trigger_comment_id, r.max_attempts, r.last_error_code, r.defer_reason, r.next_attempt_at, r.scheduled_at, r.evidence, r.started_at, r.ended_at, r.cancel_requested_at FROM run r
 JOIN agent a ON a.workspace_id = r.workspace_id AND a.id = r.agent_id
 WHERE r.workspace_id = $1 AND a.runtime_id = $2 AND r.state = 'queued'
   AND a.deleted_at IS NULL
@@ -605,6 +682,7 @@ func (q *Queries) ListOfferableRuns(ctx context.Context, arg ListOfferableRunsPa
 			&i.Evidence,
 			&i.StartedAt,
 			&i.EndedAt,
+			&i.CancelRequestedAt,
 		); err != nil {
 			return nil, err
 		}
@@ -708,7 +786,7 @@ func (q *Queries) ListRunEvents(ctx context.Context, arg ListRunEventsParams) ([
 }
 
 const listRuns = `-- name: ListRuns :many
-SELECT r.id, r.workspace_id, r.issue_id, r.agent_id, r.unit_id, r.state, r.attempt, r.head_sha, r.ci_mode, r.evidence_verified_by, r.evidence_head_sha, r.review_requested_at, r.idempotency_key, r.created_at, r.updated_at, r.runtime_id, r.trigger_comment_id, r.max_attempts, r.last_error_code, r.defer_reason, r.next_attempt_at, r.scheduled_at, r.evidence, r.started_at, r.ended_at FROM run r
+SELECT r.id, r.workspace_id, r.issue_id, r.agent_id, r.unit_id, r.state, r.attempt, r.head_sha, r.ci_mode, r.evidence_verified_by, r.evidence_head_sha, r.review_requested_at, r.idempotency_key, r.created_at, r.updated_at, r.runtime_id, r.trigger_comment_id, r.max_attempts, r.last_error_code, r.defer_reason, r.next_attempt_at, r.scheduled_at, r.evidence, r.started_at, r.ended_at, r.cancel_requested_at FROM run r
 JOIN issue i ON i.workspace_id = r.workspace_id AND i.id = r.issue_id AND i.deleted_at IS NULL
 WHERE r.workspace_id = $1
   AND ($4::text IS NULL OR r.agent_id = $4)
@@ -792,6 +870,7 @@ func (q *Queries) ListRuns(ctx context.Context, arg ListRunsParams) ([]Run, erro
 			&i.Evidence,
 			&i.StartedAt,
 			&i.EndedAt,
+			&i.CancelRequestedAt,
 		); err != nil {
 			return nil, err
 		}
@@ -804,7 +883,7 @@ func (q *Queries) ListRuns(ctx context.Context, arg ListRunsParams) ([]Run, erro
 }
 
 const listRunsByIssue = `-- name: ListRunsByIssue :many
-SELECT id, workspace_id, issue_id, agent_id, unit_id, state, attempt, head_sha, ci_mode, evidence_verified_by, evidence_head_sha, review_requested_at, idempotency_key, created_at, updated_at, runtime_id, trigger_comment_id, max_attempts, last_error_code, defer_reason, next_attempt_at, scheduled_at, evidence, started_at, ended_at FROM run
+SELECT id, workspace_id, issue_id, agent_id, unit_id, state, attempt, head_sha, ci_mode, evidence_verified_by, evidence_head_sha, review_requested_at, idempotency_key, created_at, updated_at, runtime_id, trigger_comment_id, max_attempts, last_error_code, defer_reason, next_attempt_at, scheduled_at, evidence, started_at, ended_at, cancel_requested_at FROM run
 WHERE workspace_id = $1 AND issue_id = $2
 ORDER BY created_at
 `
@@ -849,6 +928,7 @@ func (q *Queries) ListRunsByIssue(ctx context.Context, arg ListRunsByIssueParams
 			&i.Evidence,
 			&i.StartedAt,
 			&i.EndedAt,
+			&i.CancelRequestedAt,
 		); err != nil {
 			return nil, err
 		}
@@ -861,7 +941,7 @@ func (q *Queries) ListRunsByIssue(ctx context.Context, arg ListRunsByIssueParams
 }
 
 const listRunsWithPendingControl = `-- name: ListRunsWithPendingControl :many
-SELECT id, workspace_id, issue_id, agent_id, unit_id, state, attempt, head_sha, ci_mode, evidence_verified_by, evidence_head_sha, review_requested_at, idempotency_key, created_at, updated_at, runtime_id, trigger_comment_id, max_attempts, last_error_code, defer_reason, next_attempt_at, scheduled_at, evidence, started_at, ended_at FROM run
+SELECT id, workspace_id, issue_id, agent_id, unit_id, state, attempt, head_sha, ci_mode, evidence_verified_by, evidence_head_sha, review_requested_at, idempotency_key, created_at, updated_at, runtime_id, trigger_comment_id, max_attempts, last_error_code, defer_reason, next_attempt_at, scheduled_at, evidence, started_at, ended_at, cancel_requested_at FROM run
 WHERE workspace_id = $1 AND agent_id = $2 AND state IN ('cancelling', 'interrupted')
 ORDER BY updated_at
 `
@@ -907,6 +987,7 @@ func (q *Queries) ListRunsWithPendingControl(ctx context.Context, arg ListRunsWi
 			&i.Evidence,
 			&i.StartedAt,
 			&i.EndedAt,
+			&i.CancelRequestedAt,
 		); err != nil {
 			return nil, err
 		}
@@ -1044,7 +1125,7 @@ SET evidence_verified_by = 'human_override',
     evidence_head_sha = COALESCE($3, evidence_head_sha),
     updated_at = now()
 WHERE workspace_id = $1 AND id = $2
-RETURNING id, workspace_id, issue_id, agent_id, unit_id, state, attempt, head_sha, ci_mode, evidence_verified_by, evidence_head_sha, review_requested_at, idempotency_key, created_at, updated_at, runtime_id, trigger_comment_id, max_attempts, last_error_code, defer_reason, next_attempt_at, scheduled_at, evidence, started_at, ended_at
+RETURNING id, workspace_id, issue_id, agent_id, unit_id, state, attempt, head_sha, ci_mode, evidence_verified_by, evidence_head_sha, review_requested_at, idempotency_key, created_at, updated_at, runtime_id, trigger_comment_id, max_attempts, last_error_code, defer_reason, next_attempt_at, scheduled_at, evidence, started_at, ended_at, cancel_requested_at
 `
 
 type SetRunEvidenceOverrideParams struct {
@@ -1082,6 +1163,7 @@ func (q *Queries) SetRunEvidenceOverride(ctx context.Context, arg SetRunEvidence
 		&i.Evidence,
 		&i.StartedAt,
 		&i.EndedAt,
+		&i.CancelRequestedAt,
 	)
 	return i, err
 }
@@ -1101,9 +1183,10 @@ SET state = $4,
     ended_at        = COALESCE($13, ended_at),
     attempt         = COALESCE($14, attempt),
     next_attempt_at = COALESCE($15, next_attempt_at),
-    runtime_id      = COALESCE($16, runtime_id)
+    runtime_id      = COALESCE($16, runtime_id),
+    cancel_requested_at = COALESCE($17, cancel_requested_at)
 WHERE workspace_id = $1 AND id = $2 AND state = $3
-RETURNING id, workspace_id, issue_id, agent_id, unit_id, state, attempt, head_sha, ci_mode, evidence_verified_by, evidence_head_sha, review_requested_at, idempotency_key, created_at, updated_at, runtime_id, trigger_comment_id, max_attempts, last_error_code, defer_reason, next_attempt_at, scheduled_at, evidence, started_at, ended_at
+RETURNING id, workspace_id, issue_id, agent_id, unit_id, state, attempt, head_sha, ci_mode, evidence_verified_by, evidence_head_sha, review_requested_at, idempotency_key, created_at, updated_at, runtime_id, trigger_comment_id, max_attempts, last_error_code, defer_reason, next_attempt_at, scheduled_at, evidence, started_at, ended_at, cancel_requested_at
 `
 
 type TransitionRunStateParams struct {
@@ -1123,6 +1206,7 @@ type TransitionRunStateParams struct {
 	Attempt            *int32     `json:"attempt"`
 	NextAttemptAt      *time.Time `json:"next_attempt_at"`
 	RuntimeID          *string    `json:"runtime_id"`
+	CancelRequestedAt  *time.Time `json:"cancel_requested_at"`
 }
 
 // 状态机落库：WHERE 带旧状态，0 行返回即迁移未成立（并发/非法）。
@@ -1144,6 +1228,7 @@ func (q *Queries) TransitionRunState(ctx context.Context, arg TransitionRunState
 		arg.Attempt,
 		arg.NextAttemptAt,
 		arg.RuntimeID,
+		arg.CancelRequestedAt,
 	)
 	var i Run
 	err := row.Scan(
@@ -1172,6 +1257,7 @@ func (q *Queries) TransitionRunState(ctx context.Context, arg TransitionRunState
 		&i.Evidence,
 		&i.StartedAt,
 		&i.EndedAt,
+		&i.CancelRequestedAt,
 	)
 	return i, err
 }
