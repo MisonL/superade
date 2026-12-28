@@ -42,6 +42,7 @@ commands:
   daemon gc --workdir <root>      回收工作副本（默认 dry-run 列清单，--apply 才删；--retention 24h）
   doctor                          三查：server 可达、凭据有效、runtime 在线
   skill list|get|create|bind      技能：列/看（含正文）/建（多行走 --content-file）/整组绑定 agent（--agent --skills a,b；--skills "" 全解绑）
+  pr show|sync                    PR：看（含来历/CI/冲突回流快照）/读回刷新（服务端向托管平台核实状态）
 
 约定：--output json|text（默认 json）；失败输出 {"error":{"code","message","recover"}}；
 退出码 0 成功 / 1 运行与 API 失败 / 2 用法参数错误。`)
@@ -76,6 +77,8 @@ func runCLI(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return cmdReview(args[1:], stdout, stderr)
 	case "gate":
 		return cmdGate(args[1:], stdout, stderr)
+	case "pr":
+		return cmdPR(args[1:], stdout, stderr)
 	case "claim":
 		return cmdClaim(args[1:], stdout, stderr)
 	case "daemon":

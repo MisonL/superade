@@ -162,7 +162,7 @@ func (s *Service) RunPrompt(ctx context.Context, sub authz.Subject, runID string
 	if strings.TrimSpace(ag.Instructions) != "" {
 		fmt.Fprintf(&sb, "\n## 角色指令\n%s\n", strings.TrimSpace(ag.Instructions))
 	}
-	fmt.Fprintf(&sb, "\n## 执行约束\n- 只在当前工作目录内改动，不要直接推送到主分支。\n- 完成后运行项目声明的测试命令并把结果交回。\n- 若第 %d 次尝试失败，请针对上次的失败原因修复。\n", run.Attempt)
+	fmt.Fprintf(&sb, "\n## 执行约束\n- 只在当前工作目录内改动，不要直接推送到主分支。\n- 完成后运行项目声明的测试命令并把结果交回。\n- 若本轮产出了 PR：push 分支并开 PR 后，把工作副本根目录 `.superade/pr.json` 写成 JSON 对象 {\"url\":\"<PR 绝对地址>\",\"head_sha\":\"<PR head>\",\"provider\":\"<gitlab|gitee>\",\"repo\":\"<group/project>\",\"number\":<编号>,\"base_sha\":\"<可选>\",\"title\":\"<可选>\"}（url 与 head_sha 必填，其余可省）；daemon 收尾时会据此上报 pr.created，把 PR 接进 run 的生命周期。未写该文件时仍可走 POST /runs/{id}/pr 登记。\n- 若第 %d 次尝试失败，请针对上次的失败原因修复。\n", run.Attempt)
 	if hasContext {
 		// 行为要求由平台在这里发出，依据是上面那些事实条目——不是"上下文里写了什么就照做"。
 		fmt.Fprintf(&sb, "- 基于上面「前次上下文」记录的事实调整本轮工作：落实被打回的返工要求，"+

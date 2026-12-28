@@ -213,6 +213,9 @@ func main() {
 		// MISON-39 返修（P2-4）：验收门降级 PR 留痕的补投循环——合并事务提交后的
 		// 即时投递失败（进程死、VCS 抖）由它兜底，attempts 触顶落 failed 可查。
 		go domain.RunGateDeliveryLoop(ctx, time.Minute)
+		// MISON-43：PR 状态回流的读回循环——入站事件排的 pr_sync_job 由它消费
+		// （30s 一泵：CI/合并/冲突事实从托管侧读回，落 PR 行并回流 issue）。
+		go domain.RunPRSyncLoop(ctx, 30*time.Second)
 	}
 	<-ctx.Done()
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)

@@ -46,6 +46,8 @@ type Handler struct {
 	authLimiter *httpx.Limiter
 	// 入站回调限流（MISON-12）：机器流量宽一些，但必须有界（防刷审计链）。
 	inboundLimiter *httpx.Limiter
+	// PR 手动读回限流（MISON-43）：sync 是外向 VCS 调用，按 PR 收口防读风暴。
+	syncLimiter *httpx.Limiter
 }
 
 func New(d Deps) (*Handler, error) {
@@ -61,6 +63,7 @@ func New(d Deps) (*Handler, error) {
 		domain: d.Domain, hub: d.Hub, log: lg, metrics: d.Metrics,
 		authLimiter:    httpx.NewLimiter(10, 20),
 		inboundLimiter: httpx.NewLimiter(60, 120),
+		syncLimiter:    httpx.NewLimiter(10, 20),
 	}, nil
 }
 

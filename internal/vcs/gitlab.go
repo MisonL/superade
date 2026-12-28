@@ -54,6 +54,14 @@ type Pipeline struct {
 }
 
 // MergeRequest 是 GitLab MR 的最小投影。SHA 是该 MR 当前实际 tip，证据核验以它为准。
+// MISON-43 起带上状态回流要用的托管侧事实：
+//   - MergeStatus：GitLab REST 实际吐 5 值（评审 P1：多出 checking 与
+//     cannot_be_merged_recheck，均为推送后重算的瞬时态），投影处归一到
+//     can_be_merged | cannot_be_merged | unchecked 白名单——两个 recheck 态语义同
+//     "可合并性未定"折成 unchecked，词表外的值折成空串（未知，不是事实）。
+//     空串 = 该 host/版本没给这个字段或给了不认识的词，不能当作"没冲突"。
+//   - MergedAt：托管侧合并时间（零值 = 未提供）；MergedBy/Author 是托管侧用户名，
+//     供回流映射平台用户与留痕展示，映射不到不冒充。
 type MergeRequest struct {
 	IID          int64
 	SHA          string
@@ -61,6 +69,10 @@ type MergeRequest struct {
 	WebURL       string
 	SourceBranch string
 	TargetBranch string
+	MergeStatus  string
+	MergedAt     time.Time
+	MergedBy     string
+	Author       string
 }
 
 // Client 是证据核验与合并门依赖的 VCS 能力抽象；测试用 httptest 假服务跑通真实 HTTP 路径。
@@ -174,6 +186,20 @@ func (g *GitLab) PipelineForSHA(ctx context.Context, repo RepoRef, sha string) (
 	return Pipeline{ID: p.ID, Status: p.Status, Ref: p.Ref, SHA: p.SHA, WebURL: p.WebURL, Source: p.Source}, nil
 }
 
+// normalizeMergeStatus 把 GitLab merge_status 的实际词表收口到 pr_ref 白名单
+// （0019 的 CHECK）：直传破窗值会让服务端读回事务整轮回滚（评审 P1）。
+func normalizeMergeStatus(v string) string {
+	switch s := strings.ToLower(strings.TrimSpace(v)); s {
+	case "can_be_merged", "cannot_be_merged", "unchecked":
+		return s
+	case "checking", "cannot_be_merged_recheck":
+		// 重算中的瞬时态：语义是"可合并性未定"，与 unchecked 同类，不是冲突事实。
+		return "unchecked"
+	default:
+		return "" // 未知词 = 未知，交给 service 层跳过写入
+	}
+}
+
 type gitlabMergeRequest struct {
 	IID          int64  `json:"iid"`
 	SHA          string `json:"sha"`
@@ -181,6 +207,14 @@ type gitlabMergeRequest struct {
 	WebURL       string `json:"web_url"`
 	SourceBranch string `json:"source_branch"`
 	TargetBranch string `json:"target_branch"`
+	MergeStatus  string `json:"merge_status"`
+	MergedAt     string `json:"merged_at"`
+	User         struct {
+		Username string `json:"username"`
+	} `json:"user"`
+	MergeUser *struct {
+		Username string `json:"username"`
+	} `json:"merge_user"`
 }
 
 // MergeRequestForIID 实现 GET /projects/:id/merge_requests/:iid。
@@ -214,10 +248,19 @@ func (g *GitLab) MergeRequestForIID(ctx context.Context, repo RepoRef, iid int64
 	if mr.IID == 0 {
 		mr.IID = iid
 	}
-	return MergeRequest{
+	out := MergeRequest{
 		IID: mr.IID, SHA: mr.SHA, State: mr.State, WebURL: mr.WebURL,
 		SourceBranch: mr.SourceBranch, TargetBranch: mr.TargetBranch,
-	}, nil
+		MergeStatus: normalizeMergeStatus(mr.MergeStatus),
+		Author:      strings.TrimSpace(mr.User.Username),
+	}
+	if mr.MergeUser != nil {
+		out.MergedBy = strings.TrimSpace(mr.MergeUser.Username)
+	}
+	if ts, terr := time.Parse(time.RFC3339, strings.TrimSpace(mr.MergedAt)); terr == nil {
+		out.MergedAt = ts
+	}
+	return out, nil
 }
 
 // MergeMergeRequest 实现 PUT /projects/:id/merge_requests/:iid/merge，带 sha 参数确保合并的就是被评审的 tip。

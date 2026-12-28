@@ -130,7 +130,13 @@ type giteePull struct {
 	State    string `json:"state"`
 	HTMLURL  string `json:"html_url"`
 	MergedAt string `json:"merged_at"`
-	Head     struct {
+	// Mergeable 是 Gitee v5 pull 详情的"是否可合并"布尔；指针区分"没给字段"与
+	// "给了 false"——前者不能判成冲突（MISON-43 口径：空 = 未知，不是事实）。
+	Mergeable *bool `json:"mergeable"`
+	User      struct {
+		Login string `json:"login"`
+	} `json:"user"`
+	Head struct {
 		SHA string `json:"sha"`
 		Ref string `json:"ref"`
 	} `json:"head"`
@@ -156,10 +162,26 @@ func (p giteePull) toMergeRequest(fallbackIID int64) MergeRequest {
 	if iid == 0 {
 		iid = fallbackIID
 	}
-	return MergeRequest{
+	mergeStatus := ""
+	switch {
+	case p.Mergeable == nil: // 托管没给：未知，不当"没冲突"也不当"冲突"
+	case *p.Mergeable:
+		mergeStatus = "can_be_merged"
+	default:
+		mergeStatus = "cannot_be_merged"
+	}
+	out := MergeRequest{
 		IID: iid, SHA: p.Head.SHA, State: state, WebURL: p.HTMLURL,
 		SourceBranch: p.Head.Ref, TargetBranch: p.Base.Ref,
+		MergeStatus: mergeStatus,
+		Author:      strings.TrimSpace(p.User.Login),
 	}
+	// Gitee v5 详情给了 merged_at 时一并投影（RFC3339 系），解析失败按零值——
+	// 合并事实本身由 state/merged_at 组合判定，时间在回流里只是留痕精度。
+	if ts, err := time.Parse(time.RFC3339, strings.TrimSpace(p.MergedAt)); err == nil {
+		out.MergedAt = ts
+	}
+	return out
 }
 
 // MergeRequestForIID 实现 GET /api/v5/repos/{owner}/{repo}/pulls/{number}。

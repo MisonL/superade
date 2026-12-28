@@ -85,133 +85,143 @@ func (s *Service) RequestGateReview(ctx context.Context, sub authz.Subject, prID
 		replayd bool
 	)
 	err = s.wsTx(ctx, wsID, func(tx pgx.Tx, q *sqlc.Queries) error {
-		pr, err := q.GetPRRefForUpdate(ctx, sqlc.GetPRRefForUpdateParams{WorkspaceID: wsID, ID: prID})
-		if err != nil {
-			if errors.Is(err, pgx.ErrNoRows) {
-				return errNotFound("pr", prID)
-			}
-			return newError(httpStatusInternal, "get_pr", err.Error())
-		}
-		if pr.Merged {
-			return errConflict("pr_already_merged", "已合并的 PR 不再发起评审请求")
-		}
-		if pr.RunID == nil {
-			return errConflict("pr_unbound", "PR 没有归属 run，无法发起评审请求").withDetails("pr_id", pr.ID)
-		}
-		run, err := s.lockRunTx(ctx, q, wsID, *pr.RunID)
-		if err != nil {
-			return err
-		}
-		if err := guardRun(ctx, q, wsID, sub, run); err != nil {
-			return err
-		}
-		// 产出必须先通过证据门进待评审——第二路评审的对象是"带证据的产出"。
-		if run.State != domain.RunReview {
-			return errConflict("not_in_review", "run 需先进入待评审再发起第二路评审").
-				withDetails("state", run.State, "run_id", run.ID)
-		}
-		// 实现方核验：agent 只能给自己的 run 开请求；人不受限。
-		if sub.ActorType == string(domain.ActorAgent) && sub.ActorID != run.AgentID {
-			return errForbidden("not_implementer", "只有该 run 的实现 agent 可以发起第二路评审请求")
-		}
-		// Verifier 绑定（Verifier 返修 P1-3）：取项目配置的 Verifier，不接受调用方
-		// 自带任意 agent——否则实现方总能"指派"一个不会真评审的同伙。
-		verifierID, verr := s.projectVerifierFor(ctx, q, wsID, run.IssueID)
-		if verr != nil {
-			return verr
-		}
-		if want := strings.TrimSpace(in.VerifierAgentID); want != "" && want != verifierID {
-			return errInvalid("verifier_mismatch", "verifier_agent_id 必须是项目配置的 Verifier，不能由调用方指定").
-				withDetails("project_verifier", verifierID)
-		}
-		// 同源盲区防线（ADR-019 决策 2）：Verifier 既不能是发起的 agent 自己，
-		// 也不能是该产出的实现 agent（人代开时同样拦）。
-		if sub.ActorType == string(domain.ActorAgent) && sub.ActorID == verifierID {
-			return errInvalid("self_verification", "Verifier 不能是实现 agent 自己（ADR-019：异构第二视角）")
-		}
-		if verifierID == run.AgentID {
-			return errInvalid("self_verification", "Verifier 不能是该产出自己的实现 agent")
-		}
-		verifier, err := q.GetAgent(ctx, sqlc.GetAgentParams{WorkspaceID: wsID, ID: verifierID})
-		if err != nil {
-			if errors.Is(err, pgx.ErrNoRows) {
-				return errNotFound("agent", verifierID)
-			}
-			return newError(httpStatusInternal, "get_agent", err.Error())
-		}
-		// harness 异构核验（Verifier 返修 P1-3）：两边 harness 都必须是已知配置值且
-		// 互不相同——空配置不能算"证明过异构"（fail closed）。这里核的是配置层身份；
-		// 运行期 daemon 实际选型漂移的核验属后续 issue。
-		runAgent, err := q.GetAgent(ctx, sqlc.GetAgentParams{WorkspaceID: wsID, ID: run.AgentID})
-		if err != nil {
-			if errors.Is(err, pgx.ErrNoRows) {
-				return errNotFound("agent", run.AgentID)
-			}
-			return newError(httpStatusInternal, "get_agent", err.Error())
-		}
-		if derefStr(verifier.Harness) == "" || derefStr(runAgent.Harness) == "" {
-			return errConflict("verifier_harness_unverified",
-				"实现 agent 或 Verifier 未配置 harness，无法证明异构评审；先在项目配置里补齐")
-		}
-		if derefStr(verifier.Harness) == derefStr(runAgent.Harness) {
-			return errInvalid("verifier_same_harness", "Verifier 与实现 agent 同 harness，不构成第二视角").
-				withDetails("implementer_harness", derefStr(runAgent.Harness), "verifier_harness", derefStr(verifier.Harness))
-		}
-		if pending, perr := q.GetPendingGateRequest(ctx, sqlc.GetPendingGateRequestParams{
-			WorkspaceID: wsID, PrID: pr.ID,
-		}); perr == nil {
-			// 幂等重放只在「同一个 head + 同一个现行 Verifier」上成立：项目换绑 Verifier
-			// 后旧请求要作废（独立评审 F-3），否则换绑不生效，旧 Verifier 的迟到结论
-			// 还能替新 head 满足门。
-			if pending.HeadSha == pr.HeadSha && pending.VerifierAgentID == verifierID {
-				out = pending // 幂等重放：同 PR 同 head 不重复建请求
-				replayd = true
-				return nil
-			}
-			if err := q.MarkGateRequestStale(ctx, sqlc.MarkGateRequestStaleParams{
-				WorkspaceID: wsID, ID: pending.ID,
-			}); err != nil {
-				return newError(httpStatusInternal, "stale_gate_request", err.Error())
-			}
-		} else if !errors.Is(perr, pgx.ErrNoRows) {
-			return newError(httpStatusInternal, "get_gate_request", perr.Error())
-		}
-		categories := gateCategoriesOf(pr)
-		req, err := q.CreateGateRequest(ctx, sqlc.CreateGateRequestParams{
-			ID: ids.New(), WorkspaceID: wsID, PrID: pr.ID,
-			RunID: run.ID, IssueID: run.IssueID,
-			RequesterType: sub.ActorType, RequesterID: sub.ActorID,
-			VerifierAgentID: verifierID, HeadSha: pr.HeadSha,
-			Categories: gateJSON(categories),
-			Reason:     strings.TrimSpace(in.Reason), RequestedAt: s.now(),
-		})
-		if err != nil {
-			if isUniqueViolation(err) {
-				// 与并发重放赛跑（对方在同一事务窗口里先插了 pending）。PostgreSQL 里
-				// 语句报错即让事务进入 aborted，后续语句一律 25P02，所以这里不能再查
-				// 既有行（二轮 P3-A：那段「拿既有 pending 返回」是不可达的死代码，
-				// 实测 `current transaction is aborted`）。方向仍是 fail closed：
-				// 返回 409，由调用方重放请求，重放会走上面的既有 pending 幂等分支。
-				return errConflict("gate_request_exists", "该 PR 已有待处理的评审请求，请重试").
-					withDetails("pr_id", pr.ID, "head_sha", pr.HeadSha)
-			}
-			return newError(httpStatusInternal, "create_gate_request", err.Error())
-		}
-		if _, err := s.appendAudit(ctx, tx, wsID, sub, auditGateRequested, "gate_request", req.ID, run.ID, req.Reason,
-			map[string]any{
-				"pr_id": pr.ID, "pr_number": pr.Number, "head_sha": req.HeadSha,
-				"gate_class": gateClassOrDefault(pr.GateClass), "categories": categories,
-				"verifier_agent_id": verifierID,
-			}); err != nil {
-			return err
-		}
-		if err := s.gateCommentTx(ctx, tx, q, wsID, sub, req.IssueID, gateRequestTrace(pr, req, categories)); err != nil {
-			return err
-		}
-		out = req
-		return nil
+		out, replayd, err = s.requestGateReviewTx(ctx, tx, q, wsID, sub, prID, in)
+		return err
 	})
 	return out, replayd, err
+}
+
+// requestGateReviewTx 是第二路评审请求的事务体（RequestGateReview 与 MISON-43 的
+// daemon pr.created 自动触发、进 review 补发共用同一颗核心）。调用方必须已处于该
+// workspace 的 wsTx 事务内（链锁已持有）；本函数自己按 prID 取行锁——同事务重入
+// FOR UPDATE 不阻塞。
+func (s *Service) requestGateReviewTx(ctx context.Context, tx pgx.Tx, q *sqlc.Queries, wsID string,
+	sub authz.Subject, prID string, in GateRequestInput,
+) (sqlc.GateReviewRequest, bool, error) {
+	pr, err := q.GetPRRefForUpdate(ctx, sqlc.GetPRRefForUpdateParams{WorkspaceID: wsID, ID: prID})
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return sqlc.GateReviewRequest{}, false, errNotFound("pr", prID)
+		}
+		return sqlc.GateReviewRequest{}, false, newError(httpStatusInternal, "get_pr", err.Error())
+	}
+	if pr.Merged {
+		return sqlc.GateReviewRequest{}, false, errConflict("pr_already_merged", "已合并的 PR 不再发起评审请求")
+	}
+	if pr.RunID == nil {
+		return sqlc.GateReviewRequest{}, false, errConflict("pr_unbound", "PR 没有归属 run，无法发起评审请求").withDetails("pr_id", pr.ID)
+	}
+	run, err := s.lockRunTx(ctx, q, wsID, *pr.RunID)
+	if err != nil {
+		return sqlc.GateReviewRequest{}, false, err
+	}
+	if err := guardRun(ctx, q, wsID, sub, run); err != nil {
+		return sqlc.GateReviewRequest{}, false, err
+	}
+	// 产出必须先通过证据门进待评审——第二路评审的对象是"带证据的产出"。
+	// MISON-43 的自动触发正是靠这条既有边界：pr.created 早于 run.done 时不硬发，
+	// 置 gate_request_due 在 run 进 review 的事务里补发（见 fireDueGateRequestsTx）。
+	if run.State != domain.RunReview {
+		return sqlc.GateReviewRequest{}, false, errConflict("not_in_review", "run 需先进入待评审再发起第二路评审").
+			withDetails("state", run.State, "run_id", run.ID)
+	}
+	// 实现方核验：agent 只能给自己的 run 开请求；人不受限。
+	if sub.ActorType == string(domain.ActorAgent) && sub.ActorID != run.AgentID {
+		return sqlc.GateReviewRequest{}, false, errForbidden("not_implementer", "只有该 run 的实现 agent 可以发起第二路评审请求")
+	}
+	// Verifier 绑定（Verifier 返修 P1-3）：取项目配置的 Verifier，不接受调用方
+	// 自带任意 agent——否则实现方总能"指派"一个不会真评审的同伙。
+	verifierID, verr := s.projectVerifierFor(ctx, q, wsID, run.IssueID)
+	if verr != nil {
+		return sqlc.GateReviewRequest{}, false, verr
+	}
+	if want := strings.TrimSpace(in.VerifierAgentID); want != "" && want != verifierID {
+		return sqlc.GateReviewRequest{}, false, errInvalid("verifier_mismatch", "verifier_agent_id 必须是项目配置的 Verifier，不能由调用方指定").
+			withDetails("project_verifier", verifierID)
+	}
+	// 同源盲区防线（ADR-019 决策 2）：Verifier 既不能是发起的 agent 自己，
+	// 也不能是该产出的实现 agent（人代开时同样拦）。
+	if sub.ActorType == string(domain.ActorAgent) && sub.ActorID == verifierID {
+		return sqlc.GateReviewRequest{}, false, errInvalid("self_verification", "Verifier 不能是实现 agent 自己（ADR-019：异构第二视角）")
+	}
+	if verifierID == run.AgentID {
+		return sqlc.GateReviewRequest{}, false, errInvalid("self_verification", "Verifier 不能是该产出自己的实现 agent")
+	}
+	verifier, err := q.GetAgent(ctx, sqlc.GetAgentParams{WorkspaceID: wsID, ID: verifierID})
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return sqlc.GateReviewRequest{}, false, errNotFound("agent", verifierID)
+		}
+		return sqlc.GateReviewRequest{}, false, newError(httpStatusInternal, "get_agent", err.Error())
+	}
+	// harness 异构核验（Verifier 返修 P1-3）：两边 harness 都必须是已知配置值且
+	// 互不相同——空配置不能算"证明过异构"（fail closed）。这里核的是配置层身份；
+	// 运行期 daemon 实际选型漂移的核验属后续 issue。
+	runAgent, err := q.GetAgent(ctx, sqlc.GetAgentParams{WorkspaceID: wsID, ID: run.AgentID})
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return sqlc.GateReviewRequest{}, false, errNotFound("agent", run.AgentID)
+		}
+		return sqlc.GateReviewRequest{}, false, newError(httpStatusInternal, "get_agent", err.Error())
+	}
+	if derefStr(verifier.Harness) == "" || derefStr(runAgent.Harness) == "" {
+		return sqlc.GateReviewRequest{}, false, errConflict("verifier_harness_unverified",
+			"实现 agent 或 Verifier 未配置 harness，无法证明异构评审；先在项目配置里补齐")
+	}
+	if derefStr(verifier.Harness) == derefStr(runAgent.Harness) {
+		return sqlc.GateReviewRequest{}, false, errInvalid("verifier_same_harness", "Verifier 与实现 agent 同 harness，不构成第二视角").
+			withDetails("implementer_harness", derefStr(runAgent.Harness), "verifier_harness", derefStr(verifier.Harness))
+	}
+	if pending, perr := q.GetPendingGateRequest(ctx, sqlc.GetPendingGateRequestParams{
+		WorkspaceID: wsID, PrID: pr.ID,
+	}); perr == nil {
+		// 幂等重放只在「同一个 head + 同一个现行 Verifier」上成立：项目换绑 Verifier
+		// 后旧请求要作废（独立评审 F-3），否则换绑不生效，旧 Verifier 的迟到结论
+		// 还能替新 head 满足门。
+		if pending.HeadSha == pr.HeadSha && pending.VerifierAgentID == verifierID {
+			return pending, true, nil // 幂等重放：同 PR 同 head 不重复建请求
+		}
+		if err := q.MarkGateRequestStale(ctx, sqlc.MarkGateRequestStaleParams{
+			WorkspaceID: wsID, ID: pending.ID,
+		}); err != nil {
+			return sqlc.GateReviewRequest{}, false, newError(httpStatusInternal, "stale_gate_request", err.Error())
+		}
+	} else if !errors.Is(perr, pgx.ErrNoRows) {
+		return sqlc.GateReviewRequest{}, false, newError(httpStatusInternal, "get_gate_request", perr.Error())
+	}
+	categories := gateCategoriesOf(pr)
+	req, err := q.CreateGateRequest(ctx, sqlc.CreateGateRequestParams{
+		ID: ids.New(), WorkspaceID: wsID, PrID: pr.ID,
+		RunID: run.ID, IssueID: run.IssueID,
+		RequesterType: sub.ActorType, RequesterID: sub.ActorID,
+		VerifierAgentID: verifierID, HeadSha: pr.HeadSha,
+		Categories: gateJSON(categories),
+		Reason:     strings.TrimSpace(in.Reason), RequestedAt: s.now(),
+	})
+	if err != nil {
+		if isUniqueViolation(err) {
+			// 与并发重放赛跑（对方在同一事务窗口里先插了 pending）。PostgreSQL 里
+			// 语句报错即让事务进入 aborted，后续语句一律 25P02，所以这里不能再查
+			// 既有行（二轮 P3-A：那段「拿既有 pending 返回」是不可达的死代码，
+			// 实测 `current transaction is aborted`）。方向仍是 fail closed：
+			// 返回 409，由调用方重放请求，重放会走上面的既有 pending 幂等分支。
+			return sqlc.GateReviewRequest{}, false, errConflict("gate_request_exists", "该 PR 已有待处理的评审请求，请重试").
+				withDetails("pr_id", pr.ID, "head_sha", pr.HeadSha)
+		}
+		return sqlc.GateReviewRequest{}, false, newError(httpStatusInternal, "create_gate_request", err.Error())
+	}
+	if _, err := s.appendAudit(ctx, tx, wsID, sub, auditGateRequested, "gate_request", req.ID, run.ID, req.Reason,
+		map[string]any{
+			"pr_id": pr.ID, "pr_number": pr.Number, "head_sha": req.HeadSha,
+			"gate_class": gateClassOrDefault(pr.GateClass), "categories": categories,
+			"verifier_agent_id": verifierID,
+		}); err != nil {
+		return sqlc.GateReviewRequest{}, false, err
+	}
+	if err := s.gateCommentTx(ctx, tx, q, wsID, sub, req.IssueID, gateRequestTrace(pr, req, categories)); err != nil {
+		return sqlc.GateReviewRequest{}, false, err
+	}
+	return req, false, nil
 }
 
 // projectVerifierFor 取产出所属项目配置的 Verifier agent id。issue 无项目、项目未配、
