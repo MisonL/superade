@@ -470,6 +470,34 @@
     `TestMetricsReviewWaitSampleClockConsistent` 把服务时钟拨到库钟 +2h 走批准，
     钉住 decided_at 的写侧钟源与等待样本不丢。
 
+- **验收门分级的五条 P3 跟进收口**（MISON-50，MISON-39 / PR #33 三轮评审登记，随 `66fe525`
+  合入后单独落点）：
+  - Gitee 分级清单末页加固（`internal/vcs/gitee_webhook.go`）：`total_count` 比托管侧单页
+    实际条数还小是自相矛盾响应，原判定 `read >= total_count` 会在首页即宣布清单完整、
+    越过边界之后的页漏进不了分级。修后 total_count 越界仍要求落到短页（或空页确认）才判
+    完整，一路满页触顶照旧 `Complete=false` fail closed。回归
+    `TestGiteeTotalUnderreportKeepsPaging` 用假服务钉死谎报形状与恰为整倍数的确认页。
+  - 关键路径目录不再误伤前端代码树（`internal/domain/acceptance.go`）：裸关键词模式把
+    `web/app/dashboard/gateway/page.tsx`（命中 `/gate`）、`web/lib/useCallback.ts`（命中
+    `callback`）、`web/components/changelog.tsx`（命中 `changelog`）、
+    `web/pages/auth/login.tsx`（命中 `/auth/`）等纯前端 PR 整批抬成 critical、白占 Verifier
+    额度。新增按仓库根前缀的 `web/`、`desktop/` 豁免（`frontendExcludedPrefixes`）：豁免只
+    作用于这两棵前端树自身，混合 PR 里的服务端关键文件照旧命中，`internal/` 下同名路径
+    照旧「宁误严」。逐类补「前端同名路径不得命中」反向用例。
+  - 合并门 mergeable 分支不再吞内部错（`internal/service/acceptance.go`）：`verr != nil ||
+    cur != r.VerifierAgentID` 一把吞，把 get_issue / get_project 的非 ErrNoRows 故障并入
+    「换绑撤销」报 409 `gate_verifier_rebounded`，将本该 500 重试的库故障带偏成排障方向。
+    修后与 pending 分支同口径：内部错冒泡，「查到且不一致 / 未配置」才落 409。回归
+    `TestMison50MergeableBranchErrorSemantics`（DROP TABLE 注入真实内部错 → 500 get_project；
+    清空 Verifier → 409 语义不变）。
+  - 前端删除已废弃的 `followup_queued` outcome 死键（`web/components/comment-editor.tsx`，
+    MISON-46 评审 P3）：MISON-46 已把 steer 降级 outcome 改为与 wake 分支同词汇的 `queued`，
+    且 0003 的 `trigger_outcome_outcome_chk` 历史上就没允许 `followup_queued` 落库，该键
+    永不命中，留着会让后来者以为存在第六种 outcome。
+  - `TestCatalogCoversTrustRoots` 的已知边界按现状接受并在注释登记：别名导入绕不过（符号
+    字面量仍在文件文本里），能绕的是刻意间接化（已覆盖文件里取别名常量、未覆盖文件用裸
+    变量调用）；守卫防「顺手漏登记」而非蓄意规避，防蓄意靠点名信任根文件 + MISON-45 只读
+    受信源 + 人终审，调用点扫描式升级按需再议。
 
 - **工作副本租约与失败路径两处收口**（MISON-54，MISON-40 第二轮独立评审的 P3 跟进）：
   - 占用中续租改为单调（`gc.decideAndAct` 取 `now+TTL` 与既有 `lease_until` 的较大者，

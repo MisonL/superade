@@ -46,6 +46,21 @@ func TestGateCategoriesCatalog(t *testing.T) {
 		{"关键依赖清单变更", []string{"go.mod", "go.sum"}, []string{CategoryCriticalDependency}},
 		{"单独 go.sum 也命中", []string{"go.sum"}, []string{CategoryCriticalDependency}},
 		{"npm 清单不在本口径内（后续评估，见 MISON-52）", []string{"web/package-lock.json"}, nil},
+		// MISON-50 P3-2：前端代码树是巧合命名不是信任根落点，逐类补反向用例。
+		{"P3-2 反向·authz_tenancy", []string{"web/pages/auth/login.tsx", "web/app/settings/identity/page.tsx"}, nil},
+		{"P3-2 反向·migration_ddl", []string{"web/app/data/schema.sql"}, nil},
+		{"P3-2 反向·statemachine_gate",
+			[]string{"web/app/dashboard/gateway/page.tsx", "web/components/verdict-badge.tsx", "web/lib/acceptance.spec.ts"}, nil},
+		{"P3-2 反向·inbound_verify", []string{"web/lib/useCallback.ts", "web/hooks/webhook.ts"}, nil},
+		{"P3-2 反向·release", []string{"web/components/changelog.tsx", "web/pages/release-notes.tsx"}, nil},
+		{"P3-2 反向·desktop 树", []string{"desktop/pages/auth/login.tsx", "desktop/ui/gate_view.tsx"}, nil},
+		{"P3-2 混合 PR 不因前端豁免漏放",
+			[]string{"web/pages/auth/login.tsx", "internal/authz/gate.go"},
+			[]string{CategoryAuthzTenancy, CategoryStateMachineGate}},
+		{"P3-2 豁免只按仓库根前缀，服务端同名照旧宁误严",
+			[]string{"internal/gateway/proxy.go"}, []string{CategoryStateMachineGate}},
+		{"P3-2 发版载体不在前端树下仍命中",
+			[]string{".github/workflows/release.yml", "docs/release-process.md"}, []string{CategoryRelease}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -162,6 +177,15 @@ func TestCatalogCoversNamedTrustRootFiles(t *testing.T) {
 // `authz.VerbSkillBind` 与 `domain.SteerActorAllowed`）的非测试文件，都必须被目录认成
 // critical。以后新增信任根站点而没进目录，这条测试立刻变红，而不是静默落在
 // 目录外——这是 P2-B 唯一能自我维持的修法（点名清单本身会被绕过）。
+//
+// 已知边界（MISON-50 P3-3，按现状接受）：守卫防的是「顺手漏登记」，不是蓄意规避。
+// 实测别名导入绕不过——符号字面量仍留在文件文本里，注入未登记站点时本用例立刻变红；
+// 能绕的是刻意间接化：在已覆盖文件里 `const v = authz.VerbGateVerdict`，再到未覆盖
+// 站点用 v 调用——第二个文件不含任何标记字面量，grep 看不见。要防蓄意间接化得改成
+// 扫 `authoriz(e|s)?\.authorize(` 调用点并逐点核动词常量，成本明显更高，暂不做：
+// 蓄意规避改变体本身必须落在点名的信任根文件里（目录已覆盖），服务端分级判定、
+// MISON-45 只读受信源与人终审才是防蓄意的防线，本 grep 不是信任根。日后确有需求
+// 再按上述调用点扫描升级守卫。
 func TestCatalogCoversTrustRoots(t *testing.T) {
 	// MISON-48：治理写面的三个新动词进标记词表——以后哪个文件引用它们而没被目录
 	// 认成 critical，这条测试立刻变红。（integration.manage 一族还差 feishu 挂载点

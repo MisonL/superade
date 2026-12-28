@@ -258,6 +258,14 @@ func (s *Service) projectVerifierFor(ctx context.Context, q *sqlc.Queries, wsID,
 	return verifierID, nil
 }
 
+// isVerifierNotConfigured 判定 projectVerifierFor 的错误是否为「未配置/配置行读不到」
+// （verifier_not_configured，fail closed 的业务冲突），区别于真正的内部错
+// （get_issue / get_project 非 ErrNoRows 故障——那该 500 重试，不得并入换绑 409）。
+func isVerifierNotConfigured(err error) bool {
+	var se *Error
+	return errors.As(err, &se) && se.Code == "verifier_not_configured"
+}
+
 // RecordGateVerdict 由被指派的 Verifier agent 回写第二路结论：
 // 「可合并 / 修后可合并 / 不可合并」+ 最高发现级别 + 理由。结论与请求的 head_sha 绑定，
 // 同时回流三处：请求行（服务端状态）、原 issue 评论与 issue_context 决策（留痕）、
@@ -576,8 +584,20 @@ func (s *Service) evaluateGateForAgentMerge(ctx context.Context, tx pgx.Tx, q *s
 			}
 			// 换绑即撤销对「已记录的结论」同样生效（独立评审 F-3 的收口处）：人在评审
 			// 期间把项目 Verifier 换掉，旧那位的「可合并」就不再是现行配置授权的结论。
-			// 查不到现行配置（未配 / 项目没了）按不信任处理，方向仍是 fail closed。
-			if cur, verr := s.projectVerifierFor(ctx, q, wsID, r.IssueID); verr != nil || cur != r.VerifierAgentID {
+			// 未配置（查不到现行配置）按不信任处理；但真正的内部错必须冒泡（MISON-50
+			// P3-4，与下面 pending 分支同口径）：get_issue / get_project 的非 ErrNoRows
+			// 故障若被并入「换绑」报 409，gate_verifier_rebounded 会把可重试的 5xx
+			// 带偏成排障方向。查得到且不一致才走换绑撤销。
+			cur, verr := s.projectVerifierFor(ctx, q, wsID, r.IssueID)
+			if verr != nil {
+				if !isVerifierNotConfigured(verr) {
+					return "", verr
+				}
+				reboundedMergeable = true
+				reboundSeen = r
+				continue
+			}
+			if cur != r.VerifierAgentID {
 				reboundedMergeable = true
 				reboundSeen = r
 				continue
