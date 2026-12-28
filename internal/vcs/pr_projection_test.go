@@ -54,6 +54,35 @@ func TestGitLabMergeRequestStatusFields(t *testing.T) {
 		}
 	})
 
+	// GitLab 实际词表是 5 值（评审 P1）：两个重算瞬时态归 unchecked，词表外归空串。
+	t.Run("五值词表归一", func(t *testing.T) {
+		cases := map[string]string{
+			"can_be_merged":            "can_be_merged",
+			"cannot_be_merged":         "cannot_be_merged",
+			"unchecked":                "unchecked",
+			"checking":                 "unchecked",
+			"cannot_be_merged_recheck": "unchecked",
+			"some_future_value":        "",
+			"  CHECKING  ":             "unchecked",
+			"":                         "",
+		}
+		for raw, want := range cases {
+			if got := normalizeMergeStatus(raw); got != want {
+				t.Fatalf("normalizeMergeStatus(%q) = %q, want %q", raw, got, want)
+			}
+		}
+		c4, s4 := newFakeGitLab(t, func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.WriteString(w, `{"iid":5,"state":"opened","merge_status":"cannot_be_merged_recheck"}`)
+		})
+		mr4, err := c4.MergeRequestForIID(context.Background(), RepoRef{BaseURL: s4.URL, ProjectID: "5"}, 5)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if mr4.MergeStatus != "unchecked" {
+			t.Fatalf("破窗值应折成 unchecked: %q", mr4.MergeStatus)
+		}
+	})
+
 	// merged_at 非 RFC3339 → 零值留痕，不影响 merged 判定。
 	t.Run("坏 merged_at", func(t *testing.T) {
 		c3, s3 := newFakeGitLab(t, func(w http.ResponseWriter, r *http.Request) {

@@ -453,3 +453,71 @@ func countSubstring(lines []string, sub string) int {
 	}
 	return n
 }
+
+// TestMison43PRSyncBreakWindowMergeStatus 钉住评审 P1：托管吐 pr_ref CHECK 词表外
+// 的 merge_status（GitLab 的 checking/cannot_be_merged_recheck 类瞬时值）时，
+// 这一维只能跳过写入——绝不允许撞 CHECK 把本轮已落的 merged 事实与 ci 快照一起回滚。
+func TestMison43PRSyncBreakWindowMergeStatus(t *testing.T) {
+	gh := newGateHarness(t)
+	p := gh.p
+	run, epoch := workingRun(p)
+	p.seedMR(7, m43Head, "opened")
+	p.seedPipeline(m43Head, "success")
+	res, err := p.svc.DaemonPRCreated(context.Background(), p.agent1, m43Report(run.ID, 1, epoch, m43Head))
+	if err != nil {
+		t.Fatalf("上报: %v", err)
+	}
+	prID := res.PRID
+	issID := runIssueID(t, p, run.ID)
+	ev := goodEvidence()
+	ev.HeadSHA = m43Head
+	if _, err := p.done(p.agent1, run.ID, &epoch, ev); err != nil {
+		t.Fatalf("done: %v", err)
+	}
+
+	// 1) opened + 破窗 merge_status（词表外）：sync 不得报错；merge_status 不落库；
+	//    同轮其余维度照常结算（修前此步直接 500 sync_merge_status 且整轮回滚）。
+	p.fake.mrs[7] = vcs.MergeRequest{
+		IID: 7, SHA: m43Head, State: "opened", WebURL: prTestURL,
+		MergeStatus: "cannot_be_merged_recheck", SourceBranch: "superade/run/x",
+	}
+	if _, err := p.svc.SyncPRStatus(context.Background(), p.user, prID); err != nil {
+		t.Fatalf("破窗值不应掀翻整轮读回: %v", err)
+	}
+	row := p.mustPR(prID)
+	if derefStr(row.MergeStatus) != "" {
+		t.Fatalf("词表外值不得写入 merge_status: %q", derefStr(row.MergeStatus))
+	}
+	if row.Merged || row.ReviewState == "merged" {
+		t.Fatalf("本轮不应有合并事实: %+v", row)
+	}
+	if row.SyncedAt == nil {
+		t.Fatal("结算时间戳应照常刷新")
+	}
+
+	// 2) 同轮托管 merged + 仍是破窗值：合并事实与留痕必须落库，不被 CHECK 拖垮。
+	mergedAt := time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC)
+	p.fake.mrs[7] = vcs.MergeRequest{
+		IID: 7, SHA: m43Head, State: "merged", WebURL: prTestURL,
+		MergeStatus: "checking", MergedAt: mergedAt, MergedBy: "ghost-user",
+		SourceBranch: "superade/run/x",
+	}
+	syncRes, err := p.svc.SyncPRStatus(context.Background(), p.user, prID)
+	if err != nil {
+		t.Fatalf("merged+破窗值同轮: %v", err)
+	}
+	if !containsStr(syncRes.Changed, "merged") {
+		t.Fatalf("合并事实应照常回流: %+v", syncRes)
+	}
+	row = p.mustPR(prID)
+	if !row.Merged || derefStr(row.MergeStatus) != "" {
+		t.Fatalf("merged 应落库、破窗 merge_status 应跳过: %+v", row)
+	}
+	if !containsSubstring(gh.commentTexts(issID), "已在托管侧合并") {
+		t.Fatal("合并回流应留痕 issue")
+	}
+	runRow := p.mustRun(run.ID)
+	if runRow.State != string(domain.RunReview) {
+		t.Fatalf("托管合并不得推 run 终态: %s", runRow.State)
+	}
+}

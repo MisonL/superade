@@ -282,7 +282,10 @@ crypto/中间件）、数据库迁移 DDL（migrations/）、run 状态机与验
   merge_request/pull_request/pipeline 事件只是提示，入 `pr_sync_job` 队列（同仓 pending 去重）
   由 `RunPRSyncLoop` 按退避消费，或 `POST /api/v1/prs/{id}/sync` 按需拉（CLI `superade pr sync`）。
   读回更新 head（漂移即重注册 + 旧 gate 请求作废转 stale）、托管 merged/closed、
-  merge_status 冲突与恢复、当前 tip 的流水线结论（`ci_state`）。**托管侧合并不会把 run 推成
+  merge_status 冲突与恢复、当前 tip 的流水线结论（`ci_state`）。GitLab `merge_status` 实际是
+  五值词表（`checking`/`cannot_be_merged_recheck` 是推送后重算的瞬时态），投影处归一到
+  `pr_ref` 白名单、service 写库前再过滤一道——词表外的值跳过不写，不撞 CHECK 回滚整轮回流（评审 P1）。
+  **托管侧合并不会把 run 推成
   终态**——外部信号不越过状态机，收口仍需评审环节人工/验收门放行。
 - 验收门接线补上"落库即触发"的另一半：critical/unknown 级 PR 在 daemon 上报时 run 还在占用态
   （`gate.review` 要求 review 态），登记置 `gate_request_due`，run 进 `review` 即自动发起第二路

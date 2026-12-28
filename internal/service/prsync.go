@@ -235,7 +235,9 @@ func (s *Service) syncPRTx(ctx context.Context, tx pgx.Tx, q *sqlc.Queries, wsID
 	}
 
 	// 3) 冲突回流：merge_status 只在值变化时写，冲突出现/解除各留一条痕。
-	if ms := strings.TrimSpace(mr.MergeStatus); ms != "" && ms != derefStr(current.MergeStatus) {
+	// 白名单过滤在写库前收口（评审 P1 纵深）：适配层之外的破窗值只会让这一维
+	// 不写（未知不当事实），绝不能撞 0019 的 CHECK 把本轮已落的 head/merged 一起回滚。
+	if ms := prSyncMergeStatus(mr.MergeStatus); ms != "" && ms != derefStr(current.MergeStatus) {
 		if serr := q.SetPRRefSyncSnapshot(ctx, sqlc.SetPRRefSyncSnapshotParams{
 			WorkspaceID: wsID, ID: current.ID, MergeStatus: strPtr(ms),
 		}); serr != nil {
@@ -358,6 +360,17 @@ func syncVCSFailure(err error, prefix string) error {
 		return errConflict("vcs_unauthorized", "VCS 凭证被拒，回流读回未执行: "+prefix)
 	default:
 		return newError(httpStatusInternal, "pr_sync_vcs", prefix+": "+err.Error())
+	}
+}
+
+// prSyncMergeStatus 与 pr_ref_merge_status_check（0019）同词表：白名单外一律空串，
+// 由调用处跳过写入——未知不当事实，破窗值也不撞 CHECK。
+func prSyncMergeStatus(v string) string {
+	switch s := strings.TrimSpace(v); s {
+	case "can_be_merged", "cannot_be_merged", "unchecked":
+		return s
+	default:
+		return ""
 	}
 }
 

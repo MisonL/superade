@@ -361,10 +361,16 @@ func gateNoteFor(pr sqlc.PrRef, runState string) string {
 }
 
 func reportOrigin(in DaemonPRInput) string {
-	if p := strings.TrimSpace(in.Provider); p != "" {
+	// 留痕正文只放行白名单托管名（AGENTS §7：agent 产出也按外部输入处置）。
+	// P3-a：原样透传会把上报帧里任意 provider 字符串直接渲染给所有看 issue 的人。
+	// 判不出就写"未知"，不展示原值。
+	if p := strings.ToLower(strings.TrimSpace(in.Provider)); validHostKind(p) {
 		return p
 	}
-	return inferHostKindFromURL(in.URL)
+	if k := inferHostKindFromURL(in.URL); validHostKind(k) {
+		return k
+	}
+	return "未知"
 }
 
 func validPRHTTPURL(raw string) bool {

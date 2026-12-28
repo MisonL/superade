@@ -26,6 +26,9 @@
     读回映射：head 漂移 → 重注册（旧 pending 评审请求作废转 stale）、托管侧 merged → `merged=true`
     并映射 `merged_by`（外部账号对不上平台用户就留 NULL，不编造）、closed → 关闭态、
     `merge_status` 冲突与恢复、当前 tip 的流水线结论 → `ci_state`（success/failed/running/missing）。
+    GitLab `merge_status` 实为五值（多出 `checking`/`cannot_be_merged_recheck` 两个重算瞬时态）：
+    投影处归一到白名单（重算态→`unchecked`、词表外→不写），写库前 service 层再按 CHECK 词表过滤
+    ——词表外的值只跳过这一维，不会撞约束掀翻本轮已回流的 head/merged 事实（评审 P1）。
     **托管合并不会把 run 推成终态**——外部信号不越过状态机，收口仍需人在评审环节放行；
     PR 在托管被删只留痕 `pr_not_found_on_vcs`，不猜状态。全程 `pr.sync` 审计 + 有变化才在 run 转录留行。
   - 验收门接线（ADR-019 的"落库即触发"补齐）：critical/unknown 级 PR 在 daemon 上报时 run 还在占用态
