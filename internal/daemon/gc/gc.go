@@ -9,10 +9,18 @@
 // 安全边界（绝不对不属于自己的路径递归删除）：
 //   - 只回收 GC 根下、旁边有自己清单（<dir>.superade-workcopy.json 旁车文件）的目录；没有清单的目录
 //     一律不动，进报告 kept_unmarked（看得见但不删）；
-//   - 根校验拒绝：空值、文件系统根、用户主目录、根本身是 git 检出（仓库根）；每个删除目标在解析
-//     symlink 后必须严格落在根之下，symlink 目录不跟随；
+//   - 「布局里的路径」不等于「自己建的」：准备阶段清理（RemoveCreatedUnit）要求目录为空或带本 run
+//     的清单才递归删，隔离布局接管既有目录同样要求「空目录或本 run 清单」——旧版本崩溃留下的同名
+//     现场可能没有清单，那是唯一一份未推送的工作；
+//   - 根校验拒绝：空值、文件系统根、用户主目录、根本身是 git 检出（仓库根）；守卫跑在解析 symlink
+//     之后的路径上（指向 $HOME 的 symlink 不能绕过）；每个删除目标在解析 symlink 后必须严格落在
+//     根之下，symlink 目录不跟随；
 //   - 临时分支只认清单里记录的 superade/run/<runID> 且必须与 run 标识一致；先摘 worktree 再删分支
-//     （分支还被 worktree 占用时 git 拒绝删除），最后 prune 兜底，绝不留悬挂注册；
+//     （分支还被 worktree 占用时 git 拒绝删除），最后 prune 兜底，绝不留悬挂注册。
+//     注意 git worktree prune 的作用域是整个所绑仓库的注册表（不只 superade 的）：它只删指向已消失
+//     目录的注册，不删任何工作树内容，可能顺带清掉其他来源的悬挂注册（如指向未挂载外置盘的）；
+//   - 非终态退出保留现场的副本由 daemon 把租约推到 now+保留窗口（RetainLease）：窗口从进入保留
+//     状态起算，而不是从副本创建起算，保证 blocked 现场在答复续跑前不被收掉；
 //   - dry-run 先列出完整动作清单再执行；失败逐条落报告与日志，不静默吞。
 package gc
 
@@ -170,6 +178,9 @@ func ReadManifest(dir string) (*Manifest, error) {
 
 // ValidateRoot 校验并规范化 GC 根：拒绝空值、文件系统根、用户主目录、根本身是 git 检出。
 // 返回解析 symlink 后的绝对路径（后续所有「是否在根之下」的判定都以它为准）。
+//
+// 守卫必须跑在解析后的路径上（MISON-40 F2）：先判后解析会让 --workdir 指一个指向 $HOME
+// 或仓库根的 symlink 时放行，而返回值却是解析后的真实路径——「拒绝主目录当根」形同虚设。
 func ValidateRoot(root string) (string, error) {
 	if strings.TrimSpace(root) == "" {
 		return "", errors.New("gc: 根目录必须显式指定（拒绝空值）")
@@ -179,6 +190,10 @@ func ValidateRoot(root string) (string, error) {
 		return "", fmt.Errorf("gc: 根路径无法解析: %w", err)
 	}
 	abs = filepath.Clean(abs)
+	// 根不存在时 EvalSymlinks 报错：保留未解析路径继续判（下面的 Stat 会给出「不是目录」）。
+	if real, rerr := filepath.EvalSymlinks(abs); rerr == nil {
+		abs = filepath.Clean(real)
+	}
 	if abs == string(filepath.Separator) || filepath.Dir(abs) == abs {
 		return "", fmt.Errorf("gc: 拒绝把文件系统根当 GC 根: %s", abs)
 	}
@@ -186,15 +201,15 @@ func ValidateRoot(root string) (string, error) {
 		if h := filepath.Clean(home); abs == h {
 			return "", fmt.Errorf("gc: 拒绝把用户主目录当 GC 根: %s", abs)
 		}
+		if hreal, rerr := filepath.EvalSymlinks(home); rerr == nil && abs == filepath.Clean(hreal) {
+			return "", fmt.Errorf("gc: 拒绝把用户主目录当 GC 根（symlink 解析后）: %s", abs)
+		}
 	}
 	if info, serr := os.Stat(abs); serr == nil && !info.IsDir() {
 		return "", fmt.Errorf("gc: GC 根不是目录: %s", abs)
 	}
 	if _, gerr := os.Stat(filepath.Join(abs, ".git")); gerr == nil {
 		return "", fmt.Errorf("gc: 根目录本身是 git 检出，拒绝当 GC 根（另建 daemon 专属工作目录）: %s", abs)
-	}
-	if real, rerr := filepath.EvalSymlinks(abs); rerr == nil {
-		abs = real
 	}
 	return abs, nil
 }
@@ -603,6 +618,10 @@ func reclaim(ctx context.Context, root, dir string, m *Manifest, dirExists, dryR
 		return fail(fmt.Errorf("清单删除失败: %w", rerr))
 	}
 	add("manifest-removed " + ManifestPath(dir))
+	// 副本摘完顺手收掉空的分区目录（只删空目录，非递归）：否则 Root/<ws> 永久残留（MISON-40 F4）。
+	if parent := filepath.Dir(dir); filepath.Dir(parent) == root {
+		removeEmptyPartition(root, filepath.Base(parent))
+	}
 
 	act.Decision = "reclaim"
 	if act.Reason == "" {
@@ -716,6 +735,22 @@ type ReleaseOptions struct {
 	Logf   func(format string, args ...any)
 }
 
+// resolveTarget 把待处置目录解析成与根同一口径的绝对路径（macOS 临时目录 /var → /private/var），
+// 并要求解析后仍严格落在根下：根下路径若被换成指向根外的 symlink，在这里就拒绝（不跟随）。
+func resolveTarget(root, dir string) (string, error) {
+	dir = filepath.Clean(dir)
+	resolved := dir
+	if real, rerr := filepath.EvalSymlinks(dir); rerr == nil {
+		resolved = real
+	} else if real, perr := filepath.EvalSymlinks(filepath.Dir(dir)); perr == nil {
+		resolved = filepath.Join(real, filepath.Base(dir))
+	}
+	if !within(root, resolved) {
+		return "", fmt.Errorf("gc: 拒绝处置根外路径: %s（解析为 %s，根 %s）", dir, resolved, root)
+	}
+	return resolved, nil
+}
+
 // Release 立即回收一个终态 run 的工作副本（不再等保留窗口/租约）：只有根下、带归属清单的目录才可回收。
 // 目录与其清单都已不存在视为幂等无操作（返回 Decision=noop）。错误即失败可见，由调用方落日志。
 func Release(o ReleaseOptions) (Action, error) {
@@ -727,19 +762,10 @@ func Release(o ReleaseOptions) (Action, error) {
 	if err != nil {
 		return Action{}, err
 	}
-	dir := filepath.Clean(o.Dir)
-	// 与根同口径解析 symlink（macOS 临时目录 /var → /private/var），但解析后仍必须严格在根下；
-	// 根下路径若被换成指向根外的 symlink，在这里就拒绝（不跟随）。
-	resolved := dir
-	if real, rerr := filepath.EvalSymlinks(dir); rerr == nil {
-		resolved = real
-	} else if real, perr := filepath.EvalSymlinks(filepath.Dir(dir)); perr == nil {
-		resolved = filepath.Join(real, filepath.Base(dir))
+	dir, err := resolveTarget(root, o.Dir)
+	if err != nil {
+		return Action{}, err
 	}
-	if !within(root, resolved) {
-		return Action{}, fmt.Errorf("gc: 拒绝回收根外路径: %s（解析为 %s，根 %s）", dir, resolved, root)
-	}
-	dir = resolved
 	m, rerr := ReadManifest(dir)
 	if rerr != nil {
 		return Action{Dir: dir, Decision: "error", Reason: rerr.Error()}, rerr
@@ -769,6 +795,58 @@ func Release(o ReleaseOptions) (Action, error) {
 	return act, nil
 }
 
+// RetainLeaseOptions 是「现场保留续期」的参数。
+type RetainLeaseOptions struct {
+	Root   string        // daemon Workdir（越界校验同 Release）
+	Dir    string        // 该 run 的工作目录
+	Window time.Duration // 从此刻起保留多久；<=0 报错（不静默按 0 立即回收）
+	Now    func() time.Time
+	Logf   func(format string, args ...any)
+}
+
+// RetainLease 把「非终态退出、现场保留」的副本租约推到 now+Window（MISON-40 F3）。
+//
+// 为什么需要：blocked / 断线退出的 run 已从 daemon 的占用表里移除，之后的 GC 只按
+// 「created_at 与目录 mtime 的较大者 + 保留窗口」判定。若窗口从副本创建时刻起算，
+// --wall-timeout 大于 --gc-retention（或运维调小窗口）时，blocked 现场可能在人答复续跑之前
+// 就被收掉——而 blocked 恰恰是「证据门没过、本地未推送工作还在」的状态，服务端 unit 仍记 active
+// （internal/service/run.go 的口径是「blocked 不回收，人答复后续跑复用同一副本」）。
+// 本函数把窗口起点改为「进入保留状态的时刻」。返回 applied=false 表示目录没有归属清单
+// （不是我们的副本，什么都不做）。
+func RetainLease(o RetainLeaseOptions) (bool, error) {
+	if o.Window <= 0 {
+		return false, errors.New("gc: 现场保留窗口必须为正")
+	}
+	root, err := ValidateRoot(o.Root)
+	if err != nil {
+		return false, err
+	}
+	dir, err := resolveTarget(root, o.Dir)
+	if err != nil {
+		return false, err
+	}
+	m, rerr := ReadManifest(dir)
+	if rerr != nil {
+		return false, rerr
+	}
+	if m == nil {
+		return false, nil
+	}
+	now := time.Now
+	if o.Now != nil {
+		now = o.Now
+	}
+	ref := *m
+	ref.LeaseUntil = now().UTC().Add(o.Window)
+	if werr := WriteManifest(dir, ref); werr != nil {
+		return false, werr
+	}
+	if o.Logf != nil {
+		o.Logf("gc: 现场保留至 %s: %s（run=%s）", ref.LeaseUntil.Format(time.RFC3339), dir, m.RunID)
+	}
+	return true, nil
+}
+
 // ValidRunID 暴露 run/分区标识的目录名安全判定（daemon 侧建布局前复用同一口径）。
 func ValidRunID(s string) bool { return validRunID(s) }
 
@@ -776,6 +854,10 @@ func ValidRunID(s string) bool { return validRunID(s) }
 // （prepareUnit 失败路径）：分区键必须通过 validRunID（拒绝 . / .. / 分隔符），路径由
 // 校验过的片段拼接并复查越界；symlink 只删链接本身（不跟随）；解析 symlink 后越界则拒绝。
 // 目录不存在视为成功（幂等）；顺带尝试删空的分区目录（非递归，删不掉就留着）。
+//
+// 归属证据（MISON-40 F1）：路径落在本 daemon 布局里不等于目录是本 daemon 建的——旧版本崩溃
+// 留下的同名现场可能没有清单。只有「目录为空」或「带本 run 的合法清单」才递归删；两者都不满足
+// 就返回错误（调用方落日志），绝不清空既有内容。
 func RemoveCreatedUnit(root, partition, runID string) error {
 	if !validRunID(runID) {
 		return fmt.Errorf("gc: run 标识非法: %q", runID)
@@ -810,10 +892,25 @@ func RemoveCreatedUnit(root, partition, runID string) error {
 		removeEmptyPartition(abs, partition)
 		return nil
 	}
+	m, merr := ReadManifest(dir)
+	if merr != nil {
+		return fmt.Errorf("gc: 目录 %s 的归属清单无效，拒绝递归删除: %w", dir, merr)
+	}
+	owned := m != nil && m.RunID == runID
+	entries, rerr := os.ReadDir(dir)
+	empty := rerr == nil && len(entries) == 0
+	if !owned && !empty {
+		return fmt.Errorf("gc: 目录 %s 非空且没有本 run（%s）的归属清单，拒绝递归删除（可能是崩溃留下的现场）", dir, runID)
+	}
 	if real, rerr := filepath.EvalSymlinks(dir); rerr == nil && !within(abs, real) {
 		return fmt.Errorf("gc: 待清理目录解析后越界，拒绝: %s -> %s", dir, real)
 	}
 	if rerr := os.RemoveAll(dir); rerr != nil {
+		return rerr
+	}
+	// 旁车清单也要一起清掉，否则留一份指向已不存在目录的残账（Pass 会当 stale-manifest 收，
+	// 但既然此刻在收尾同一个单元，没必要把垃圾留给下一轮）。
+	if rerr := os.Remove(ManifestPath(dir)); rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
 		return rerr
 	}
 	removeEmptyPartition(abs, partition)

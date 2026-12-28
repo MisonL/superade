@@ -403,6 +403,22 @@ func TestValidateRootRejectsDangerousRoots(t *testing.T) {
 			t.Fatalf("%s: 根 %q 应被拒绝", tc.name, tc.root)
 		}
 	}
+	// MISON-40 F2：守卫必须跑在 symlink 解析之后——指向 $HOME / 仓库根的 symlink 不能绕过。
+	linkDir := t.TempDir()
+	homeLink := filepath.Join(linkDir, "home-link")
+	if err := os.Symlink(home, homeLink); err != nil {
+		t.Skipf("建 symlink 失败: %v", err)
+	}
+	if got, err := ValidateRoot(homeLink); err == nil {
+		t.Fatalf("指向主目录的 symlink 应被拒绝，实际返回 %q", got)
+	}
+	repoLink := filepath.Join(linkDir, "repo-link")
+	if err := os.Symlink(repo, repoLink); err != nil {
+		t.Skipf("建 symlink 失败: %v", err)
+	}
+	if got, err := ValidateRoot(repoLink); err == nil {
+		t.Fatalf("指向 git 检出的 symlink 应被拒绝，实际返回 %q", got)
+	}
 	// 不存在的根 = 空报告，不报错（没有可回收的东西）。
 	rep, err := Pass(Options{Root: filepath.Join(t.TempDir(), "not-created-yet")})
 	if err != nil || rep.Scanned != 0 {
@@ -573,9 +589,9 @@ func TestRemoveCreatedUnitBoundaries(t *testing.T) {
 	if err := RemoveCreatedUnit(root, "wsA", "a/b"); err == nil {
 		t.Fatal("含分隔符的 run 标识应被拒绝")
 	}
-	// 真实目录 + 空分区：一并清掉（分区只在空时删）。
+	// 空目录 + 空分区：一并清掉（分区只在空时删）。
 	dir := filepath.Join(root, "wsA", "run1")
-	if err := os.MkdirAll(filepath.Join(dir, "x"), 0o700); err != nil {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		t.Fatal(err)
 	}
 	if err := RemoveCreatedUnit(root, "wsA", "run1"); err != nil {
@@ -587,6 +603,62 @@ func TestRemoveCreatedUnitBoundaries(t *testing.T) {
 	if _, err := os.Lstat(filepath.Join(root, "wsA")); !os.IsNotExist(err) {
 		t.Fatal("空分区目录应被删")
 	}
+
+	// MISON-40 F1：非空、无归属清单的既有目录 = 可能是崩溃留下的现场，必须拒绝递归删。
+	foreign := filepath.Join(root, "wsF", "runf")
+	if err := os.MkdirAll(filepath.Join(foreign, "nested"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(foreign, "nested", "precious.txt"), []byte("v"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := RemoveCreatedUnit(root, "wsF", "runf"); err == nil {
+		t.Fatal("非空且无清单的既有目录必须拒绝递归删除")
+	}
+	if _, err := os.Stat(filepath.Join(foreign, "nested", "precious.txt")); err != nil {
+		t.Fatalf("被拒的目录内容必须完好: %v", err)
+	}
+
+	// 非空、但带本 run 的合法清单 = 本 daemon 的半成品，可以清。
+	own := filepath.Join(root, "wsO", "runo")
+	if err := os.MkdirAll(own, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(own, "half-clone.txt"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteManifest(own, Manifest{RunID: "runo", WorkspaceID: "wsO", Kind: KindPlain}); err != nil {
+		t.Fatal(err)
+	}
+	if err := RemoveCreatedUnit(root, "wsO", "runo"); err != nil {
+		t.Fatalf("带本 run 清单的半成品应可清理: %v", err)
+	}
+	if _, err := os.Lstat(own); !os.IsNotExist(err) {
+		t.Fatal("半成品目录应被删")
+	}
+	if _, err := os.Lstat(ManifestPath(own)); !os.IsNotExist(err) {
+		t.Fatal("半成品残留的清单也应被清掉")
+	}
+
+	// 清单指向别的 run（run_id 与目录名不符 = 无效清单）：拒绝且不碰内容。
+	mismatch := filepath.Join(root, "wsM", "runm")
+	if err := os.MkdirAll(mismatch, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(mismatch, "keep.txt"), []byte("k"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(ManifestPath(mismatch),
+		[]byte(`{"schema":1,"created_by":"superade-daemon","run_id":"otherrun","kind":"plain","created_at":"2000-01-01T00:00:00Z"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := RemoveCreatedUnit(root, "wsM", "runm"); err == nil {
+		t.Fatal("归属清单不符的目录必须拒绝删除")
+	}
+	if _, err := os.Stat(filepath.Join(mismatch, "keep.txt")); err != nil {
+		t.Fatalf("清单不符时内容必须完好: %v", err)
+	}
+
 	// symlink 只删链接本身，不跟随。
 	outside := t.TempDir()
 	if err := os.WriteFile(filepath.Join(outside, "keep.txt"), []byte("v"), 0o644); err != nil {
@@ -618,5 +690,86 @@ func TestRemoveCreatedUnitBoundaries(t *testing.T) {
 	}
 	if _, err := os.Lstat(flat); !os.IsNotExist(err) {
 		t.Fatal("平铺单元目录应被删")
+	}
+}
+
+// TestReclaimRemovesEmptyPartition 钉住 MISON-40 F4 的残账口径：分区里最后一个副本被收掉后，
+// 空的 Root/<ws> 目录也一起清掉（只删空目录），否则巡检完仍留一堆空壳。
+func TestReclaimRemovesEmptyPartition(t *testing.T) {
+	root := t.TempDir()
+	wsDir := filepath.Join(root, "wsZ")
+	dir := filepath.Join(wsDir, "zrun")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteManifest(dir, Manifest{RunID: "zrun", WorkspaceID: "wsZ", Kind: KindPlain, CreatedAt: time.Now().Add(-time.Hour)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(dir, time.Now().Add(-time.Hour), time.Now().Add(-time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	rep, err := Pass(Options{Root: root, Now: time.Now, Retention: time.Minute})
+	if err != nil || rep.Reclaimed != 1 || rep.Failed != 0 {
+		t.Fatalf("Pass: rep=%+v err=%v", rep, err)
+	}
+	if _, err := os.Lstat(dir); !os.IsNotExist(err) {
+		t.Fatal("副本应被回收")
+	}
+	if _, err := os.Lstat(wsDir); !os.IsNotExist(err) {
+		t.Fatalf("空分区目录应随之清掉: %v", err)
+	}
+	if _, err := os.Lstat(root); err != nil {
+		t.Fatalf("GC 根本身绝不能被删: %v", err)
+	}
+}
+
+// TestRetainLeaseKeepsParkedCopy 钉住 MISON-40 F3：blocked/断线退出的副本，保留窗口从
+// 「进入保留状态」起算——即使 created_at 与 mtime 都远早于窗口、且保留窗口被配成 0（即收），
+// 续期后的租约也要挡住这一轮巡检。
+func TestRetainLeaseKeepsParkedCopy(t *testing.T) {
+	root := t.TempDir()
+	repo := newRepo(t)
+	runID := "01RUNPARKED0000000000000E"
+	dir := makeWorkcopy(t, root, repo, runID) // CreatedAt/mtime 已做旧到窗口之外
+
+	applied, err := RetainLease(RetainLeaseOptions{Root: root, Dir: dir, Window: 30 * time.Minute})
+	if err != nil || !applied {
+		t.Fatalf("RetainLease: applied=%v err=%v", applied, err)
+	}
+	m, rerr := ReadManifest(dir)
+	if rerr != nil || m == nil || m.LeaseUntil.IsZero() {
+		t.Fatalf("续期后应有租约: m=%v err=%v", m, rerr)
+	}
+	if !m.LeaseUntil.After(time.Now().UTC()) {
+		t.Fatalf("租约应在未来: %s", m.LeaseUntil)
+	}
+	// 保留窗口 = 0（租约过期即收）：租约未到期仍不得回收。
+	rep, err := Pass(Options{Root: root, Now: time.Now, Retention: 0})
+	if err != nil {
+		t.Fatalf("Pass: %v", err)
+	}
+	if rep.KeptLeased != 1 || rep.Reclaimed != 0 {
+		t.Fatalf("保留现场的副本不应被收: %+v", rep)
+	}
+	// 租约过期后（模拟时间前进）才回收。
+	rep, err = Pass(Options{Root: root, Now: func() time.Time { return time.Now().Add(time.Hour) }, Retention: 0})
+	if err != nil {
+		t.Fatalf("Pass(过期后): %v", err)
+	}
+	if rep.Reclaimed != 1 {
+		t.Fatalf("租约到期后应被回收: %+v", rep)
+	}
+	// window <= 0 显式报错（不静默按立即回收处理）。
+	if _, err := RetainLease(RetainLeaseOptions{Root: root, Dir: dir, Window: 0}); err == nil {
+		t.Fatal("窗口 <=0 应报错")
+	}
+	// 没有清单的目录：不动、applied=false。
+	empty := filepath.Join(root, "01RUNNOMARK0000000000000F")
+	if err := os.MkdirAll(empty, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	applied, err = RetainLease(RetainLeaseOptions{Root: root, Dir: empty, Window: time.Minute})
+	if err != nil || applied {
+		t.Fatalf("无清单目录不应被续期: applied=%v err=%v", applied, err)
 	}
 }

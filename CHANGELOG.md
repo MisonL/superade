@@ -13,6 +13,10 @@
   - 归属清单：daemon 建 run 工作副本时在同级写 `.superade-workcopy.json` 旁车清单
     （run 标识、workspace、kind=worktree/clone/plain、主仓路径、临时分支、活跃租约），
     回收只认带清单的目录；无清单目录一律保留并计入 `kept_unmarked`——绝不递归删除不属于自己的路径。
+    「路径在 daemon 的布局里」不等于目录是 daemon 建的：准备阶段清理（`RemoveCreatedUnit`）
+    只在目录为空或带本 run 清单时递归删；隔离布局接管既有目录同样要求空目录或本 run 清单，
+    既有非空无主目录（崩溃现场）显式失败、不写清单、不动内容。清单先于 git 动作落盘，
+    写/建失败留下的是有清单的半成品（GC 认得），不是永久无主残账；回收成功后顺带删空分区目录。
   - 终态即回收：`run.done` / `run.failed` 被服务端确认（ack）后回收 worktree 注册（
     `git worktree remove --force` → 失败退回删目录 + `git worktree prune`，不留悬挂注册）、
     临时分支 `superade/run/<runID>`（摘注册之后才删，避免 git 拒绝占用分支）、目录与清单；
@@ -28,17 +32,24 @@
     `SUPERADE_GC_INTERVAL`）巡检；占用中的 run 保留并续租（`lease_until`），租约过期且超过保留
     窗口（`--gc-retention` 默认 24h，env `SUPERADE_GC_RETENTION`，按清单创建时间与目录 mtime
     较大者起算）的孤儿才被回收；窗口内保留现场（blocked 续跑复用同一副本、人工排障）。
+    非终态退出（blocked / 断线 / 超时）保留的现场，由 daemon 把租约推到「此刻 + 保留窗口」——
+    窗口从进入保留状态起算而不是从副本创建起算，`--wall-timeout` 大于 `--gc-retention` 时
+    也不会在答复续跑前被收掉。
   - 默认工作目录根从"每次进程随机 MkdirTemp"改为固定 `<TMPDIR>/superade-daemon`——
     否则崩溃残留下次启动换了根就永远收不到（桌面端 embedded daemon 同样受益）。
   - 运维口子：`superade daemon gc --workdir <root>` 手动巡检，缺省 dry-run 只列动作清单
     （`--apply` 才真删）、`--retention` 调窗口；根校验拒绝空值、文件系统根、用户主目录、
-    根本身是 git 检出（仓库根），symlink 目标不跟随、越界路径直接拒绝；每轮删除条数/保留原因/
+    根本身是 git 检出（仓库根），守卫跑在 symlink 解析之后（指向主目录/仓库根的 symlink 不能
+    绕过），symlink 目标不跟随、越界路径直接拒绝；每轮删除条数/保留原因/
     失败逐条进 daemon 日志（`daemon: gc 巡检 …`），部分失败以 `gc_partial_failure` 非 0 退出，
     不静默吞。
   - 测试：`internal/daemon/gc/gc_test.go`（worktree+分支+注册表全链路回收、dry-run 只列不动、
-    悬挂注册 prune、租约/保留窗口/占用保护、无清单与 symlink/越界负向、主目录/仓库根拒绝）；
-    `internal/daemon/workcopy_test.go`（清单归属与复用/半成品重建、崩溃孤儿下一轮收掉、
-    占用中绝不删）；`cmd/cli/daemon_gc_test.go`（CLI 契约：默认 dry-run、--apply、缺参/危险根）；
+    悬挂注册 prune、租约/保留窗口/占用保护、无清单与 symlink/越界负向、主目录/仓库根拒绝、
+    symlink 指向主目录/仓库根拒绝、`RemoveCreatedUnit` 归属证据、`RetainLease` 挡巡检、
+    空分区清理）；`internal/daemon/workcopy_test.go`（清单归属与复用/半成品重建、崩溃孤儿下一轮
+    收掉、占用中绝不删、隔离布局拒绝接管既有非空无主目录、失败留下可回收清单、保留窗口续期、
+    隔离单元续跑保权限与清单）；`internal/daemon/isolation/isolation_test.go`（`PrepareUnit`
+    的 created 口径）；`cmd/cli/daemon_gc_test.go`（CLI 契约：默认 dry-run、--apply、缺参/危险根）；
     `internal/handler/daemonws_pg_test.go` 增终态回收断言（真 daemon 端到端：run 进 review 后
     目录消失、`git worktree list` 只剩主检出、`superade/run/*` 分支与清单清零）。
 

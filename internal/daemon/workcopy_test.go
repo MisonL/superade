@@ -330,3 +330,189 @@ func TestIsolatedUnitResumeKeepsPermsAndManifest(t *testing.T) {
 		t.Fatalf("注册表应干净: %v", gitAt(t, repo, "worktree", "list"))
 	}
 }
+
+// TestPrepareUnitRefusesForeignIsolatedDir 钉住 MISON-40 F1（隔离布局）：
+// 「路径在本 daemon 的布局里」≠「目录是本 daemon 建的」——旧版本崩溃留下的同名目录没有清单，
+// 既不能被认领后清掉重建，也不能在 prepareUnit 失败时被 cleanupPreparedDir 顺手递归删。
+func TestPrepareUnitRefusesForeignIsolatedDir(t *testing.T) {
+	root := t.TempDir()
+	c, err := New(Config{
+		ServerURL: "ws://127.0.0.1:9", Token: "t", WorkspaceID: "wsA", Workdir: root,
+		EgressAllow: []string{"api.example.com"}, Adapter: harness.ClaudeCodeAdapter{},
+		Log: log.New(os.Stderr, "", 0),
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	// (a) 既有 0700 非空无主目录 → 拒绝接管，内容原样保留，不写清单。
+	runA := "01RUNISOFOREIGN0000000000A1"
+	dirA := filepath.Join(root, "wsA", runA)
+	if err := os.MkdirAll(filepath.Join(dirA, "nested"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	precious := filepath.Join(dirA, "nested", "precious.txt")
+	if err := os.WriteFile(precious, []byte("unpushed work"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.prepareUnit(runA); err == nil {
+		t.Fatal("无清单的非空既有目录必须拒绝接管")
+	}
+	if _, serr := os.Stat(precious); serr != nil {
+		t.Fatalf("既有内容不能被清: %v", serr)
+	}
+	if _, serr := os.Stat(gc.ManifestPath(dirA)); !os.IsNotExist(serr) {
+		t.Fatalf("拒绝接管时不应写清单: %v", serr)
+	}
+
+	// (b) 既有 0755 非空无主目录 → PrepareUnit 报「权限过宽」，cleanupPreparedDir 不得递归删它。
+	runB := "01RUNISOFOREIGN0000000000B2"
+	dirB := filepath.Join(root, "wsA", runB)
+	if err := os.MkdirAll(dirB, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	keepB := filepath.Join(dirB, "precious.txt")
+	if err := os.WriteFile(keepB, []byte("keep"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.prepareUnit(runB); err == nil {
+		t.Fatal("权限过宽的既有目录应被 PrepareUnit 拒绝")
+	}
+	if _, serr := os.Stat(keepB); serr != nil {
+		t.Fatalf("PrepareUnit 失败后的清理不得删掉无主既有目录: %v", serr)
+	}
+
+	// (c) 既有空目录 → 空壳可安全接管（写 plain 清单），后续照常回收。
+	runC := "01RUNISOEMPTY0000000000000C"
+	dirC := filepath.Join(root, "wsA", runC)
+	if err := os.MkdirAll(dirC, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	u, err := c.prepareUnit(runC)
+	if err != nil || u == nil {
+		t.Fatalf("空既有目录应可接管: u=%v err=%v", u, err)
+	}
+	m, merr := gc.ReadManifest(u.Dir)
+	if merr != nil || m == nil || m.RunID != runC || m.Kind != gc.KindPlain {
+		t.Fatalf("接管后应写本 run 的 plain 清单: m=%v err=%v", m, merr)
+	}
+	c.releaseWorkcopy(u.Dir)
+	if _, serr := os.Lstat(u.Dir); !os.IsNotExist(serr) {
+		t.Fatalf("接管后的空壳应可被终态回收: %v", serr)
+	}
+}
+
+// TestPrepareWorkdirFailureLeavesReclaimableManifest 钉住 MISON-40 F4：
+// 归属清单先于 git 动作落盘——git worktree add 中途失败时，留下的是「有清单的半成品」，
+// GC 认得、收得掉，不会成为永久无主残账（注册/分支还在而清单没有）。
+func TestPrepareWorkdirFailureLeavesReclaimableManifest(t *testing.T) {
+	notARepo := t.TempDir() // 不是 git 仓库：git worktree add 必失败
+	if err := os.WriteFile(filepath.Join(notARepo, "file.txt"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	c := gcClient(t, root, notARepo)
+	runID := "01RUNFAILSTAMP0000000000D1"
+	workdir := filepath.Join(c.cfg.Workdir, runID)
+	if err := c.prepareWorkdir(context.Background(), workdir, runID, false); err == nil {
+		t.Fatal("指向非 git 仓库时 worktree add 应失败")
+	}
+	m, err := gc.ReadManifest(workdir)
+	if err != nil || m == nil || m.Kind != gc.KindPlain || m.RunID != runID {
+		t.Fatalf("失败后应留下本 run 的 plain 清单（可被 GC 认领）: m=%v err=%v", m, err)
+	}
+	// 窗口=0 的巡检立刻收得掉（否则这就是本 issue 要消灭的残账）。
+	c.cfg.GCRetention = -1
+	c.gcPass(context.Background())
+	if _, serr := os.Lstat(workdir); !os.IsNotExist(serr) {
+		t.Fatalf("失败留下的半成品应可被 GC 回收: %v", serr)
+	}
+	if _, serr := os.Lstat(gc.ManifestPath(workdir)); !os.IsNotExist(serr) {
+		t.Fatalf("半成品清单应被清掉: %v", serr)
+	}
+}
+
+// TestPrepareWorkdirCloneStampsOwnership 钉住 MISON-40 F4 的 clone 分支：归属清单先落盘，
+// git clone 仍能克隆进已存在（已带清单）的空目录，形态升级为 clone，终态可回收。
+func TestPrepareWorkdirCloneStampsOwnership(t *testing.T) {
+	src := newTestRepo(t)
+	root := t.TempDir()
+	c, err := New(Config{
+		ServerURL: "ws://127.0.0.1:9", Token: "t", WorkspaceID: "wsA",
+		Workdir: root, RepoURL: src, Adapter: harness.ClaudeCodeAdapter{},
+		Log: log.New(os.Stderr, "", 0),
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	runID := "01RUNCLONESTAMP000000000E2"
+	workdir := filepath.Join(c.cfg.Workdir, runID)
+	if err := c.prepareWorkdir(context.Background(), workdir, runID, false); err != nil {
+		t.Fatalf("clone 进预建目录应成功: %v", err)
+	}
+	m, merr := gc.ReadManifest(workdir)
+	if merr != nil || m == nil || m.Kind != gc.KindClone || m.RunID != runID {
+		t.Fatalf("clone 后清单应为 clone 形态: m=%v err=%v", m, merr)
+	}
+	if _, serr := os.Stat(filepath.Join(workdir, "README.md")); serr != nil {
+		t.Fatalf("clone 内容应到位: %v", serr)
+	}
+	c.releaseWorkcopy(workdir)
+	if _, serr := os.Lstat(workdir); !os.IsNotExist(serr) {
+		t.Fatalf("clone 副本应被终态回收: %v", serr)
+	}
+	if _, serr := os.Lstat(gc.ManifestPath(workdir)); !os.IsNotExist(serr) {
+		t.Fatalf("clone 清单应被清掉: %v", serr)
+	}
+}
+
+// TestRetainWorkcopyKeepsParkedCopyAcrossGC 钉住 MISON-40 F3：非终态退出的副本保留窗口
+// 从「进入保留状态」起算——即使保留窗口被配成 0（租约过期即收）且副本早已过窗口，
+// 续期后的租约也挡住本轮巡检；租约到期后才被收。
+func TestRetainWorkcopyKeepsParkedCopyAcrossGC(t *testing.T) {
+	repo := newTestRepo(t)
+	c := gcClient(t, t.TempDir(), repo)
+	ctx := context.Background()
+	runID := "01RUNPARKED0000000000000E1"
+	workdir := filepath.Join(c.cfg.Workdir, runID)
+	if err := c.prepareWorkdir(ctx, workdir, runID, false); err != nil {
+		t.Fatal(err)
+	}
+	// 做旧：模拟 run 跑了很久才 blocked/断线。
+	m, err := gc.ReadManifest(workdir)
+	if err != nil || m == nil {
+		t.Fatalf("读清单: %v", err)
+	}
+	m.CreatedAt = time.Now().Add(-48 * time.Hour)
+	if err := gc.WriteManifest(workdir, *m); err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-48 * time.Hour)
+	if err := os.Chtimes(workdir, old, old); err != nil {
+		t.Fatal(err)
+	}
+
+	c.retainWorkcopy(workdir)
+	m2, err := gc.ReadManifest(workdir)
+	if err != nil || m2 == nil || !m2.LeaseUntil.After(time.Now().UTC()) {
+		t.Fatalf("retainWorkcopy 后租约应在未来: m=%v err=%v", m2, err)
+	}
+	c.cfg.GCRetention = -1 // 「租约过期即收」：没有租约就这一轮被收
+	c.gcPass(ctx)
+	if _, serr := os.Lstat(workdir); serr != nil {
+		t.Fatalf("保留现场的副本不应在租约内被收: %v", serr)
+	}
+	// 租约到期后才回收。
+	m3, _ := gc.ReadManifest(workdir)
+	if m3 == nil {
+		t.Fatal("副本清单应仍在")
+	}
+	m3.LeaseUntil = time.Now().Add(-time.Minute)
+	if err := gc.WriteManifest(workdir, *m3); err != nil {
+		t.Fatal(err)
+	}
+	c.gcPass(ctx)
+	if _, serr := os.Lstat(workdir); !os.IsNotExist(serr) {
+		t.Fatalf("租约到期后应被回收: %v", serr)
+	}
+}

@@ -502,12 +502,14 @@ func (c *Client) runLoop(conn *wsConn, rh *runHandle) {
 		defer unit.CloseProxy()
 	}
 	// MISON-40：终态退出（done/failed 已上报，log/diff 已入库）→ 即时回收工作副本；
-	// 非终态退出（断线、等 run.prepare/run.start 超时）→ 保留现场与租约，
-	// 续跑复用同一副本，孤儿由后续 GC 巡检按保留窗口收掉。
+	// 非终态退出（blocked 被拒、断线、等 run.prepare/run.start 超时）→ 保留现场，并把保留窗口
+	// 从「进入保留状态」起算（F3），续跑复用同一副本；租约过期后由 GC 巡检按保留窗口收掉。
 	defer func() {
 		if rh.terminal.Load() {
 			c.releaseWorkcopy(workdir)
+			return
 		}
+		c.retainWorkcopy(workdir)
 	}()
 	if err := c.prepareWorkdir(ctx, workdir, rh.runID, unit != nil); err != nil {
 		c.failRun(ctx, rh, "prepare", "workdir_failed", err.Error(), true)
@@ -806,9 +808,10 @@ func (c *Client) prepareUnit(runID string) (*isolation.Unit, error) {
 	if err != nil {
 		return nil, err
 	}
-	u, err := pol.PrepareUnit()
+	u, created, err := pol.PrepareUnit()
 	if err != nil {
-		// PrepareUnit 可能已建出（半）目录：按校验过的分区键清掉自己建的路径，不留无主空目录。
+		// PrepareUnit 可能已建出（半）目录：按校验过的分区键清理——但只有「空目录」或「带本 run 清单」
+		// 才会真删；既有非空无主目录原样保留、原因落日志（MISON-40 F1，不碰别人的目录）。
 		c.cleanupPreparedDir(ws, runID)
 		return nil, err
 	}
@@ -825,9 +828,16 @@ func (c *Client) prepareUnit(runID string) (*isolation.Unit, error) {
 		return nil, fmt.Errorf("isolation: 目录 %s 的归属清单属于 run %s（本 run %s）", u.Dir, m.RunID, runID)
 	}
 	if m == nil {
+		// MISON-40 F1：没有清单的既有目录不认领——可能是旧版本崩溃留下的唯一现场。
+		// 只有本次新建的空壳（或碰巧空着的既有目录）才写清单接管。
+		if !created && !dirIsEmpty(u.Dir) {
+			return nil, fmt.Errorf("isolation: 目录 %s 已存在、非空且没有 superade 归属清单，拒绝接管（不动既有内容）", u.Dir)
+		}
 		if werr := gc.WriteManifest(u.Dir, gc.Manifest{RunID: runID, WorkspaceID: ws, Kind: gc.KindPlain}); werr != nil {
-			// 清单写不出 = 该目录从此无主（GC 不敢收）：收掉刚建的单元并显式失败，不留无主目录。
-			_ = u.Recycle()
+			// 清单写不出 = 该目录从此无主（GC 不敢收）：只在新建空壳时收掉它并显式失败。
+			if created {
+				_ = u.Recycle()
+			}
 			return nil, fmt.Errorf("isolation: 写工作副本清单失败: %w", werr)
 		}
 	}
@@ -836,9 +846,10 @@ func (c *Client) prepareUnit(runID string) (*isolation.Unit, error) {
 }
 
 // cleanupPreparedDir 清掉 prepareUnit 失败时可能建出的分区目录（按校验过的分区键拼接，只删自己的布局）。
+// gc.RemoveCreatedUnit 自带归属证据要求：非空且无本 run 清单的既有目录不会被递归删，错误落日志。
 func (c *Client) cleanupPreparedDir(ws, runID string) {
 	if err := gc.RemoveCreatedUnit(c.cfg.Workdir, ws, runID); err != nil {
-		c.log.Printf("daemon: 隔离单元失败后清理目录未成功: %v", err)
+		c.log.Printf("daemon: 隔离单元失败后未清理目录（保留既有内容）: %v", err)
 	}
 }
 
@@ -890,15 +901,27 @@ func (c *Client) prepareWorkdir(ctx context.Context, workdir, runID string, isol
 	if ws == "" {
 		ws = "default"
 	}
-	// finish 收尾：隔离布局下保证工作目录仍是 0700（重建路径由 git 按 umask 建目录，会丢权限）。
-	finish := func(m gc.Manifest) error {
-		if isolated {
-			if cerr := os.Chmod(workdir, 0o700); cerr != nil {
-				return fmt.Errorf("恢复隔离目录 0700 权限失败: %w", cerr)
-			}
-		}
-		return gc.WriteManifest(workdir, m)
+	// MISON-40 F4：先建目录并落归属标记，再做 git 动作——中途失败留下的是「有清单的半成品」，
+	// GC 认得、收得掉；先建副本后写清单的旧序在写清单失败时会留下永久无主残账（worktree 注册与
+	// superade/run/<runID> 分支都在，却没有清单，Release/Pass 都不敢碰）。
+	mode := os.FileMode(0o755)
+	if isolated {
+		mode = 0o700
 	}
+	if err := os.MkdirAll(workdir, mode); err != nil {
+		return err
+	}
+	if isolated {
+		// git 按 umask 建目录会丢权限的情况在此一并兜住：隔离单元必须 0700（MISON-12）。
+		if cerr := os.Chmod(workdir, 0o700); cerr != nil {
+			return fmt.Errorf("隔离目录 0700 权限设置失败: %w", cerr)
+		}
+	}
+	if werr := gc.WriteManifest(workdir, gc.Manifest{RunID: runID, WorkspaceID: ws, Kind: gc.KindPlain}); werr != nil {
+		return fmt.Errorf("写归属清单失败: %w", werr)
+	}
+	// finish 把清单升级到实际形态（worktree/clone）；plain 已写好，无需再写。
+	finish := func(m gc.Manifest) error { return gc.WriteManifest(workdir, m) }
 	switch {
 	case c.cfg.RepoDir != "":
 		branch := gc.RunBranch(runID)
@@ -908,9 +931,6 @@ func (c *Client) prepareWorkdir(ctx context.Context, workdir, runID string, isol
 		}
 		if real, rerr := filepath.EvalSymlinks(repo); rerr == nil {
 			repo = real
-		}
-		if err := os.MkdirAll(filepath.Dir(workdir), 0o755); err != nil {
-			return err
 		}
 		// 先 prune 掉本仓的悬挂注册（目录已不在的），避免旧注册挡住同名分支/路径的 add。
 		if out, perr := c.gitRun(ctx, repo, "worktree", "prune"); perr != nil {
@@ -924,9 +944,6 @@ func (c *Client) prepareWorkdir(ctx context.Context, workdir, runID string, isol
 			RunID: runID, WorkspaceID: ws, Kind: gc.KindWorktree, RepoDir: repo, Branch: branch,
 		})
 	case c.cfg.RepoURL != "":
-		if err := os.MkdirAll(filepath.Dir(workdir), 0o755); err != nil {
-			return err
-		}
 		args := []string{"clone", "--depth", "1"}
 		if c.cfg.Branch != "" {
 			args = append(args, "--branch", c.cfg.Branch)
@@ -937,10 +954,7 @@ func (c *Client) prepareWorkdir(ctx context.Context, workdir, runID string, isol
 		}
 		return finish(gc.Manifest{RunID: runID, WorkspaceID: ws, Kind: gc.KindClone})
 	default:
-		if err := os.MkdirAll(workdir, 0o755); err != nil {
-			return err
-		}
-		return finish(gc.Manifest{RunID: runID, WorkspaceID: ws, Kind: gc.KindPlain})
+		return nil // 无仓库场景：plain 清单已写（目录已建好）
 	}
 }
 
@@ -1018,6 +1032,35 @@ func (c *Client) releaseWorkcopy(workdir string) {
 	}
 	if act.Decision == "keep_unmarked" {
 		c.log.Printf("daemon: 工作副本未回收 %s: %s", workdir, act.Reason)
+	}
+}
+
+// retainWorkcopy 在 run 非终态退出（blocked/断线/超时）时保留现场，并把保留窗口从此刻起算
+// （MISON-40 F3）：这类 run 已不在占用表里、不会再被续租，若窗口仍从副本创建时刻起算，
+// --wall-timeout > --gc-retention 时 blocked 现场会在答复续跑前被收掉。
+// 窗口取 GCRetention；若配置为 <=0（「租约过期即收」），保底给 3×GCInterval（至少 1 分钟），
+// 免得刚留下的现场下一轮巡检就没了。
+func (c *Client) retainWorkcopy(workdir string) {
+	if workdir == "" {
+		return
+	}
+	window := c.cfg.GCRetention
+	if window <= 0 {
+		window = 3 * c.cfg.GCInterval
+		if window < time.Minute {
+			window = time.Minute
+		}
+	}
+	applied, err := gc.RetainLease(gc.RetainLeaseOptions{
+		Root: c.cfg.Workdir, Dir: workdir, Window: window,
+		Logf: func(format string, args ...any) { c.log.Printf("daemon: "+format, args...) },
+	})
+	if err != nil {
+		c.log.Printf("daemon: 工作副本保留窗口续期失败 %s: %v（现场仍保留，按原窗口判定）", workdir, err)
+		return
+	}
+	if !applied {
+		c.log.Printf("daemon: 非终态退出但目录没有归属清单，保留窗口未续期: %s", workdir)
 	}
 }
 
