@@ -39,7 +39,7 @@ P1b（M3）各项均已交付，入口如下；端到端联合验收见
 | 第二 harness：Qwen Code（国产 CLI，P1b） | 已交付 | `internal/harness/qwencode.go`、`superade daemon start --harness auto|qwen-code|claude-code`、`superade doctor` 枚举本机 harness |
 | 飞书入站：出站长连接事件 → 身份映射 → 建 issue（P1b） | 已交付 | `internal/integration/feishu`、`PUT/GET /integrations/feishu` + `/verify`、认领队列 `superade claim list|bind|dismiss` |
 | 飞书回推（channel_binding 出站，P1b） | 已交付 | 关键节点自动回原 chat/话题（`internal/service/feishu_outbound.go`）、通知偏好页、`POST /integrations/feishu/test-message` |
-| Skills 最简集（P1b Should） | 已交付 | `superade skill list|get|create|bind`、`/skills` 与 `/agents/{id}/skills`、run 注入（`internal/service/skills.go`） |
+| Skills 最简集（P1b Should） | 已交付 | `superade skill list|get|create|bind`、`/skills` 与 `/agents/{id}/skills`、run 注入（`internal/service/skills.go`）；绑定与已绑定技能的正文修订只由空间 owner/admin 真人操作（`skill.bind_manage`，MISON-46） |
 | MyGo 桌面开箱（内置 daemon / WebView 降级，P1b） | 已交付 | `make desktop`、`superade-desktop run|doctor`、`internal/desktop`、README 桌面小节 |
 
 真实构建输出（示例为打 tag 后的发布构建；本地裸构建会显示 commit 与 `-dirty`）：
@@ -116,7 +116,7 @@ superade run list|show|log             # log = 转录回放（--tail 只看最�
 superade run cancel|interrupt          # 服务端下发取消/打断（--reason 进审计；返回当前态，终态等 daemon 回执）
 superade review list|approve|reject    # reject 必须 --reason；评审门由服务端强制仅 user 可决策
 superade claim list|bind|dismiss       # 外部身份待认领队列（飞书/Gitee 来件挂起后绑到成员）
-superade skill list|get|create|bind    # 技能最简集：建技能、整组绑定 agent（run 注入正文）
+superade skill list|get|create|bind    # 技能最简集：建技能、整组绑定 agent（run 注入正文；bind 需管理员真人 token）
 superade daemon start                  # --harness auto|claude-code|qwen-code；agent token 走 SUPERADE_AGENT_TOKEN
 superade daemon gc --workdir <root>    # 回收 run 工作副本：缺省 dry-run 列清单，--apply 才删；--retention 24h
 superade doctor                        # 四查：server 可达、凭据有效、runtime 在线、本机 harness 枚举

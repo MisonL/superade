@@ -56,6 +56,32 @@ func TestSteerAllowed(t *testing.T) {
 	}
 }
 
+// TestSteerActorAllowed 钉住 MISON-46 的主体边界：运行中注入只放行"与本 run 相关"的
+// 来源，否则实现方可以往第二路评审者的在跑 run 里塞原样文本。
+func TestSteerActorAllowed(t *testing.T) {
+	cases := []struct {
+		name      string
+		actorType string
+		actorID   string
+		runAgent  string
+		want      bool
+	}{
+		{"人可对任何 run 注入", "user", "u1", "agent-1", true},
+		{"agent 可注入自己的 run", "agent", "agent-1", "agent-1", true},
+		{"agent 不得注入他人的 run", "agent", "agent-1", "agent-2", false},
+		{"agent 空 id 不匹配任何 run", "agent", "", "agent-1", false},
+		{"run 无归属 agent 时一律拒", "agent", "agent-1", "", false},
+		{"未登记的 actor 类型 fail closed", "system", "sys-1", "agent-1", false},
+		{"空 actor 类型 fail closed", "", "x", "agent-1", false},
+	}
+	for _, c := range cases {
+		if got := SteerActorAllowed(c.actorType, c.actorID, c.runAgent); got != c.want {
+			t.Errorf("%s: SteerActorAllowed(%q,%q,%q) = %v, want %v",
+				c.name, c.actorType, c.actorID, c.runAgent, got, c.want)
+		}
+	}
+}
+
 func TestCoalesceOutcome(t *testing.T) {
 	if CoalesceOutcome(true) != "coalesced" || CoalesceOutcome(false) != "queued" {
 		t.Fatal("coalesce mapping wrong")

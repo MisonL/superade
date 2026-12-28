@@ -10,6 +10,25 @@ import (
 	"time"
 )
 
+const countSkillBindings = `-- name: CountSkillBindings :one
+SELECT count(*) FROM agent_skill_binding
+WHERE workspace_id = $1 AND skill_id = $2
+`
+
+type CountSkillBindingsParams struct {
+	WorkspaceID string `json:"workspace_id"`
+	SkillID     string `json:"skill_id"`
+}
+
+// 已绑定技能的正文是各绑定 agent 每次 run 的提示词输入（MISON-46）：PATCH 前数一遍
+// 是否有人读它，决定是否走"仅真人创建者/管理员可改"的收紧。
+func (q *Queries) CountSkillBindings(ctx context.Context, arg CountSkillBindingsParams) (int64, error) {
+	row := q.db.QueryRow(ctx, countSkillBindings, arg.WorkspaceID, arg.SkillID)
+	var count int64
+	err := row.Scan(&count)
+	return count, err
+}
+
 const countSkillsByID = `-- name: CountSkillsByID :many
 SELECT id FROM skill
 WHERE workspace_id = $1 AND id = ANY($2::text[]) AND deleted_at IS NULL

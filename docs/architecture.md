@@ -204,6 +204,17 @@ crypto/中间件）、数据库迁移 DDL（migrations/）、run 状态机与验
   harness 的建 agent、项目 Verifier 重绑三处。这两个字段若复用普通 `update`（矩阵缺省放行
   agent/system），实现方就能把自己的 harness 改成与 Verifier 不同、或把 Verifier 重绑到自己
   可控的 agent，等于自己签发「异构第二路」结论。项目的改名/可见性等普通字段不受该收紧影响。
+- **评审者的输入面同样只由人配置**（MISON-46）：锁住「谁是 Verifier」还不够，还得锁住
+  「它读什么」——否则结论仍由 Verifier 本人提交、身份/异构/pending 核验全绿，判断的内容却是
+  实现方写的。三处收口：① 技能绑定按 `authz.VerbSkillBind`（`skill.bind_manage`：user-only +
+  workspace owner/admin），`PUT /api/v1/agents/{id}/skills` 是整组替换（含全解绑），旧口径吃
+  普通 `update` 时任何 agent 都能把 Verifier 的绑定换成自己写的技能；② 技能一旦有绑定，正文
+  PATCH 只放行真人创建者或 owner/admin（`bound_skill_creator_or_admin`）——只收绑定会留下
+  「管理员绑好后再改写」的同效路径；③ `live_note` 的注入方必须是与该 run 相关的一方
+  （`domain.SteerActorAllowed`：人不限、agent 只能注自己名下的 run，其余 fail closed），跨 agent
+  注入整条 403 并回滚，`trigger-preview` 同口径。放行的注入一律带来源：`run.steer` 文本头部
+  标 `来源 <type>:<id> · comment <id>`、回放 steer 节点标注入者、run 提示词的触发评论段标作者。
+  读面不受影响（绑定视图与技能正文成员仍可读，Web/诊断要用）。
 - **换绑即撤销**：人把 `project.verifier_agent_id` 换掉（或清空）后，旧 Verifier 名下的授权
   必须同步失效，否则撤销只是账面——三处都按项目**现行**配置复核：幂等重放只认
   「同 head + 同现行 Verifier」，不符则旧 pending 置 `stale` 并开新行重新计时；

@@ -115,13 +115,20 @@ func TestContainsCategory(t *testing.T) {
 // standard 自合并，ADR-019 决策 2 的异构第二路就此由实现方自己签发。
 func TestCatalogCoversNamedTrustRootFiles(t *testing.T) {
 	paths := []string{
-		"internal/service/config.go",        // 带 harness 建 agent / harness 更新的授权
-		"internal/service/workspace.go",     // project.verifier_agent_id 重绑授权
-		"internal/handler/preview.go",       // PATCH /agents/{id} 的 guard 挂载
-		"internal/handler/resources.go",     // 项目更新入参里的 verifier_agent_id
-		"internal/handler/routes.go",        // 路由表：新的无 guard 入口从这里进来
-		"internal/handler/daemonws.go",      // daemon 上报 harness 能力与下发口径
-		"internal/service/issue_context.go", // gate 来源标签的服务端专用收口
+		"internal/service/config.go",    // 带 harness 建 agent / harness 更新的授权
+		"internal/service/workspace.go", // project.verifier_agent_id 重绑授权
+		"internal/handler/preview.go",   // PATCH /agents/{id} 的 guard 挂载
+		"internal/handler/resources.go", // 项目更新入参里的 verifier_agent_id
+		"internal/handler/routes.go",    // 路由表：新的无 guard 入口从这里进来
+		"internal/handler/daemonws.go",  // daemon 上报 harness 能力与下发口径
+		"/service/issue_context.go",     // gate 来源标签的服务端专用收口
+		// MISON-46：第二路评审者的输入面（绑定写面与 steer 主体判定）。
+		"internal/service/skills.go",          // skill.bind_manage 判定 + 已绑定正文收紧
+		"internal/handler/register_skills.go", // PUT /agents/{id}/skills 的 guard 挂载
+		"internal/service/comment.go",         // live_note 注入的主体边界
+		"internal/service/preview.go",         // 预览与写路径的同口径镜像
+		"internal/domain/trigger.go",          // SteerActorAllowed 判定本身
+		"internal/service/daemonio_steer.go",  // 注入投递的归属与降级
 	}
 	for _, p := range paths {
 		class, cats := ClassGateFromPaths([]string{p})
@@ -134,10 +141,20 @@ func TestCatalogCoversNamedTrustRootFiles(t *testing.T) {
 	}
 }
 
-// 同一批路径的守门用例：源码里凡是引用 authz.VerbGate* 的非测试文件，都必须被目录
-// 认成 critical。以后新增信任根站点而没进目录，这条测试立刻变红，而不是静默落在
+// 同一批路径的守门用例：源码里凡是引用信任根符号（`authz.VerbGate*`、MISON-46 的
+// `authz.VerbSkillBind` 与 `domain.SteerActorAllowed`）的非测试文件，都必须被目录认成
+// critical。以后新增信任根站点而没进目录，这条测试立刻变红，而不是静默落在
 // 目录外——这是 P2-B 唯一能自我维持的修法（点名清单本身会被绕过）。
 func TestCatalogCoversTrustRoots(t *testing.T) {
+	trustRootMarkers := []string{"VerbGate", "VerbSkillBind", "SteerActorAllowed"}
+	refsTrustRoot := func(text string) bool {
+		for _, m := range trustRootMarkers {
+			if strings.Contains(text, m) {
+				return true
+			}
+		}
+		return false
+	}
 	root := filepath.Join("..", "..")
 	var checked, missed []string
 	err := filepath.WalkDir(filepath.Join(root, "internal"), func(path string, d fs.DirEntry, err error) error {
@@ -157,7 +174,7 @@ func TestCatalogCoversTrustRoots(t *testing.T) {
 		if rerr != nil {
 			return rerr
 		}
-		if !strings.Contains(string(blob), "VerbGate") {
+		if !refsTrustRoot(string(blob)) {
 			return nil
 		}
 		rel, perr := filepath.Rel(root, path)
@@ -176,7 +193,7 @@ func TestCatalogCoversTrustRoots(t *testing.T) {
 	}
 	// 至少要有几个真实站点，否则说明这段 grep 什么都没扫到（守卫本身失效）。
 	if len(checked) < 4 {
-		t.Fatalf("只扫到 %d 个 VerbGate 引用文件，守卫用例没起作用: %v", len(checked), checked)
+		t.Fatalf("只扫到 %d 个信任根引用文件，守卫用例没起作用: %v", len(checked), checked)
 	}
 	if len(missed) > 0 {
 		t.Fatalf("以下信任根文件未被 CriticalPathCatalog 认成 critical，需补进目录: %v", missed)
