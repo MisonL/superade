@@ -567,6 +567,11 @@ func (s *Service) RunDone(ctx context.Context, sub authz.Subject, in RunDoneInpu
 		return cur, nil
 	}
 	ev := in.Evidence
+	// 返修 F8：本场若有超限转录，收尾时核分块是否齐、正文与自报哈希是否一致，
+	// 缺口落成 chunk_incomplete 留痕（不阻断收尾，但必须查得到）。
+	if cerr := s.checkRunChunkIntegrity(ctx, wsID, in.RunID); cerr != nil {
+		s.logf("service: run %s 分块完整性核验未能执行: %v", in.RunID, cerr)
+	}
 	// MISON-37（联合验收发现的缺陷）：WS 的 run.done 是证据投递，不是核验来源自称。
 	// 原来缺省盖 VerifiedByDaemon 会让 ci_mode=ci 的 daemon done 永远撞上
 	// verifier 的 daemon_self_attested 拒绝（生产链路进不了 Review）。缺省留空即
@@ -616,6 +621,125 @@ func (s *Service) DaemonRunFailed(ctx context.Context, sub authz.Subject, in Run
 		To: domain.RunFailed, Reason: in.Reason, LeaseEpoch: &in.Epoch,
 		RuntimeID: derefStr(cur.RuntimeID), Retryable: in.Retryable,
 	})
+}
+
+// runEventChunkIncomplete 是分块留痕核验发现缺口时落的 server 事件 kind（返修 F8）。
+const runEventChunkIncomplete = "chunk_incomplete"
+
+// chunkIntegrityFinding 是一条缺口留痕：写清哪一场分块、缺哪几块、送到的正文与
+// 自报是否一致，让"这里被截了"不只依赖 daemon 自报，服务端也能自己算一遍。
+type chunkIntegrityFinding struct {
+	EventKind        string `json:"event_kind"`
+	FullSHA256       string `json:"full_sha256"`
+	Count            int    `json:"count"`
+	Received         int    `json:"received"`
+	MissingIndexes   []int  `json:"missing_indexes,omitempty"`
+	DuplicateIndexes []int  `json:"duplicate_indexes,omitempty"`
+	KeptBytes        int    `json:"kept_bytes"`
+	ActualKeptBytes  int    `json:"actual_kept_bytes"`
+	KeptSHA256       string `json:"kept_sha256"`
+	ActualKeptSHA256 string `json:"actual_kept_sha256"`
+	Reason           string `json:"reason"`
+}
+
+// checkRunChunkIntegrity 在 run 收尾时核验超限事件的分块：count 块是否齐、同一场的
+// 自报头是否互相一致、实际送到的正文拼起来是否等于声明的 kept_sha256。
+//
+// 逐块受理时只跑 ValidateChunk（形态合法），这挡不住"少送一块"或"自报的 kept_sha256
+// 与送到的内容不符"（MISON-41 返修 F8）。发现缺口只落留痕与日志、不改迁移结果——
+// run 该进 review 还进 review，但转录缺了哪一段必须查得到。
+func (s *Service) checkRunChunkIntegrity(ctx context.Context, wsID, runID string) error {
+	rows, err := s.q().ListRunEventChunkRows(ctx, runID)
+	if err != nil {
+		return newError(httpStatusInternal, "list_chunk_rows", err.Error())
+	}
+	if len(rows) == 0 {
+		return nil
+	}
+	type chunkGroup struct {
+		kind     string
+		meta     protocol.ChunkMeta
+		seen     map[int]int
+		text     []byte
+		headDiff bool
+	}
+	groups := map[string]*chunkGroup{}
+	for _, row := range rows {
+		meta, ok := protocol.ChunkMetaOf(row.Payload)
+		if !ok {
+			continue
+		}
+		kind := meta.Kind
+		if kind == "" {
+			kind = row.Kind
+		}
+		key := kind + "\x00" + meta.FullSHA256
+		g := groups[key]
+		if g == nil {
+			g = &chunkGroup{kind: kind, meta: meta, seen: map[int]int{}}
+			groups[key] = g
+		}
+		if g.meta.Count != meta.Count || g.meta.KeptBytes != meta.KeptBytes || g.meta.KeptSHA256 != meta.KeptSHA256 {
+			g.headDiff = true
+		}
+		g.seen[meta.Index]++
+		var envelope struct {
+			Text string `json:"text"`
+		}
+		if json.Unmarshal(row.Payload, &envelope) == nil {
+			g.text = append(g.text, envelope.Text...)
+		}
+	}
+	var findings []chunkIntegrityFinding
+	for _, g := range groups {
+		var missing, dup []int
+		for i := 0; i < g.meta.Count; i++ {
+			switch g.seen[i] {
+			case 0:
+				missing = append(missing, i)
+			case 1:
+			default:
+				dup = append(dup, i)
+			}
+		}
+		actual := protocol.ChunkSHAOf(g.text)
+		reason := ""
+		switch {
+		case len(missing) > 0:
+			reason = "missing_indexes"
+		case g.headDiff:
+			reason = "header_mismatch"
+		case len(dup) > 0:
+			reason = "duplicate_indexes"
+		case actual != g.meta.KeptSHA256:
+			reason = "kept_sha256_mismatch"
+		}
+		if reason == "" {
+			continue
+		}
+		findings = append(findings, chunkIntegrityFinding{
+			EventKind: g.kind, FullSHA256: g.meta.FullSHA256, Count: g.meta.Count,
+			Received: len(g.seen), MissingIndexes: missing, DuplicateIndexes: dup,
+			KeptBytes: g.meta.KeptBytes, ActualKeptBytes: len(g.text),
+			KeptSHA256: g.meta.KeptSHA256, ActualKeptSHA256: actual, Reason: reason,
+		})
+	}
+	if len(findings) == 0 {
+		return nil
+	}
+	for _, f := range findings {
+		s.logf("service: run %s 超限分块留痕不完整（%s）count=%d received=%d missing=%v kept=%d actual=%d",
+			runID, f.Reason, f.Count, f.Received, f.MissingIndexes, f.KeptBytes, f.ActualKeptBytes)
+	}
+	err = s.wsTx(ctx, wsID, func(tx pgx.Tx, q *sqlc.Queries) error {
+		for _, f := range findings {
+			if aerr := s.appendServerEventTx(ctx, q, runID, runEventChunkIncomplete, f); aerr != nil {
+				return aerr
+			}
+		}
+		return nil
+	})
+	return err
 }
 
 func optInt8(v int64) *int64 {

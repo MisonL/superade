@@ -381,8 +381,14 @@ func (c *Client) stopFromEnv(env protocol.Envelope) (*stopRequest, bool) {
 func extractRunID(env protocol.Envelope) string { return payloadRunID(env) }
 
 // ackStopWithoutHandle 给"没有本地句柄"的取消/打断回执：有近期收口记录就原样复述
-// 结论（重投不产生第二种说法），没有就如实报 no_record（执行体已不在，但取消意图
-// 可以随这个回执收口成终态，不必等租约过期兜底）。
+// 结论（重投不产生第二种说法）；没有记录就如实报 no_record——且**不能**报"收干净"。
+//
+// 为什么 no_record 必须是 tree_gone=false（Verifier 返修 F2）：daemon 自身没有任何启动期
+// 孤儿回收，而 harness 子进程是用 Setpgid 自成一组起的，daemon 被杀/重启时它们不会跟着
+// 死。新 daemon 对一场没见过的 run 什么都不知道，报 tree_gone=true 等于在审计脊柱上
+// 写一条"进程树已收干净"，而机器上那组进程可能还在跑。按未确认收干净上报（residual
+// 取 1 作下界），服务端落 last_error_code=cancel_residual_process，让"这次没确认到"
+// 在 run 行与回放里看得见。
 func (c *Client) ackStopWithoutHandle(env protocol.Envelope) {
 	req, ok := c.stopFromEnv(env)
 	if !ok {
@@ -393,7 +399,7 @@ func (c *Client) ackStopWithoutHandle(env protocol.Envelope) {
 	rec, seen := c.reaped[runID]
 	c.mu.Unlock()
 	escalation, treeGone, residual, epoch, requestID, source, reason :=
-		escalationNoRecord, true, 0, req.epoch, req.requestID, req.source, req.reason
+		escalationNoRecord, false, 1, req.epoch, req.requestID, req.source, req.reason
 	if seen {
 		escalation, treeGone, residual, epoch = rec.escalation, rec.treeGone, rec.residual, rec.epoch
 		if requestID == "" {
@@ -878,12 +884,19 @@ func (c *Client) runLoop(conn *wsConn, rh *runHandle) {
 		}
 		if chunks := protocol.SplitEventChunks(kind, raw, c.eventLimit()); len(chunks) > 0 {
 			c.log.Printf("daemon: run %s 事件超限已分段：%s", rh.runID, protocol.ChunkSummary(chunks[0].Meta))
-			for _, ch := range chunks {
-				payload, perr := ch.Payload()
-				if perr != nil {
-					c.log.Printf("daemon: run %s 分块编码失败（该块丢弃）: %v", rh.runID, perr)
-					continue
-				}
+			// 编码失败不"丢一块发其余"：EncodeEventChunks 会把留痕重算成实际送出的前缀
+			// （少送即标 truncated），这里只负责把没送出去这件事喊出来（返修 F8）。
+			payloads, encErr := protocol.EncodeEventChunks(chunks)
+			if encErr != nil {
+				c.log.Printf("daemon: run %s 超限事件有分块未能送出（已按截断留痕上报 %d/%d 块）: %v",
+					rh.runID, len(payloads), len(chunks), encErr)
+			}
+			if len(payloads) == 0 {
+				c.log.Printf("daemon: run %s 超限事件（%d 字节，full=%s）整条无法编码，已丢弃并在此留痕",
+					rh.runID, len(raw), protocol.ChunkSHAOf(raw))
+				return
+			}
+			for _, payload := range payloads {
 				c.emitEvent(ctx, rh, kind, payload, at)
 			}
 			return

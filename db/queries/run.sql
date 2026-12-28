@@ -216,3 +216,11 @@ ORDER BY updated_at;
 -- name: LatestRunEventByKind :one
 -- 取某类事件的最新一条（重连补投时回读原始控制意图的 request_id / source / reason）。
 SELECT * FROM run_event WHERE run_id = $1 AND kind = $2 ORDER BY seq DESC LIMIT 1;
+
+-- name: ListRunEventChunkRows :many
+-- 分块留痕完整性核验（MISON-41 返修 F8）：run 收尾时把带 chunk 头的事件读回来，核
+-- count 是否齐、送到的正文与自报 kept_sha256 是否一致。只取 jsonb 里确有 chunk 对象
+-- 的行，不把整条转录搬进内存。
+SELECT re.seq, re.kind, re.payload FROM run_event re
+WHERE re.run_id = $1 AND jsonb_typeof(re.payload -> 'chunk') = 'object'
+ORDER BY re.src, re.seq;

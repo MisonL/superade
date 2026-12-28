@@ -346,6 +346,10 @@ type Querier interface {
 	// 事件脊柱里挂在该 run 上的节点（迁移/阻塞/租约回收/围栏拒绝/人工旁路等），
 	// 供回放打标记。seq 升序即链序；(workspace_id, run_id, seq) 部分索引（0011）覆盖。
 	ListRunAuditEvents(ctx context.Context, arg ListRunAuditEventsParams) ([]Event, error)
+	// 分块留痕完整性核验（MISON-41 返修 F8）：run 收尾时把带 chunk 头的事件读回来，核
+	// count 是否齐、送到的正文与自报 kept_sha256 是否一致。只取 jsonb 里确有 chunk 对象
+	// 的行，不把整条转录搬进内存。
+	ListRunEventChunkRows(ctx context.Context, runID string) ([]ListRunEventChunkRowsRow, error)
 	// 带 workspace 过滤：run_event 本身不带 workspace_id，靠 join run 守住租户边界。
 	// daemon 与 server 各有一条 seq 链（见 0004），转录按落库时间合并。
 	ListRunEvents(ctx context.Context, arg ListRunEventsParams) ([]RunEvent, error)

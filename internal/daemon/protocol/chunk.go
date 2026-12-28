@@ -59,11 +59,20 @@ type ChunkMeta struct {
 }
 
 // ChunkEvent 是一条超限事件的落库形态：kind 保持原事件类型，正文进 Text。
+//
+// V 是封套形态版本（返修 F8）：判读必须同时认 `chunked` 与 `v`。只凭顶层
+// `chunked:true` 认定封套的话，将来某类 harness 的原始转录根对象带同名键就会被
+// 误判成分块封套、进而被服务端按 chunk_invalid 整条拒收——那是把别人的正文
+// 当成我们的信封。
 type ChunkEvent struct {
 	Chunked bool      `json:"chunked"`
+	V       int       `json:"v"`
 	Chunk   ChunkMeta `json:"chunk"`
 	Text    string    `json:"text"`
 }
+
+// ChunkEventVersion 是当前分块封套的形态版本。
+const ChunkEventVersion = 1
 
 // EventChunk 是分块结果的一条（meta + 正文）；Payload() 编成落库/上报用的 JSON。
 type EventChunk struct {
@@ -73,11 +82,71 @@ type EventChunk struct {
 
 // Payload 编码分块事件封套（与 shrinkToFit 的度量同一形态，不改字段）。
 func (e EventChunk) Payload() (json.RawMessage, error) {
-	raw, err := json.Marshal(ChunkEvent{Chunked: true, Chunk: e.Meta, Text: e.Text})
+	raw, err := json.Marshal(ChunkEvent{Chunked: true, V: ChunkEventVersion, Chunk: e.Meta, Text: e.Text})
 	if err != nil {
 		return nil, fmt.Errorf("protocol: encode chunk: %w", err)
 	}
 	return raw, nil
+}
+
+// EncodeEventChunks 把分块结果编成实际可发送的封套。
+//
+// 某块编码失败时不"丢掉这一块、其余照发"：那样其余块自报的 count/kept_bytes/
+// kept_sha256 就对不上真正送出去的内容，等于给落库内容作假证（返修 F8，
+// "绝不静默丢"在这种情况下恰恰静默了）。做法是只保留失败前的连续前缀，按前缀
+// 重算 count/kept_bytes/kept_sha256/truncated 再编一次，并把错误通过第二个返回值
+// 告知调用方"有块没送出去"。
+func EncodeEventChunks(chunks []EventChunk) ([]json.RawMessage, error) {
+	var dropped error
+	n := len(chunks)
+	for n > 0 {
+		kept := retraceChunks(chunks, n)
+		out := make([]json.RawMessage, 0, n)
+		for _, ch := range kept {
+			raw, err := ch.Payload()
+			if err != nil {
+				if dropped == nil {
+					dropped = err
+				}
+				n = len(out) // 丢掉这一块及其后，重算留痕后重试
+				out = nil
+				break
+			}
+			out = append(out, raw)
+		}
+		if out != nil {
+			return out, dropped
+		}
+	}
+	return nil, dropped
+}
+
+// retraceChunks 取前 n 块并按实际保留内容重算留痕头。
+func retraceChunks(chunks []EventChunk, n int) []EventChunk {
+	if n > len(chunks) {
+		n = len(chunks)
+	}
+	if n <= 0 {
+		return nil
+	}
+	var kept []byte
+	for _, ch := range chunks[:n] {
+		kept = append(kept, ch.Text...)
+	}
+	total, full, kind := chunks[0].Meta.TotalBytes, chunks[0].Meta.FullSHA256, chunks[0].Meta.Kind
+	keptSum := chunkHash(kept)
+	out := make([]EventChunk, 0, n)
+	for i := 0; i < n; i++ {
+		out = append(out, EventChunk{Text: chunks[i].Text, Meta: ChunkMeta{
+			Index: i, Count: n, Kind: kind,
+			TotalBytes: total, KeptBytes: len(kept),
+			FullSHA256: full, KeptSHA256: keptSum,
+			// 内容真的少了一段才算截断；丢的是空块时 kept == total，
+			// 此时标 truncated 反而与"标了截断却全文同哈希"的校验相冲。
+			Truncated: len(kept) != total,
+		}})
+	}
+	return out
 }
 
 // SplitEventChunks 切分超限事件。返回 nil 表示不需要分块（原样上报即可）。
@@ -101,7 +170,8 @@ func SplitEventChunks(kind string, raw []byte, limit int) []EventChunk {
 	out := make([]EventChunk, 0, len(pieces))
 	var kept []byte
 	for i, p := range pieces {
-		// 度量用的封套按"最坏取值"填：truncated=false 比 true 长一个字节、
+		// 度量用的封套与 Payload() 同形态（含 v 位），并按"最坏取值"填：
+		// truncated=false 比 true 长一个字节、
 		// kept_bytes 用 total_bytes（位数只多不少），于是收敛后的正文在定稿
 		// meta 下也不会越界。
 		provisional := ChunkMeta{
@@ -138,7 +208,7 @@ func SplitEventChunks(kind string, raw []byte, limit int) []EventChunk {
 
 // chunkLen 返回该块封套编码后的字节数（与 daemon 实际上报的 json.Marshal 同形态）。
 func chunkLen(m ChunkMeta, text []byte) (int, error) {
-	raw, err := json.Marshal(ChunkEvent{Chunked: true, Chunk: m, Text: string(text)})
+	raw, err := json.Marshal(ChunkEvent{Chunked: true, V: ChunkEventVersion, Chunk: m, Text: string(text)})
 	if err != nil {
 		return 0, err
 	}
@@ -168,10 +238,12 @@ func ChunkMetaOf(raw []byte) (ChunkMeta, bool) {
 	}
 	var probe struct {
 		Chunked bool      `json:"chunked"`
+		V       int       `json:"v"`
 		Chunk   ChunkMeta `json:"chunk"`
 	}
 	dec := json.NewDecoder(bytes.NewReader(raw))
-	if err := dec.Decode(&probe); err != nil || !probe.Chunked {
+	// 认封套要同时认 chunked 与形态版本（返修 F8）：只有 chunked 键不算分块事件。
+	if err := dec.Decode(&probe); err != nil || !probe.Chunked || probe.V != ChunkEventVersion {
 		return ChunkMeta{}, false
 	}
 	return probe.Chunk, true
@@ -244,6 +316,10 @@ func chunkHash(b []byte) string {
 	sum := sha256.Sum256(b)
 	return chunkHashPrefix + hex.EncodeToString(sum[:])
 }
+
+// ChunkSHAOf 暴露与封套哈希字段同形态的摘要（daemon 日志里"整条没送出去"也要留
+// 一个可核对的指纹，而不是只报字节数）。
+func ChunkSHAOf(b []byte) string { return chunkHash(b) }
 
 // splitRunes 按 rune 边界切成 ≤n 字节的片段。断裂的多字节字符会被 JSON 编解码
 // 替换成 U+FFFD，拼接就不等于原文，所以只在完整字符边界下刀。

@@ -489,8 +489,11 @@ func (s *Service) applyRunTransition(
 	}
 
 	// 2) 占用态的 daemon 进度写必须过租约 fencing。
-	// CollabDriven 表示这是协作事件（如 inquire 让 run 进 blocked）而非 daemon 上报进度：
-	// 它不主张"我还在跑"，因此不要求 epoch，但只允许该 run 自己的 agent 或人类发起。
+	// CollabDriven 表示这是协作/控制面事件（如 inquire 让 run 进 blocked、服务端下达
+	// cancel/interrupt）而非 daemon 上报进度：它不主张"我还在跑"，所以跳过 epoch 围栏，
+	// 也就**不会顺带核归属**——谁有权发起由调用方自己收口（取消/打断的占用态由
+	// runcontrol.go 的 not_your_run 门核"agent 只能动自家名下的 run"，comment/move 路径
+	// 由各自的 issue 写权限检查兜住）。改这里的调用方要先确认这条。
 	if (domain.NeedsLease(from) || from == domain.RunCancelling) &&
 		sub.ActorType == string(domain.ActorAgent) && !in.CollabDriven {
 		if to == domain.RunCancelled {

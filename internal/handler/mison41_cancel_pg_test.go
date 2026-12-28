@@ -15,6 +15,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -22,6 +23,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/gorilla/websocket"
 
 	"github.com/superade/superade/internal/daemon"
 	"github.com/superade/superade/internal/daemon/protocol"
@@ -383,14 +386,16 @@ func TestMison41OfflineCancelRedeliveredOnReconnect(t *testing.T) {
 	f.mustStatus(r, http.StatusCreated)
 	runID := r.Data["id"].(string)
 
-	// 先让 run 被"某个此刻并不在线的 runtime"认领（模拟认领后掉线）。
+	// 先让 run 被"此刻并不在线的 runtime"认领（模拟认领后掉线）。重连的用例必须仍是
+	// 同一个 runtime 名连回来：补投只发给租约上记着的持有者（返修 F5），换个名字连
+	// 上就属于"非持有者替它签收"，那是另一条用例（见非持有者用例）。
 	ctx := context.Background()
 	if _, err := f.q.UpsertRuntime(ctx, sqlc.UpsertRuntimeParams{
-		ID: "rt-offline", WorkspaceID: wsID, Name: "rt-offline", Capabilities: []byte(`{"slots":1}`),
+		ID: "rt-late", WorkspaceID: wsID, Name: "rt-late", Capabilities: []byte(`{"slots":1}`),
 	}); err != nil {
 		t.Fatalf("seed runtime: %v", err)
 	}
-	r = f.call("POST", "/api/v1/runs/"+runID+"/claim", user, wsID, map[string]any{"runtime_id": "rt-offline"})
+	r = f.call("POST", "/api/v1/runs/"+runID+"/claim", user, wsID, map[string]any{"runtime_id": "rt-late"})
 	f.mustStatus(r, http.StatusOK)
 
 	// daemon 不在线时取消：意图落库（cancelling），不外发。
@@ -431,9 +436,13 @@ func TestMison41OfflineCancelRedeliveredOnReconnect(t *testing.T) {
 	if !saw {
 		t.Fatal("补投路径也应落 cancel_acked 留痕")
 	}
-	// 这个 daemon 从没跟过该 run：如实报 no_record（而不是假装收过进程）。
-	if ack.Escalation != "no_record" || ack.Source != "user" || !ack.TreeGone || ack.RequestID == "" {
-		t.Fatalf("补投回执字段不符: %+v", ack)
+	// 这个 daemon 从没跟过该 run：如实报 no_record，且**不能**说"已收干净"——
+	// daemon 没有启动期孤儿回收，Setpgid 起的 harness 不会随 daemon 死（返修 F2）。
+	if ack.Escalation != "no_record" || ack.Source != "user" || ack.TreeGone || ack.RequestID == "" {
+		t.Fatalf("补投回执字段不符（no_record 不能报 tree_gone=true）: %+v", ack)
+	}
+	if run.LastErrorCode == nil || *run.LastErrorCode != "cancel_residual_process" {
+		t.Fatalf("no_record 未确认收干净应在行内留 cancel_residual_process，实际 %v", run.LastErrorCode)
 	}
 }
 
@@ -640,11 +649,22 @@ func TestMison41InterruptRunningHarnessE2E(t *testing.T) {
 	if ack.SessionRef == "" || ack.RequestID == "" {
 		t.Fatalf("打断 ack 应带回会话引用与 request_id（续跑与配平用）: %+v", ack)
 	}
-	// 打断后不再持有运行权：租约释放（否则一个挂起的 run 还占着 runtime）。
-	if lease, err := f.q.GetLease(context.Background(), runID); err == nil {
-		if lease.ExpiresAt.After(time.Now()) {
-			t.Fatalf("打断 ack 后租约应释放: expires_at=%s", lease.ExpiresAt)
-		}
+	// 返修 F4：打断 ack 不再释放租约——interrupted 仍是占用态，续跑（→working）与
+	// 取消（→cancelling）都要持有者带同一代次 epoch 走，围栏要求租约未过期；
+	// ack 就释放等于把两条边只对发起者以外的人挡死。
+	lease, lerr := f.q.GetLease(context.Background(), runID)
+	if lerr != nil {
+		t.Fatalf("get lease: %v", lerr)
+	}
+	if !lease.ExpiresAt.After(time.Now()) {
+		t.Fatalf("打断 ack 后租约应仍是活的（同代次可续跑）: expires_at=%s", lease.ExpiresAt)
+	}
+	// 持有者（该 run 名下的 agent）在同代次上能把 interrupted 推回 working。
+	r = f.call("POST", "/api/v1/runs/"+runID+"/transitions", agentTok, wsID,
+		map[string]any{"to": "working", "lease_epoch": lease.Epoch})
+	f.mustStatus(r, http.StatusOK)
+	if st, _ := r.Data["state"].(string); st != "working" {
+		t.Fatalf("打断后应可续跑回 working，实际 %q", st)
 	}
 
 	// 挂起的 run 随后被取消收口：daemon 还记得这场 run 是它按 SIGINT 收掉的，
@@ -708,4 +728,294 @@ func keysOf(m map[string]string) []string {
 		out = append(out, k)
 	}
 	return out
+}
+
+// ---------------------------------------------------------- 原始 WS 客户端（协议面）
+
+// dialRawDaemon 绕过 daemon.Client 直接连 daemon WS 端点并走完 hello：
+// 为的是看清"服务端在 welcome / attach 应答里到底带回什么"（返修 F3 是协议面的缺陷，
+// 用真客户端反而看不出——daemon 收不到 control 时只会安静地继续跑）。
+func dialRawDaemon(t *testing.T, f *fixture, wsURL, token, wsID, runtimeName string) *websocket.Conn {
+	t.Helper()
+	hdr := http.Header{}
+	hdr.Set("Authorization", "Bearer "+token)
+	hdr.Set("X-Workspace-ID", wsID)
+	d := websocket.Dialer{HandshakeTimeout: 10 * time.Second}
+	ws, resp, err := d.DialContext(context.Background(), wsURL, hdr)
+	if err != nil {
+		t.Fatalf("dial daemon ws: %v", err)
+	}
+	if resp == nil || resp.StatusCode != http.StatusSwitchingProtocols {
+		t.Fatalf("ws 握手应返回 101，实际 %+v", resp)
+	}
+	t.Cleanup(func() { _ = ws.Close() })
+	env, err := protocol.NewEnvelope(protocol.TypeHello, "raw-hello-1", 1, protocol.HelloPayload{
+		ProtocolVersion: protocol.Version, RuntimeName: runtimeName, Slots: 1,
+	})
+	if err != nil {
+		t.Fatalf("hello envelope: %v", err)
+	}
+	if err := ws.WriteJSON(env); err != nil {
+		t.Fatalf("send hello: %v", err)
+	}
+	return ws
+}
+
+// readRawFrame 带截止地读一条下行帧（超时即 fail，不留悬着的读协程）。
+func readRawFrame(t *testing.T, ws *websocket.Conn, within time.Duration, why string) protocol.Envelope {
+	t.Helper()
+	_ = ws.SetReadDeadline(time.Now().Add(within))
+	var env protocol.Envelope
+	if err := ws.ReadJSON(&env); err != nil {
+		t.Fatalf("读下行帧（%s）: %v", why, err)
+	}
+	return env
+}
+
+// collectRawFrames 在窗口内收下行帧类型（读超时是正常收尾，不是失败）。
+func collectRawFrames(t *testing.T, ws *websocket.Conn, window time.Duration) []string {
+	t.Helper()
+	var seen []string
+	deadline := time.Now().Add(window)
+	for time.Now().Before(deadline) {
+		_ = ws.SetReadDeadline(deadline)
+		var env protocol.Envelope
+		if err := ws.ReadJSON(&env); err != nil {
+			var ne net.Error
+			if errors.As(err, &ne) && ne.Timeout() {
+				break
+			}
+			// 对端关掉/协议错误也按"窗口内没再收到东西"处理，交由断言判定。
+			break
+		}
+		seen = append(seen, env.Type)
+	}
+	return seen
+}
+
+// intentRequestID 取该 run 最近的取消意图 request_id（补投与 attach 必须沿用同一个，
+// 否则 daemon 的回执配不上对，重投会被当成新意图）。
+func intentRequestID(t *testing.T, f *fixture, wsID, runID, kind string) string {
+	t.Helper()
+	evs, err := f.q.ListRunEvents(context.Background(), sqlc.ListRunEventsParams{
+		WorkspaceID: wsID, RunID: runID, Limit: 200, Offset: 0,
+	})
+	if err != nil {
+		t.Fatalf("list run events: %v", err)
+	}
+	id := ""
+	for _, e := range evs {
+		if e.Kind != kind {
+			continue
+		}
+		var p struct {
+			RequestID string `json:"request_id"`
+		}
+		_ = json.Unmarshal(e.Payload, &p)
+		if p.RequestID != "" {
+			id = p.RequestID
+		}
+	}
+	if id == "" {
+		t.Fatalf("没找到 %s 意图事件", kind)
+	}
+	return id
+}
+
+// TestMison41AttachAnswerCarriesPendingControl 验返修 F3：cancelling 的 run 被 daemon
+// 重新 attach 时，待生效的取消意图必须随 attach 应答带回（原 daemon.Client 只读
+// data.control，服务端此前从没填过这个字段，于是重连的 daemon 只能把 run 跑到自然结束）。
+func TestMison41AttachAnswerCarriesPendingControl(t *testing.T) {
+	f := newFixture(t)
+	user, _, wsID := f.bootstrap("owner@corp.cn", "attach-control")
+	agentID := f.seedAgent(wsID, "Ada")
+	agentTok := agentToken(t, f, user, wsID, agentID)
+
+	r := f.call("POST", "/api/v1/issues", user, wsID, map[string]any{
+		"title": "重连 attach 带回取消意图", "ci_mode": "none",
+	})
+	f.mustStatus(r, http.StatusCreated)
+	issID := r.Data["id"].(string)
+	r = f.call("POST", "/api/v1/runs", user, wsID, map[string]any{"issue_id": issID, "agent_id": agentID})
+	f.mustStatus(r, http.StatusCreated)
+	runID := r.Data["id"].(string)
+
+	ctx := context.Background()
+	if _, err := f.q.UpsertRuntime(ctx, sqlc.UpsertRuntimeParams{
+		ID: "rt-holder", WorkspaceID: wsID, Name: "rt-holder", Capabilities: []byte(`{"slots":1}`),
+	}); err != nil {
+		t.Fatalf("seed runtime: %v", err)
+	}
+	r = f.call("POST", "/api/v1/runs/"+runID+"/claim", user, wsID, map[string]any{"runtime_id": "rt-holder"})
+	f.mustStatus(r, http.StatusOK)
+	lease, err := f.q.GetLease(ctx, runID)
+	if err != nil {
+		t.Fatalf("get lease: %v", err)
+	}
+
+	r = f.call("POST", "/api/v1/runs/"+runID+"/cancel", user, wsID, map[string]any{"reason": "重连后该收掉"})
+	f.mustStatus(r, http.StatusOK)
+	wantReq := intentRequestID(t, f, wsID, runID, "cancel_requested")
+
+	wsURL := "ws" + strings.TrimPrefix(f.srv.URL, "http") + "/api/v1/daemon/ws"
+	ws := dialRawDaemon(t, f, wsURL, agentTok, wsID, "rt-holder")
+	welcome := readRawFrame(t, ws, 10*time.Second, "等 welcome")
+	if welcome.Type != protocol.TypeWelcome {
+		t.Fatalf("首条下行应是 welcome，实际 %s", welcome.Type)
+	}
+	// 持有者连上：补投的 run.cancel 帧也应在同一条连接上出现（同一 request_id）。
+	redelivered := readRawFrame(t, ws, 10*time.Second, "等补投 run.cancel")
+	if redelivered.Type != protocol.TypeRunCancel {
+		t.Fatalf("持有者连上后应补投 run.cancel，实际 %s", redelivered.Type)
+	}
+	var cf struct {
+		RunID      string `json:"run_id"`
+		RequestID  string `json:"request_id"`
+		LeaseEpoch int64  `json:"lease_epoch"`
+	}
+	if err := json.Unmarshal(redelivered.Payload, &cf); err != nil {
+		t.Fatalf("decode run.cancel: %v", err)
+	}
+	if cf.RunID != runID || cf.RequestID != wantReq || cf.LeaseEpoch != lease.Epoch {
+		t.Fatalf("补投帧与意图不符: %+v（期望 request_id=%s epoch=%d）", cf, wantReq, lease.Epoch)
+	}
+
+	// 再走一次 attach：应答里必须同样带回该意图（daemon 侧靠它决定收进程）。
+	attachEnv, err := protocol.NewEnvelope(protocol.TypeRunAttach, "raw-attach-1", 2,
+		protocol.RunAttachMsg{RunID: runID, LeaseEpoch: lease.Epoch})
+	if err != nil {
+		t.Fatalf("attach envelope: %v", err)
+	}
+	if err := ws.WriteJSON(attachEnv); err != nil {
+		t.Fatalf("send attach: %v", err)
+	}
+	var attached protocol.RunAttachedData
+	for {
+		env := readRawFrame(t, ws, 10*time.Second, "等 attach 应答")
+		if env.Type != protocol.TypeAck {
+			continue
+		}
+		var ack protocol.AckPayload
+		if err := json.Unmarshal(env.Payload, &ack); err != nil {
+			t.Fatalf("decode ack: %v", err)
+		}
+		if ack.Ref != "raw-attach-1" {
+			continue
+		}
+		if err := json.Unmarshal(ack.Data, &attached); err != nil {
+			t.Fatalf("decode attached data: %v (%s)", err, ack.Data)
+		}
+		break
+	}
+	if attached.RunState != "cancelling" {
+		t.Fatalf("attach 应答的 run_state 应是 cancelling，实际 %q", attached.RunState)
+	}
+	if attached.Control == nil {
+		t.Fatalf("attach 应答必须带回待生效的控制意图: %+v", attached)
+	}
+	if attached.Control.Type != "cancel" || attached.Control.RequestID != wantReq ||
+		attached.Control.LeaseEpoch != lease.Epoch || attached.Control.Source != "user" {
+		t.Fatalf("control 内容与意图不一致: %+v（期望 request_id=%s epoch=%d）",
+			attached.Control, wantReq, lease.Epoch)
+	}
+}
+
+// TestMison41NonHolderRuntimeGetsNoControl 验返修 F5：补投只发给租约上记着的 runtime。
+// 同一 agent 换过机/改过 runtime 名时，让非持有者连上就替它回 no_record，
+// 等于把远端还在跑的 run 收成终态。
+func TestMison41NonHolderRuntimeGetsNoControl(t *testing.T) {
+	f := newFixture(t)
+	user, _, wsID := f.bootstrap("owner@corp.cn", "non-holder")
+	agentID := f.seedAgent(wsID, "Ada")
+	agentTok := agentToken(t, f, user, wsID, agentID)
+
+	r := f.call("POST", "/api/v1/issues", user, wsID, map[string]any{
+		"title": "非持有者不该签收取消", "ci_mode": "none",
+	})
+	f.mustStatus(r, http.StatusCreated)
+	issID := r.Data["id"].(string)
+	r = f.call("POST", "/api/v1/runs", user, wsID, map[string]any{"issue_id": issID, "agent_id": agentID})
+	f.mustStatus(r, http.StatusCreated)
+	runID := r.Data["id"].(string)
+
+	if _, err := f.q.UpsertRuntime(context.Background(), sqlc.UpsertRuntimeParams{
+		ID: "rt-holder2", WorkspaceID: wsID, Name: "rt-holder2", Capabilities: []byte(`{"slots":1}`),
+	}); err != nil {
+		t.Fatalf("seed runtime: %v", err)
+	}
+	r = f.call("POST", "/api/v1/runs/"+runID+"/claim", user, wsID, map[string]any{"runtime_id": "rt-holder2"})
+	f.mustStatus(r, http.StatusOK)
+	r = f.call("POST", "/api/v1/runs/"+runID+"/cancel", user, wsID, map[string]any{"reason": "只该发给持有者"})
+	f.mustStatus(r, http.StatusOK)
+
+	wsURL := "ws" + strings.TrimPrefix(f.srv.URL, "http") + "/api/v1/daemon/ws"
+	ws := dialRawDaemon(t, f, wsURL, agentTok, wsID, "rt-imposter")
+	if got := readRawFrame(t, ws, 10*time.Second, "等 welcome"); got.Type != protocol.TypeWelcome {
+		t.Fatalf("首条下行应是 welcome，实际 %s", got.Type)
+	}
+	seen := collectRawFrames(t, ws, 2500*time.Millisecond)
+	for _, typ := range seen {
+		if typ == protocol.TypeRunCancel || typ == protocol.TypeRunInterrupt {
+			t.Fatalf("非持有者 runtime 收到了控制帧 %s（应只发给租约持有者 rt-holder2）：下行序列 %v", typ, seen)
+		}
+	}
+	if run, err := f.q.GetRun(context.Background(), sqlcGetRunParams(wsID, runID)); err == nil && run.State != "cancelling" {
+		t.Fatalf("run 应仍停在 cancelling 等持有者签收，实际 %s", run.State)
+	}
+}
+
+// TestMison41CrossAgentCancelForbidden 验返修 F1：占用态的取消/打断会真去收进程树，
+// CollabDriven 绕开 epoch 围栏之后，归属判定必须补回来——别的 agent 无权终止。
+func TestMison41CrossAgentCancelForbidden(t *testing.T) {
+	f := newFixture(t)
+	user, _, wsID := f.bootstrap("owner@corp.cn", "cross-agent")
+	ownerID := f.seedAgent(wsID, "Ada")
+	ownerTok := agentToken(t, f, user, wsID, ownerID)
+	otherID := f.seedAgent(wsID, "Bob")
+	otherTok := agentToken(t, f, user, wsID, otherID)
+
+	r := f.call("POST", "/api/v1/issues", user, wsID, map[string]any{
+		"title": "别的 agent 想终止我的 run", "ci_mode": "none",
+	})
+	f.mustStatus(r, http.StatusCreated)
+	issID := r.Data["id"].(string)
+	r = f.call("POST", "/api/v1/runs", user, wsID, map[string]any{"issue_id": issID, "agent_id": ownerID})
+	f.mustStatus(r, http.StatusCreated)
+	runID := r.Data["id"].(string)
+
+	if _, err := f.q.UpsertRuntime(context.Background(), sqlc.UpsertRuntimeParams{
+		ID: "rt-owner", WorkspaceID: wsID, Name: "rt-owner", Capabilities: []byte(`{"slots":1}`),
+	}); err != nil {
+		t.Fatalf("seed runtime: %v", err)
+	}
+	r = f.call("POST", "/api/v1/runs/"+runID+"/claim", user, wsID, map[string]any{"runtime_id": "rt-owner"})
+	f.mustStatus(r, http.StatusOK)
+
+	// 同 scope 的另一个 agent：占用态（claimed）下取消/打断都要 403。
+	r = f.call("POST", "/api/v1/runs/"+runID+"/cancel", otherTok, wsID, map[string]any{"reason": "越权取消"})
+	if r.Status != http.StatusForbidden {
+		t.Fatalf("跨 agent 取消应 403，实际 %d（err=%+v）", r.Status, r.Err)
+	}
+	if r.Err == nil || r.Err.Code != "not_your_run" {
+		t.Fatalf("越权取消的错误码应是 not_your_run，实际 %+v", r.Err)
+	}
+	r = f.call("POST", "/api/v1/runs/"+runID+"/interrupt", otherTok, wsID, map[string]any{"reason": "越权打断"})
+	if r.Status != http.StatusForbidden {
+		t.Fatalf("跨 agent 打断应 403，实际 %d（err=%+v）", r.Status, r.Err)
+	}
+	run, err := f.q.GetRun(context.Background(), sqlcGetRunParams(wsID, runID))
+	if err != nil {
+		t.Fatalf("get run: %v", err)
+	}
+	if run.State != "claimed" {
+		t.Fatalf("越权取消不该改状态，实际 %s", run.State)
+	}
+	// 持有者自己仍可取消（围栏没有把正路一起关掉）。
+	r = f.call("POST", "/api/v1/runs/"+runID+"/cancel", ownerTok, wsID, map[string]any{"reason": "自己收"})
+	if r.Status != http.StatusOK {
+		t.Fatalf("持有者 agent 取消自己的 run 应 200，实际 %d（err=%+v）", r.Status, r.Err)
+	}
+	if st, _ := r.Data["state"].(string); st != "cancelling" {
+		t.Fatalf("持有者取消应落 cancelling，实际 %q", st)
+	}
 }

@@ -565,9 +565,24 @@ func (h *Handler) dispatchDaemonMsg(ctx context.Context, c *daemonConn, env prot
 			h.dataPlaneErr(ctx, c, env, err)
 			return
 		}
-		h.ack(c, env.ID, protocol.RunAttachedData{
-			RunState: res.RunState, StoredMaxSeq: res.StoredMaxSeq, LeaseExpiresAt: res.LeaseExpiresAt,
-		})
+		attached := protocol.RunAttachedData{
+			RunState: res.RunState, StoredMaxSeq: res.StoredMaxSeq,
+			LeaseExpiresAt: res.LeaseExpiresAt, LeaseEpoch: res.LeaseEpoch,
+		}
+		// 待生效的控制意图随 attach 应答带回（MISON-41 返修 F3：这段映射此前缺失，
+		// 于是 service 侧算好的 Control 永远到不了 daemon，重连的 daemon 只能把这一场
+		// 跑到自然结束）。Kind 缺省按 cancel——terminal 分支的意图就是"把进程收掉"。
+		if res.Control != nil {
+			kind := res.ControlKind
+			if kind == "" {
+				kind = "cancel"
+			}
+			attached.Control = &protocol.PendingControl{
+				Type: kind, RequestID: res.Control.RequestID, Source: res.Control.Source,
+				Reason: res.Control.Reason, LeaseEpoch: res.Control.Epoch,
+			}
+		}
+		h.ack(c, env.ID, attached)
 
 	case protocol.TypeHeartbeat:
 		p, err := protocol.DecodePayload[protocol.HeartbeatMsg](env)

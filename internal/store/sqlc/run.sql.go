@@ -616,6 +616,41 @@ func (q *Queries) ListOfferableRuns(ctx context.Context, arg ListOfferableRunsPa
 	return items, nil
 }
 
+const listRunEventChunkRows = `-- name: ListRunEventChunkRows :many
+SELECT re.seq, re.kind, re.payload FROM run_event re
+WHERE re.run_id = $1 AND jsonb_typeof(re.payload -> 'chunk') = 'object'
+ORDER BY re.src, re.seq
+`
+
+type ListRunEventChunkRowsRow struct {
+	Seq     int64  `json:"seq"`
+	Kind    string `json:"kind"`
+	Payload []byte `json:"payload"`
+}
+
+// 分块留痕完整性核验（MISON-41 返修 F8）：run 收尾时把带 chunk 头的事件读回来，核
+// count 是否齐、送到的正文与自报 kept_sha256 是否一致。只取 jsonb 里确有 chunk 对象
+// 的行，不把整条转录搬进内存。
+func (q *Queries) ListRunEventChunkRows(ctx context.Context, runID string) ([]ListRunEventChunkRowsRow, error) {
+	rows, err := q.db.Query(ctx, listRunEventChunkRows, runID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListRunEventChunkRowsRow{}
+	for rows.Next() {
+		var i ListRunEventChunkRowsRow
+		if err := rows.Scan(&i.Seq, &i.Kind, &i.Payload); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listRunEvents = `-- name: ListRunEvents :many
 SELECT re.run_id, re.seq, re.kind, re.payload, re.created_at, re.src FROM run_event re
 JOIN run r ON r.id = re.run_id
