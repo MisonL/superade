@@ -60,7 +60,7 @@ func (q *Queries) ListRunAuditEvents(ctx context.Context, arg ListRunAuditEvents
 
 const listRunEventsForReplay = `-- name: ListRunEventsForReplay :many
 
-SELECT re.run_id, re.seq, re.kind, re.payload, re.created_at, re.src FROM run_event re
+SELECT re.run_id, re.seq, re.kind, re.payload, re.created_at, re.src, re.attempt FROM run_event re
 JOIN run r ON r.id = re.run_id
 WHERE r.workspace_id = $1 AND re.run_id = $2
 ORDER BY re.src, re.seq
@@ -94,6 +94,7 @@ func (q *Queries) ListRunEventsForReplay(ctx context.Context, arg ListRunEventsF
 			&i.Payload,
 			&i.CreatedAt,
 			&i.Src,
+			&i.Attempt,
 		); err != nil {
 			return nil, err
 		}

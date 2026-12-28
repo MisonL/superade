@@ -457,6 +457,7 @@ type ReviewDecision struct {
 	DecidedAt   time.Time `json:"decided_at"`
 	CiRef       *string   `json:"ci_ref"`
 	CreatedAt   time.Time `json:"created_at"`
+	Attempt     int32     `json:"attempt"`
 }
 
 type Run struct {
@@ -515,6 +516,7 @@ type RunEvent struct {
 	Payload   []byte    `json:"payload"`
 	CreatedAt time.Time `json:"created_at"`
 	Src       string    `json:"src"`
+	Attempt   int32     `json:"attempt"`
 }
 
 type RunUsage struct {

@@ -618,6 +618,9 @@ func (s *Service) mergePRTx(ctx context.Context, tx pgx.Tx, q *sqlc.Queries, wsI
 		if _, err := q.CreateReviewDecision(ctx, sqlc.CreateReviewDecisionParams{
 			ID: ids.New(), WorkspaceID: wsID, RunID: run.ID, ReviewerID: sub.ActorID,
 			Decision: "approve", Reason: reason, HeadSha: pr.HeadSha, CiRef: optStr(evidenceCIRef(run)),
+			// MISON-49：服务时钟 + 被批准的当前轮次（merged 边不动 attempt）。
+			DecidedAt: s.now().UTC().Truncate(time.Microsecond),
+			Attempt:   run.Attempt,
 		}); err != nil {
 			return sqlc.PrRef{}, sqlc.Run{}, newError(httpStatusInternal, "review_decision", err.Error())
 		}

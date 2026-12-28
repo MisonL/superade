@@ -429,6 +429,26 @@
 
 ### Fixed
 
+- **回放 attempt 归属与评审等待不再跨时钟源比较**（MISON-49，M3.1 跟进）：
+  `TestReplayReworkAttemptTwoFailureLocate` / `TestMison19M2ExitJointE2E` 的间歇（本机
+  稳定）红不是负载，而是同一条比较链混了三个时钟：事件脊柱 ts 用 app 侧 `time.Now()`、
+  `run_event.created_at` 与 `review_decision.decided_at` 用库侧 `DEFAULT now()`、
+  `run.review_requested_at` 用服务注入时钟。app 与库不同机（容器/VM 部署，本地实测
+  Docker VM 钟超前宿主约 170ms）时偏差一翻转：打回决策落进下一轮
+  （`a1.FailureReasonCode=review_rejected`）、新一轮转录落回上一轮（`a0=4 a1=0`）、
+  评审等待算出负时长被"只取可信段"静默丢样（lead/wait 3/2）。修法是写侧定号：
+  - 迁移 0022（expand-only）：`run_event` 与 `review_decision` 各加 `attempt` 列，
+    写入事务在已持 run 行的调用方就地盖当时轮次（daemon 上报、usage、pr.created、
+    live_note、取消/打断等服务注入路径全覆盖）；`CreateReviewDecision` 的
+    `decided_at` 改显式取 `s.now()`，与 `review_requested_at` 同钟源。
+  - `RunReplay` 的转录、评审决策与返工上下文节点归属改读定号列，时间边界推断只留给
+    审计脊柱与上下文问答节点；存量行按 0 归属（发版前无真实多轮历史，行为可见不冒充）。
+  - 回归（对旧实现任何机器必红）：`TestReplayAttemptAttributionUnderClockSkew` 用
+    UPDATE 注入 ±2h 库钟偏移，复现并钉死两种历史签名；
+    `TestMetricsReviewWaitSampleClockConsistent` 把服务时钟拨到库钟 +2h 走批准，
+    钉住 decided_at 的写侧钟源与等待样本不丢。
+
+
 - **工作副本租约与失败路径两处收口**（MISON-54，MISON-40 第二轮独立评审的 P3 跟进）：
   - 占用中续租改为单调（`gc.decideAndAct` 取 `now+TTL` 与既有 `lease_until` 的较大者，
     更短就不写、只记 `keep_active` 并在 reason 说明）。修前：run 非终态退出时

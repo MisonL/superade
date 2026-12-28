@@ -90,15 +90,23 @@ RETURNING *;
 
 -- name: AppendRunEvent :one
 -- 服务端注入（live_note）写 server 序列；daemon 事件走 InsertDaemonRunEvent。
-INSERT INTO run_event (run_id, seq, kind, payload, src)
-VALUES ($1, $2, $3, $4, 'server')
+-- attempt 由调用方盖写侧定号码（MISON-49：本事务已持有 run 行）。
+INSERT INTO run_event (run_id, seq, kind, payload, src, attempt)
+VALUES ($1, $2, $3, $4, 'server', $5)
 RETURNING *;
+
+-- name: GetRunAttempt :one
+-- appendServerEventTx 只有 run_id：盖 attempt 前读当时生效的轮次。
+-- 租户边界由调用方保证（都持同事务内已校验的 run 行），这里与 run_event 写入
+-- 同款只按 id 取。
+SELECT attempt FROM run WHERE id = $1;
 
 -- name: InsertDaemonRunEvent :one
 -- daemon 转录上报：(run_id, seq, src) 主键即重放去重键。0 行（ErrNoRows）表示
 -- 该 seq 已入库 —— 断线重放的正常路径，不算错误，用量等副作用不得二次应用。
-INSERT INTO run_event (run_id, seq, kind, payload, src)
-VALUES ($1, $2, $3, $4, 'daemon')
+-- attempt 取写入时 run.attempt（MISON-49）。
+INSERT INTO run_event (run_id, seq, kind, payload, src, attempt)
+VALUES ($1, $2, $3, $4, 'daemon', $5)
 ON CONFLICT (run_id, seq, src) DO NOTHING
 RETURNING *;
 

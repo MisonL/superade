@@ -143,12 +143,18 @@ func (s *Service) appendServerEventTx(ctx context.Context, q *sqlc.Queries, runI
 	if err != nil {
 		return newError(httpStatusInternal, "next_run_event", err.Error())
 	}
+	// MISON-49：盖写侧定号码。调用方都在持有该 run 行的同事务里，run 必在；
+	// 读失败按内部错误上抛，不静默落成 0 冒充第一轮。
+	attempt, err := q.GetRunAttempt(ctx, runID)
+	if err != nil {
+		return newError(httpStatusInternal, "get_run_attempt", err.Error())
+	}
 	raw, err := json.Marshal(payload)
 	if err != nil {
 		return newError(httpStatusInternal, "encode_run_event", err.Error())
 	}
 	if _, err := q.AppendRunEvent(ctx, sqlc.AppendRunEventParams{
-		RunID: runID, Seq: int64(seq), Kind: kind, Payload: raw,
+		RunID: runID, Seq: int64(seq), Kind: kind, Payload: raw, Attempt: attempt,
 	}); err != nil {
 		return newError(httpStatusInternal, "append_run_event", err.Error())
 	}
