@@ -66,6 +66,22 @@ const (
 	// 因此与集成凭据（MISON-35）同口径：仅 workspace owner/admin 的真人可改，
 	// agent token 一律 403。读侧不受影响（成员可读，Web 要展示）。
 	VerbGateTrust = "gate.trust_config"
+	// MISON-48：治理写面的 agent 可达残留收口（三条新动词 + 两处复用先例）。
+	//   project.visibility_manage  项目可见性切换决定其下 issue/run/PR 上下文对谁可读
+	//                （private→workspace 泄露评审证据，反向让评审者看不见证据），属治理面：
+	//                与 gate.trust_config 同口径收紧到 owner/admin 的真人；项目改名仍走
+	//                普通 update（mison39 的正路用例钉着这条边界）。
+	//   workspace.config_manage    workspace 名称与 settings 的写侧。display_name 改写是
+	//                伪装成人的界面手段，settings 将来承载策略；写侧 user-only（角色矩阵
+	//                维持 update 现口径，不收 member——本条收的是 actor，不是 role）。
+	//   run.dispatch               POST /runs 的人工派 run 面（Web 派单）。入队到别的
+	//                agent 名下不经任何评论/指派就等于"实现方替他人起 run"，协作起 run
+	//                本应走评论触发（wake/pass_on 路径，留 trigger comment 归属）。
+	//                收口：user-only；agent 起自己后续 run 的合法路径是 steer 降级与
+	//                pass_on 的目标 run，都在服务端事务内入队，不经这个口。
+	VerbProjectVisibility = "project.visibility_manage"
+	VerbWorkspaceConfig   = "workspace.config_manage"
+	VerbRunDispatch       = "run.dispatch"
 	// MISON-46：技能绑定写面。绑定决定「这个 agent 的每一个后续 run 读到什么正文」
 	// （internal/service/daemonio_run.go 按 agent_skill_binding 现读拼装），与集成凭据
 	// （MISON-35）、验收门信任根（MISON-39 返修）同属"谁来配置评审者的输入"这一类：
@@ -120,6 +136,11 @@ var rolesFor = map[string]map[string]bool{
 	VerbGateTrust: {"owner": true, "admin": true},
 	// MISON-46：技能绑定是治理面（见动词注册处注释），member/readonly 不可写。
 	VerbSkillBind: {"owner": true, "admin": true},
+	// MISON-48：可见性切换收紧到 owner/admin（见动词注册处注释）。
+	VerbProjectVisibility: {"owner": true, "admin": true},
+	// actor 收口不改变角色矩阵：workspace 配置与派 run 维持 update/create 的成员级。
+	VerbWorkspaceConfig: {"owner": true, "admin": true, "member": true},
+	VerbRunDispatch:     {"owner": true, "admin": true, "member": true},
 }
 
 // actorsFor 是 verb -> 允许的 actor 类型。缺省 = user/agent/system 均可（角色表继续收紧）。
@@ -162,6 +183,13 @@ var actorsFor = map[string]map[string]bool{
 	// MISON-46 的边界：技能绑定写面同属信任根配置——agent token 不得改任何 agent
 	// （包括它自己）将读到什么，否则第二路评审者的判定依据由实现方书写。
 	VerbSkillBind: {"user": true},
+	// MISON-48 的边界：这三条正是"缺省 {user,agent,system} 直接放行"留下的残留——
+	// 必须显式登记，否则 gate.go 的缺省值等于没修。system 同样不放行：可见性、
+	// workspace 配置与派 run 都没有服务端内部调用方（入站建单/门返工走
+	// createIssueInTx / enqueueRunTx 的事务内直连，不经这些请求口）。
+	VerbProjectVisibility: {"user": true},
+	VerbWorkspaceConfig:   {"user": true},
+	VerbRunDispatch:       {"user": true},
 }
 
 // RBAC 是 M1 最小权限矩阵的 Gate 实现（ADR-014 §2：判定收口单一入口）。

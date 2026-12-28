@@ -152,12 +152,15 @@ type UpdateWorkspaceInput struct {
 }
 
 // UpdateWorkspace 改空间名/配置并留痕。
+// MISON-48：写侧按 workspace.config_manage 判定——user-only（agent token 一律 403）。
+// display_name 改写是伪装成人的界面手段，settings 目前虽无消费方，将来任何由
+// settings 驱动的策略都默认继承了这里的口径，不能在收口前留 agent 可达面。
 func (s *Service) UpdateWorkspace(ctx context.Context, sub authz.Subject, in UpdateWorkspaceInput) (sqlc.Workspace, error) {
 	wsID, err := s.requireScope(sub)
 	if err != nil {
 		return sqlc.Workspace{}, err
 	}
-	if err := s.authorize(ctx, sub, "update", "workspace", wsID); err != nil {
+	if err := s.authorize(ctx, sub, authz.VerbWorkspaceConfig, "workspace", wsID); err != nil {
 		return sqlc.Workspace{}, err
 	}
 	if in.DisplayName == nil && in.Settings == nil {
@@ -340,10 +343,18 @@ func (s *Service) UpdateProject(ctx context.Context, sub authz.Subject, id strin
 		return sqlc.Project{}, errInvalid("empty_update", "没有要改的字段")
 	}
 	// 项目 Verifier 指派决定「谁是第二路评审者」，属验收门信任根（ADR-019 返修）：
-	// 按 authz.VerbGateTrust 收紧到 owner/admin 真人。普通 update 面（改名/可见性）
+	// 按 authz.VerbGateTrust 收紧到 owner/admin 真人。普通 update 面（改名）
 	// 不受影响，但实现 agent 不得把 Verifier 改成自己可控的 agent 来伪造第二路结论。
 	if verifier != nil {
 		if err := s.authorize(ctx, sub, authz.VerbGateTrust, "project", id); err != nil {
+			return sqlc.Project{}, err
+		}
+	}
+	// MISON-48：可见性切换单列 project.visibility_manage（user-only + owner/admin）。
+	// private→workspace 会把其下 issue/run/PR 上下文摊给所有成员与 agent（含评审证据），
+	// 反向改 private 让评审者看不见证据——都不是实现 agent 该按的按钮。改名照旧走 update。
+	if visibility != nil {
+		if err := s.authorize(ctx, sub, authz.VerbProjectVisibility, "project", id); err != nil {
 			return sqlc.Project{}, err
 		}
 	}

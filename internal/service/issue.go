@@ -23,7 +23,10 @@ type CreateIssueInput struct {
 	Acceptance  string
 	CIMode      string
 	Assignee    AssigneeInput
-	Source      string
+	// Source 只允许服务端流程填（MISON-48）：HTTP 请求口不再收这个字段，
+	// 建单入口缺省 manual；im/webhook/autopilot 由对应服务端流程在 createIssueInTx
+	// 直连时显式传入，任何调用方都不能自报来源换后续按来源收窄的判定与留痕。
+	Source string
 }
 
 // AssigneeInput 是指派入参；Type 为空或 "none" 表示不指派。
@@ -196,6 +199,14 @@ func (s *Service) UpdateIssue(ctx context.Context, sub authz.Subject, id string,
 			return err
 		}
 		if in.ProjectID != "" && in.ProjectID != derefStr(prev.ProjectID) {
+			// MISON-48：跨项目移动 = 临场换 Verifier。验收门的第二路评审人按 issue
+			// **现行**项目实时解析（acceptance.go projectVerifierFor），实现方把单挪到
+			// 另一个项目就能换那边配好的 Verifier——正是 acceptance.go 里写死要禁止的
+			// 「临场指派」的另一半（挪 issue 而不是改 verifier_agent_id）。按
+			// gate.trust_config 级确认（user-only + owner/admin）；同项目内改正文不受限。
+			if err := s.authorize(ctx, sub, authz.VerbGateTrust, "issue", id); err != nil {
+				return err
+			}
 			if _, err := guardProject(ctx, q, wsID, sub, in.ProjectID); err != nil {
 				return err
 			}

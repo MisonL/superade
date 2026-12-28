@@ -62,6 +62,12 @@ var CriticalPathCatalog = []GateRule{
 		// 或反过来的绕过账面。
 		"/service/skills.go", "/handler/register_skills.go", "/service/preview.go",
 		"/service/comment.go", "/domain/trigger.go", "/service/daemonio_steer.go",
+		// MISON-48：治理写面 agent 可达收口的落点。project.visibility_manage /
+		// gate.trust_config 升级判定在 service/issue.go、service/workspace.go（已在列），
+		// workspace.config_manage 与 run.dispatch 的路由挂载在 handler/domain.go，
+		// 判定在 service/workspace.go / service/run.go（已在列）。这些文件若被判
+		// standard，"把门动词改回缺省"就不需要过一次第二路评审。
+		"/service/issue.go", "/handler/domain.go", "/handler/issue.go",
 	}},
 	{Category: CategoryMigrationDDL, Patterns: []string{
 		"migrations/", "/migration/", ".sql",

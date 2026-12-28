@@ -858,8 +858,10 @@
   - 租约围栏按持有者身份核（`internal/service/lease.go` 的 `fence`）：epoch 之外新增
     runtime 回执一致性——占用态写入声称的 runtime 与租约持有者不符即 `fenced`，
     epoch 单独泄漏不再等于取得写入权；`RenewLease` 不再接受调用方自带的新 runtime 改绑，
-    缺省按租约当前持有者回执 CAS，并补上此前缺失的 `guardRun`。runtime 判定全链路同源
-    （比对一律以租约行持有者为准），user/system 运维改绑会把租约行一并刷新，两行不再漂移。
+    缺省按租约当前持有者回执 CAS，并补上此前缺失的 `guardRun`。runtime 判定的比对口径统一
+    （MISON-48 核准确措辞）：有租约行时以租约行持有者为准，缺租约行退回 run 行——daemon
+    数据面各回传路径（事件、控制帧下发等）传的本就是 run 行值，不是独立的第三个来源；
+    user/system 运维改绑会把租约行一并刷新，两行不再漂移。
   - run 列表/详情视图对非归属 agent 不再外发 `lease_epoch` / `lease_expires_at`
     （`internal/handler/views.go`），堵掉泄漏源头；归属 agent 与人类 actor 照旧可见。
   - agent 的状态迁移不能把 run 重绑到别的 runtime（403 `runtime_mismatch`），
@@ -908,6 +910,52 @@
     合法第二路结论与过门自合不受影响）、`internal/handler/mison46_input_isolation_pg_test.go`
     （REST 鉴权矩阵与预览一致性）、`internal/domain/trigger_test.go`（主体判定表）。
     MISON-33 的两处旧用例口径随本次收紧改写（成员不再可绑）。
+
+- **治理写面的 agent 可达残留收口**（MISON-48，M3.1-J；ADR-019 的信任面从「门禁本身」补到
+  「门禁配置谁能写」，SPEC-P1-03 §1/§7 与 docs/architecture.md 同步）：`authz.Gate` 的缺省
+  actor 矩阵是 `{user,agent,system}`——凡没在 `actorsFor` 显式登记的动词，agent token 一律
+  放行。七个挂在通用动词上的治理写面因此一直对 agent 敞开，逐条收口：
+  - **项目可见性**：`PATCH /api/v1/projects/{id}` 带 `visibility` 时新增服务层升级判定
+    （仿 Verifier 指派模式），走新动词 `project.visibility_manage`（user-only 且收紧
+    owner/admin）。此前 agent 可把私有项目翻成 workspace（越读他人内容）或把别人项目翻成
+    private（拒人于外，含 Verifier 待复核的产出可见性）。普通改名/改描述仍走 `update`，
+    agent 行为不变。
+  - **repo verify**：`POST /api/v1/repos/{id}/verify` 从 `update` 移到
+    `integration.manage`（user-only + owner/admin，与 `gate.trust_config` 同口径）。此前
+    agent 可对自己无凭据的 repo 行触发 verify——该路径铸 HMAC secret、写 `repo_webhook`
+    行并拿真仓库凭据外呼，等于用平台身份探针外部仓库、伪造 webhook 信任锚。
+  - **跨项目挪单**：`PATCH /api/v1/issues/{id}` 改 `project_id` 需要 `gate.trust_config`
+    级授权（user-only + owner/admin）。Verifier 按 issue 当前所属项目解析
+    （`projectVerifierFor`），实现方把单挪进「项目无 Verifier」或「自配 Verifier」的项目，
+    等于在线换掉自己的第二路评审者。同项目改正文/状态不受影响。
+  - **issue.source**：`POST /api/v1/issues` 请求体不再收 `source`（严格解码下带该字段直接
+    400），来源一律由服务端按入口落（REST 建单 = manual，IM/webhook/autopilot 由各自
+    服务流内部传参）。此前 agent 建单可自填 `source=webhook` 伪造「外部系统触发」留痕。
+  - **workspace 写侧**：`PATCH /api/v1/workspaces/{id}`（display_name/settings）从
+    `update` 移到新动词 `workspace.config_manage`（user-only；roles 放开到 member，
+    actor 矩阵收紧到仅 user）。display_name 改写是 agent 伪装人类界面的社工手段。
+  - **run 控制面**：`POST /api/v1/runs` 从 `create` 移到新动词 `run.dispatch`
+    （user-only）。探针实证 agent-1 可无评论直接替 agent-2 建 queued run，绕开
+    MISON-45/46 的 steer 归属门（那条门管的是「评论触发」，这条路连评论都不需要）；
+    service 层 `EnqueueRun` 同步改判，评论触发路径不受影响（那是另一套 gate）。
+    `SteerActorAllowed` 的 inquire/pass_on 侧也补齐：block 他人 run 复用同一归属判定
+    （403 `block_actor_not_allowed`），pass_on 对非 user actor 不再取消非自家 run；
+    trigger-preview 同步这两条口径。
+  - **待确认项归属**：`issue_context` 的 ContextQuestion 新增 `asked_by_type`/`asked_by_id`
+    （状态 JSON 内扩展，无 DDL），写入方为记录问题的 actor；注入渲染行改为
+    `[open] <type>:<id> · <text>`，旧行无归属字段时显示「来源未知」。runner 此前无法区分
+    「人提的问题」与「另一个 agent 提的问题」，待确认项可被实现方自问自答式引导。
+  - 登记（不单开）：`review_decision.reviewer_type` 受信标记若要防 agent 冒名需要 DDL，
+    留待后续；`CriticalPathCatalog` 按路径子串匹配、`migrate.go`/`crypto` 不在清单内属
+    已知边界；本单顺带把 MISON-47 条目「runtime 判定全链路同源（比对一律以租约行持有者
+    为准）」的措辞核准确——daemon 回传路径读的是 run 行值，比对口径为「有租约行比租约行、
+    无租约行退回 run 行」，行为不变。
+  - 回归：`internal/service/mison48_pg_test.go`（可见性/挪单/派单/inquire/pass_on/归属
+    渲染 + 库内无痕）与 `internal/handler/mison48_governance_pg_test.go`（路由 403 与
+    真人路径不变）逐条钉负向用例；`mison45_trust_pg_test.go` 的 verify 断言随 verb 迁移
+    改写（agent/member 403 且无外呼、无 `repo_webhook` 行，owner 照常）；
+    `TestCatalogCoversTrustRoots` 登记三个新动词，`acceptance.go` 清单补
+    `service/issue.go`、`handler/domain.go`、`handler/issue.go` 三个信任根文件。
 
 - **pgx v5 5.7.6 → 5.13.0**（MISON-42 / dependabot #6）：本次升级覆盖对 5.7.6 生效的 5 条公告。
   - GHSA-xgrm-4fwx-7qm8 / CVE-2026-33815（critical，CVSS 9.8，`< 5.9.0`）：内存安全缺陷。

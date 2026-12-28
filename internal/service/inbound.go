@@ -584,7 +584,10 @@ func (s *Service) VerifyRepo(ctx context.Context, sub authz.Subject, repoID stri
 	if err != nil {
 		return nil, err
 	}
-	if err := s.authorize(ctx, sub, "update", "repo", repoID); err != nil {
+	// MISON-48：verify 整口收 integration.manage（user-only + owner/admin，与飞书集成
+	// 配置同口径）——它铸 HMAC secret、写 repo_webhook 验签配置、拿仓库真实凭据外呼宿主，
+	// 属 ADR-019 点名的「外部入站验签」信任面；此前挂在通用 update 上，agent 可触发重配。
+	if err := s.authorize(ctx, sub, authz.VerbIntegrationManage, "repo", repoID); err != nil {
 		return nil, err
 	}
 	q := s.q()
@@ -619,9 +622,8 @@ func (s *Service) VerifyRepo(ctx context.Context, sub authz.Subject, repoID stri
 	//     能写它的入口，agent 自建行恒为 NULL）。缺这条，管理员对匿名可达的公共仓库
 	//     一次 Ping 成功就会把 agent 挑好的 host 转正成证据源；
 	//   - 调用者过 gate.trust_config 授权（仅 workspace owner/admin 的真人，与
-	//     MISON-39 信任根同口径）。agent 或未提级的人调 verify 只完成 webhook 配置，
-	//     evidence_trusted 不变——否则实现方可以自己给自己签发证据源。
-	// verify 动词本身的 agent 可达收口在 MISON-48；这里不依赖它。
+	//     MISON-39 信任根同口径）。MISON-48 后整口已是 integration.manage（user-only
+	//     + owner/admin），这条属于第二道闸：授信动作单独点名，不靠入口 verb 隐含成立。
 	trusted := repo.EvidenceTrusted
 	trustPromoted := false
 	hasCreds := repo.AuthSecretID != nil && strings.TrimSpace(*repo.AuthSecretID) != ""

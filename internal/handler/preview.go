@@ -56,7 +56,10 @@ func (h *Handler) registerCollab(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/v1/mention-candidates", guard(authz.VerbRead, "issue", h.mentionCandidates))
 	mux.HandleFunc("GET /api/v1/dashboard/progress", guard(authz.VerbRead, "run", h.dashboardProgress))
 	mux.HandleFunc("GET /api/v1/usage", guard(authz.VerbRead, "run", h.usageAggregate))
-	mux.HandleFunc("POST /api/v1/repos/{id}/verify", guard(authz.VerbUpdate, "repo", h.verifyRepo))
+	// MISON-48：verify 铸 HMAC secret、写 repo_webhook 验签配置、拿仓库真实凭据外呼
+	// 宿主——属外部入站验签信任面（ADR-019 点名），与飞书集成配置同收 integration.manage：
+	// 仅 workspace owner/admin 的真人，agent token 一律 403。
+	mux.HandleFunc("POST /api/v1/repos/{id}/verify", guard(authz.VerbIntegrationManage, "repo", h.verifyRepo))
 	mux.HandleFunc("GET /api/v1/prs/{id}/diff", guard(authz.VerbRead, "pr", h.prDiff))
 	// 最小配置面（Web 派 run 需要 agent/runtime 可见性）。
 	mux.HandleFunc("POST /api/v1/agents", guard(authz.VerbCreate, "agent", h.createAgent))

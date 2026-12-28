@@ -234,6 +234,16 @@ func (s *Service) resolveTriggers(
 				return err
 			}
 		case domain.ActionBlock:
+			// MISON-48：inquire 对 run 的归属收口，与 MISON-46 的 live_note 同一词汇。
+			// applyRunTransition 的 CollabDriven 跳过 epoch 围栏、也就顺带不核归属
+			// （run.go 注释写明"谁有权发起由调用方自己收口"），此前这个调用方没收口：
+			// 实现 agent 发一条 intent=inquire 就能把 Verifier 在跑的评审 run 拍成
+			// blocked，拖住第二路结论。人不受限；agent 只能动自家名下的 run。
+			if tgt.Kind == "run" && !domain.SteerActorAllowed(sub.ActorType, sub.ActorID, run.AgentID) {
+				return errForbidden("block_actor_not_allowed",
+					"只有人、或该 run 自己的 agent 可以 inquire 阻塞它；跨 agent 请改用普通评论/@ 提醒").
+					withDetails("run_id", run.ID, "run_agent", run.AgentID)
+			}
 			res, err := s.applyRunTransition(ctx, tx, q, wsID, sub, run, TransitionInput{
 				To: domain.RunBlocked, Reason: "inquire_awaiting_human", CollabDriven: true,
 			})
@@ -346,6 +356,13 @@ func (s *Service) passOn(ctx context.Context, tx pgx.Tx, q *sqlc.Queries, wsID s
 	}
 	for _, r := range runs {
 		if r.ID == keepRunID || r.AgentID == newAgentID {
+			continue
+		}
+		// MISON-48：agent 的 pass_on 只移交指派 + 停自己名下的旧 run；取消**非自家
+		// 名下**的第三方 run（可能就是 Verifier 的评审 run）仅放行 user actor——
+		// "所有权移交必须能收口旧归属的执行权"里的旧归属是移交方自己，不含借单杀他人。
+		// 人的 pass_on 语义不变（原 agent 停、不等回）。
+		if sub.ActorType != string(domain.ActorUser) && r.AgentID != sub.ActorID {
 			continue
 		}
 		to := cancelTarget(r.State)

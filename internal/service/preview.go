@@ -161,6 +161,15 @@ func (s *Service) PreviewCommentTriggers(ctx context.Context, sub authz.Subject,
 				return res, err
 			}
 		case domain.ActionBlock:
+			// MISON-48：与 resolveTriggers 的 inquire 归属门同口径——非相关方主体
+			// （agent 对他人 run）写路径整条 403，预览必须报冲突而不是画一个发不出去的块。
+			if !domain.SteerActorAllowed(sub.ActorType, sub.ActorID, run.AgentID) {
+				res.Conflicts = append(res.Conflicts, PreviewConflict{
+					Kind: "run", ID: run.ID, Code: "block_actor_not_allowed",
+					Message: "只有人或该 run 自己的 agent 可以 inquire 阻塞它；跨 agent 请改用普通评论/@ 提醒",
+				})
+				continue
+			}
 			res.Targets = append(res.Targets, PreviewTarget{
 				ID: run.ID, Kind: "run", Action: string(action),
 				Outcome: "blocked", ReasonCode: "inquire_awaiting_human",
@@ -194,8 +203,19 @@ func (s *Service) PreviewCommentTriggers(ctx context.Context, sub authz.Subject,
 			} else if intent == string(domain.IntentPassOn) {
 				outcome = "passed_on"
 			}
+			note := ""
+			if intent == string(domain.IntentPassOn) {
+				// MISON-48：pass_on 对他人 run 的取消仅放行 user actor——预览把
+				// "谁会停"写实，别让 agent 以为移交通常会把第三方 run 一起收掉。
+				if sub.ActorType == string(domain.ActorUser) {
+					note = "所有权改派给目标 agent，其它非自家未终态 run 将被取消"
+				} else {
+					note = "所有权改派给目标 agent；调用方自家旧 run 停止，第三方 run 不因 pass_on 被取消（MISON-48）"
+				}
+			}
 			res.Targets = append(res.Targets, PreviewTarget{
 				ID: ag.ID, Kind: "agent", Action: string(action), Outcome: outcome, ReasonCode: reason,
+				Note: note,
 			})
 		}
 	}

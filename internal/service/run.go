@@ -224,12 +224,17 @@ type EnqueueResult struct {
 }
 
 // EnqueueRun 把 run 排进队列。幂等：同 idempotency_key 重复入队返回既有 run。
+// MISON-48（MISON-47 评审 F5 补项）：这是 HTTP 派 run 面，按 run.dispatch 判定——
+// 仅 user 真人。此前任何 agent 不经评论/指派就能把 run 入队到别的 agent 名下
+// （探针实证 agent-1 替 agent-2 建 queued run），等于替他人占用执行位、伪造触发面；
+// 协作起 run 的正路是评论触发的 wake/pass_on（enqueueRunTx 事务内直连，留
+// trigger comment 归属），不经这个口。
 func (s *Service) EnqueueRun(ctx context.Context, sub authz.Subject, in EnqueueInput) (EnqueueResult, error) {
 	wsID, err := s.requireScope(sub)
 	if err != nil {
 		return EnqueueResult{}, err
 	}
-	if err := s.authorize(ctx, sub, "create", "run", ""); err != nil {
+	if err := s.authorize(ctx, sub, authz.VerbRunDispatch, "run", ""); err != nil {
 		return EnqueueResult{}, err
 	}
 	var out EnqueueResult

@@ -144,6 +144,13 @@ type ContextQuestion struct {
 	RunID    string `json:"run_id,omitempty"`
 	Status   string `json:"status"` // open | answered
 	Answer   string `json:"answer,omitempty"`
+	// AskedByType / AskedByID 记这条问题是谁抛的（MISON-48）：实现 agent 用 inquire
+	// 抛的问题会以"服务端记录的事实条目"进评审者后续 run 的上下文段，没有出处就看不出
+	// 这句话是 agent 说的还是人说的——与 MISON-46 给 run.steer、回放节点、触发评论段
+	// 补归属是同一条口径。state JSON 的兼容扩展：旧行缺省为空，摘要按「来源未知」呈现，
+	// 不回填不改 schema。
+	AskedByType string `json:"asked_by_type,omitempty"`
+	AskedByID   string `json:"asked_by_id,omitempty"`
 	// AnswerSource 记这条答复是怎么来的：resume=人续跑时给的理由，comment=把人的另一条
 	// 普通评论收成答复（启发式，只有一条待确认项时才会发生），manual=人自己 PATCH 的。
 	// 摘要里要区分得出来——"人就这个问题答过"与"人就当时最像的那条评论被当成了答复"
@@ -172,6 +179,8 @@ var (
 	ctxArtifactStates = map[string]bool{"open": true, "updated": true, "merged": true}
 	ctxQuestionStatus = map[string]bool{"open": true, "answered": true}
 	ctxAnswerSources  = map[string]bool{"resume": true, "comment": true, "manual": true, "": true}
+	// MISON-48：待确认项提问者归属（asked_by_type）的取值词表；空 = 旧行来源未知。
+	ctxActorTypes = map[string]bool{"user": true, "agent": true, "system": true, "": true}
 )
 
 // ------------------------------------------------------------- 解析与校验
@@ -517,6 +526,14 @@ func validateContextState(st *IssueContextState) error {
 		}
 		seenIDs[st.OpenQuestions[i].ID] = true
 		if err := ctxCheckIDs(q.RunID); err != nil {
+			return err
+		}
+		// MISON-48：asked_by_* 按归属口径校验——type 限 actor 词表（空=旧行"来源未知"），
+		// id 与其余 id 字段同长限，摘要行拼出的来源标签不会借 PATCH 变成无界自由文本。
+		if !ctxActorTypes[q.AskedByType] {
+			return ctxBadField("open_questions", fmt.Sprintf("第 %d 项 asked_by_type 只能是 user|agent|system", i+1))
+		}
+		if err := ctxCheckIDs(q.AskedByID); err != nil {
 			return err
 		}
 	}
@@ -865,7 +882,10 @@ func ctxQuestionLines(items []ContextQuestion) []string {
 	out := make([]string, 0, len(items))
 	for i := len(items) - 1; i >= 0; i-- {
 		q := items[i]
-		line := fmt.Sprintf("  1. [%s] %s", q.Status, q.Question)
+		// MISON-48：待确认项带提问者归属（`类型:id`），agent 提的问与人工提的问
+		// 在上下文摘要里必须可区分；旧 state 行没有 asker 字段，按「来源未知」呈现。
+		who := ctxQuestionAsker(q)
+		line := fmt.Sprintf("  1. [%s] %s · %s", q.Status, who, q.Question)
 		if q.Answer != "" {
 			tag := "人已答复"
 			if q.AnswerSource == "comment" {
@@ -876,6 +896,14 @@ func ctxQuestionLines(items []ContextQuestion) []string {
 		out = append(out, line)
 	}
 	return out
+}
+
+// ctxQuestionAsker 给出待确认项的来源标签（MISON-48 归属口径的单一渲染点）。
+func ctxQuestionAsker(q ContextQuestion) string {
+	if q.AskedByType == "" && q.AskedByID == "" {
+		return "来源未知"
+	}
+	return q.AskedByType + ":" + q.AskedByID
 }
 
 func ctxDecisionLines(items []ContextDecision) []string {
