@@ -24,7 +24,6 @@ const OUTCOME_TONE: Record<string, string> = {
   steered: "info",
   blocked: "bad",
   passed_on: "accent",
-  followup_queued: "info",
 };
 
 export default function CommentEditor({

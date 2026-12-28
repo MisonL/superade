@@ -186,6 +186,91 @@ func TestGiteeMergeRequestChangeFiles(t *testing.T) {
 	}
 }
 
+func TestGiteeTotalUnderreportKeepsPaging(t *testing.T) {
+	// MISON-50 P3-1：total_count 谎报偏小（比托管侧单页实际条数还小）的自相矛盾响应。
+	// 越过 total_count 的那一页若仍是满页，不能据此判读完——必须继续分页直到短页
+	// （或空页确认）。原判定 `read >= total_count` 在首页即宣布 Complete=true，
+	// 第 2 页的 internal/authz/gate.go 永远进不了分级清单（评审用假服务复现过）。
+	client, srv := newFakeGitee(t, func(w http.ResponseWriter, r *http.Request) {
+		mk := func(from, n int) []map[string]any {
+			out := make([]map[string]any, 0, n)
+			for i := from; i < from+n; i++ {
+				out = append(out, map[string]any{"filename": fmt.Sprintf("src/f%03d.go", i), "status": "modified"})
+			}
+			return out
+		}
+		var files []map[string]any
+		switch r.URL.Query().Get("page") {
+		case "2":
+			files = append(mk(100, 99), map[string]any{"filename": "internal/authz/gate.go", "status": "modified"})
+		case "3":
+			files = mk(200, 50)
+		default:
+			files = mk(0, 100)
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"total_count": int64(5), "files": files})
+	})
+	cf, err := client.MergeRequestChangeFiles(context.Background(),
+		RepoRef{BaseURL: srv.URL, ProjectID: "a/b", Token: "tk"}, 7)
+	if err != nil {
+		t.Fatalf("underreported total: %v", err)
+	}
+	if !cf.Complete {
+		t.Fatalf("越过 total_count 后读到短页应收口为完整: %+v", cf)
+	}
+	if len(cf.Paths) != 250 {
+		t.Fatalf("paths = %d, want 250（三页全算）", len(cf.Paths))
+	}
+	var seen bool
+	for _, p := range cf.Paths {
+		if p == "internal/authz/gate.go" {
+			seen = true
+		}
+	}
+	if !seen {
+		t.Fatal("第 2 页的关键文件漏出分级清单（末页加固未生效）")
+	}
+
+	// total_count 恰为满页数倍：越界满页之后要再读一页确认，空页才判完整。
+	// 与谎报形状不可分辨，多这一个请求是加固的代价。
+	probes := 0
+	honest, hsrv := newFakeGitee(t, func(w http.ResponseWriter, r *http.Request) {
+		probes++
+		if r.URL.Query().Get("page") != "1" {
+			_ = json.NewEncoder(w).Encode(map[string]any{"total_count": int64(100), "files": []map[string]any{}})
+			return
+		}
+		files := make([]map[string]any, 0, 100)
+		for i := 0; i < 100; i++ {
+			files = append(files, map[string]any{"filename": fmt.Sprintf("src/h%03d.go", i), "status": "modified"})
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"total_count": int64(100), "files": files})
+	})
+	cf2, err := honest.MergeRequestChangeFiles(context.Background(), RepoRef{BaseURL: hsrv.URL, ProjectID: "a/b"}, 7)
+	if err != nil {
+		t.Fatalf("exact-multiple total: %v", err)
+	}
+	if !cf2.Complete || len(cf2.Paths) != 100 || probes != 2 {
+		t.Fatalf("越界满页后应由空确认页判完整（probes=%d paths=%d complete=%v）", probes, len(cf2.Paths), cf2.Complete)
+	}
+
+	// 谎报偏小且一路满页触分页上限：仍报不完整，不谎报完整（fail closed 不变）。
+	alwaysFull, asrv := newFakeGitee(t, func(w http.ResponseWriter, _ *http.Request) {
+		files := make([]map[string]any, 0, 100)
+		for i := 0; i < 100; i++ {
+			files = append(files, map[string]any{"filename": fmt.Sprintf("src/k%03d.go", i), "status": "modified"})
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"total_count": int64(5), "files": files})
+	})
+	cf3, err := alwaysFull.MergeRequestChangeFiles(context.Background(), RepoRef{BaseURL: asrv.URL, ProjectID: "a/b"}, 7)
+	if err != nil {
+		t.Fatalf("underreported + full pages: %v", err)
+	}
+	if cf3.Complete {
+		t.Fatal("越过谎报的 total_count 不等于读完：满页触顶必须报不完整")
+	}
+}
+
 func TestRouterChangeFilesDispatch(t *testing.T) {
 	var hit bool
 	gitee, srv := newFakeGitee(t, func(w http.ResponseWriter, _ *http.Request) {

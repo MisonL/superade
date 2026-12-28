@@ -184,7 +184,9 @@ cmd/*            → internal/handler → internal/service → internal/domain
 的关键路径目录（可枚举、可单测）：认证授权多租户（authz/RBAC/tenancy/identity/keystore/
 crypto/中间件）、数据库迁移 DDL（migrations/）、run 状态机与验收 gate 本身（含
 `pr.go`/`run.go`/`override.go`/`acceptance.go` 等真实门实现面，按文件名点名不只靠目录前缀）、
-外部入站验签（webhook/inbound/hmac）、发版（release/versioning/workflows）。PR 登记时服务端
+外部入站验签（webhook/inbound/hmac）、发版（release/versioning/workflows）、
+关键依赖清单（go.mod/go.sum，MISON-52 增补的第六类；前端树豁免 web/、desktop/
+只让路给关键词类别，清单在任何树下都算 critical）。PR 登记时服务端
 经 `vcs.ChangeFilesProvider` 向托管侧取变更清单做判定——清单同时收 rename 的新旧路径
 （否则 `git mv` 一个 authz 文件就能绕开分级），GitLab `/changes` 的 `overflow`、Gitee files 的
 分页触顶一律如实报"清单不完整"，`Complete=false` 按 `unknown` fail closed；快照落

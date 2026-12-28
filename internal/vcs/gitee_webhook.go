@@ -298,8 +298,10 @@ func (g *Gitee) MergeRequestDiff(ctx context.Context, repo RepoRef, iid int64) (
 }
 
 // MergeRequestChangeFiles 分页拉全文件清单，rename 的旧路径一并返回；
-// 是否读完以 `total_count` 为准，触分页上限仍未读完时报 Complete=false，交由调用方
-// fail closed（total_count 缺失时才退化用短页启发式）。
+// 读完以 total_count 与页形共同裁定：total_count 越过后还必须落到短页（或空页确认）
+// 才判完整——total_count 谎报偏小（比单页实际条数还小）时不首页即判读完（MISON-50 P3-1）。
+// 触分页上限仍未判完整时报 Complete=false，交由调用方 fail closed
+// （total_count 缺失时才退化用短页启发式）。
 func (g *Gitee) MergeRequestChangeFiles(ctx context.Context, repo RepoRef, iid int64) (ChangeFiles, error) {
 	if err := g.checkArgs(repo); err != nil {
 		return ChangeFiles{}, err
@@ -335,12 +337,18 @@ func (g *Gitee) MergeRequestChangeFiles(ctx context.Context, repo RepoRef, iid i
 		// 一份只含 web/ 的半截清单就能把动 authz 的大 PR 判成 standard。
 		// 只有 total_count 缺失/为 0（老版本或异常响应）才退化用「短页即读完」启发式。
 		if out.TotalCount > 0 {
-			if int64(read) >= out.TotalCount {
-				complete = true
+			if len(out.Files) == 0 {
+				// 空页：total_count 已越过时它只是边界满页之后的确认页，判完整；
+				// 未越过则是托管侧提前终止，按不完整返回，交调用方 fail closed。
+				complete = int64(read) >= out.TotalCount
 				break
 			}
-			if len(out.Files) == 0 {
-				break // 没有进展且没读完：按不完整返回，交调用方 fail closed
+			// MISON-50 P3-1：`total_count` 比托管侧单页实际条数还小是自相矛盾的响应，
+			// 越过边界那一页若仍是满页，「read >= total_count」不足以证明读完——必须一直
+			// 读到短页（或空页确认）才判完整。一路满页触顶则照旧 Complete=false。
+			if int64(read) >= out.TotalCount && len(out.Files) < giteeFilesPerPage {
+				complete = true
+				break
 			}
 			continue
 		}
