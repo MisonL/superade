@@ -529,6 +529,9 @@ func (s *Service) recordQuestionTx(
 	return s.applyContextEditTx(ctx, tx, q, wsID, sub, issueID, "inquire", reason, func(st *IssueContextState) {
 		ctxAddQuestion(st, ContextQuestion{
 			ID: "q_" + ids.New(), Question: question, RunID: runID, Status: "open",
+			// MISON-48：记录提问者——inquire 的问题进后续 run 的上下文段时，读者要能
+			// 看出这是哪个 agent（或哪个人）抛的，而不是无出处的"服务端事实"。
+			AskedByType: sub.ActorType, AskedByID: sub.ActorID,
 			AskedAt: s.now().UTC().Format(time.RFC3339),
 		})
 	})

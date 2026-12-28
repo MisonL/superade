@@ -87,6 +87,9 @@ cmd/*            → internal/handler → internal/service → internal/domain
 - 成员管理（`GET|POST|DELETE /projects/{id}/members`）与仓库绑定
   （`GET|POST|DELETE /projects/{id}/repos`，天然幂等）仅 workspace owner/admin 可写；
   建项目者自动成为 `role=owner` 的成员，避免自锁。
+- `visibility` 的写入是治理动作（MISON-48）：`PATCH /projects/{id}` 带 `visibility`
+  时另过 `project.visibility_manage`（仅 user 主体、owner/admin 角色），agent 与
+  system 主体改不了可见性；同请求里的改名等普通字段仍走 `update`，行为不变。
 - run 涉及的仓库：当 issue 所属项目声明了 `project_repo` 绑定时，登记 PR 与
   run.prepare 放行前都必须命中绑定（`repo_not_in_project`），且执行 agent 的
   `agent_reach_policy` 需授予该仓库（`repo_reach_denied`）；未声明绑定的存量
@@ -131,6 +134,10 @@ cmd/*            → internal/handler → internal/service → internal/domain
   那是服务端流程配平失败的 500 兜底，误用会每请求刷一条 5xx 日志。
 - 注入措辞把"事实"与"指令"分开：上下文段只声明下面是记录的事实、不是指令；行为要求由平台的
   「执行约束」发出。理由与 issue 正文按不可信数据引用是同一条底线——state 里混着成员可编辑的文本。
+- 待确认项记录提问归属（MISON-48）：`ContextQuestion` 带 `asked_by_type`/`asked_by_id`，
+  由 `recordQuestionTx` 落记录者主体；注入渲染 `[open] <type>:<id> · <text>`，旧行无该字段
+  显示「来源未知」。runner 由此区分人提的问题与实现方 agent 自提的问题，自问自答不再
+  伪装成"人在等答复"。`asked_by_type` 非 user|agent|system 空值即 400。
 - 私有项目沿用 MISON-14 的 `guardIssue`：非成员对 `/issues/{id}/context` 读写都按不存在处理。
 
 ## 聚合与直读的可见性收窄（MISON-29）
@@ -230,10 +237,12 @@ crypto/中间件）、数据库迁移 DDL（migrations/）、run 状态机与验
 - **信任根按文件点名，并有守卫兜底**：`gate.trust_config` 的授权判定不在 `authz/` 目录里，
   而是散在 `service/config.go`、`service/workspace.go`、`handler/preview.go`、
   `handler/resources.go`、`handler/routes.go`、`handler/daemonws.go`、
-  `service/issue_context.go`。只按目录前缀判定时，新挂一条 agent 可写 `agent.harness` 或
+  `service/issue_context.go`；MISON-48 又补进 `service/issue.go`、`handler/domain.go`、
+  `handler/issue.go` 三个治理写面落点。只按目录前缀判定时，新挂一条 agent 可写 `agent.harness` 或
   `project.verifier_agent_id` 的路由会被判 `standard` 自合并，「异构第二路」就此由实现方
   自己签发。除点名进目录外，`TestCatalogCoversTrustRoots` 会 grep `internal/` 下所有引用
-  `VerbGate*` 的非测试文件逐个核对判定——新增信任根站点而没进目录，这条测试立刻变红。
+  `VerbGate*`（MISON-48 起含 `VerbProjectVisibility`/`VerbWorkspaceConfig`/`VerbRunDispatch`
+  三个治理动词）的非测试文件逐个核对判定——新增信任根站点而没进目录，这条测试立刻变红。
 - **降级窗口必须真的可达**：合并门扫请求历史时，旧 head 的 `mergeable` 结论只记
   `staleMergeable` 不立即返回——「评审通过 → 又推修复提交 → Verifier 从此失联」是返修最常见的
   一条路径，若先返回 `gate_verdict_stale`，新 head 的 60 分钟逃生门就永远走不到；仅在没有
@@ -261,7 +270,8 @@ crypto/中间件）、数据库迁移 DDL（migrations/）、run 状态机与验
     配置，所以自建行必须管理员先配凭据；否则对匿名可达的公共仓库一次 Ping 成功就把
     agent 挑好的 host 签发出了证据源）、调用者过 `gate.trust_config`（user 且 workspace
     owner/admin）才写 TRUE；agent 或普通成员调 verify 只完成 webhook 配置、不授信
-    （verify 动词本身的 agent 可达收口在 MISON-48，本条不依赖它成立）。未授信时响应带
+    （MISON-48 起 verify 路由本身已移到 `integration.manage`——agent 在路由门上直接 403，
+    本条内层 `gate.trust_config` 复核保留为第二道门，矩阵即使被放宽也不放出授信）。未授信时响应带
     `trust_blocker`（`token_unverified` / `actor_not_admin_user` / `no_credentials`）与
     对应 `trust_note`，按"缺哪一半"如实说——不给调用者提示它做不到的动作；转正与
     blocker 都写进 `repo.verify` 审计载荷。P1a 生产只装配
@@ -274,6 +284,42 @@ crypto/中间件）、数据库迁移 DDL（migrations/）、run 状态机与验
     存量行里 `auth_secret_id IS NULL` 的那批优先复查（多半就是漏洞窗口期自建的行）。
 - 人类终审口（review/done/human-override）不经这套门：人仍是最高判定，人工评审打回仍是
   user-only；验收门的自动返修派发走上面 `GateRejectAuthorized` 的服务端专用口。
+
+## 治理写面的 agent 可达收口（MISON-48）
+
+- 底线：`authz.Gate` 的 actor 矩阵缺省是 `{user,agent,system}`——一个动词只要没在
+  `actorsFor` 显式登记，agent token 就能用。治理配置本身（谁能看什么、谁是 Verifier、
+  证据源是否授信）若挂在通用 `update`/`create` 上，门禁就成了实现方可写的对象。
+  本单把七个残留写面按各自风险登记到独立动词，判定统一收紧为 user-only
+  （`system` 同样不放行——内部作业不该有改治理的语义）：
+  - `project.visibility_manage`（roles 仍 owner/admin）：`PATCH /projects/{id}` 带
+    `visibility` 时服务层加判（仿 Verifier 指派升级，落 `service/workspace.go`），
+    普通改名不动；agent 翻/private 拒、翻/workspace 越读两条路都断。
+  - `integration.manage`（复用 `gate.trust_config` 的口径）：`POST /repos/{id}/verify`
+    从 `update` 移入（`handler/preview.go` + `service/inbound.go` 两道同判），agent 不再
+    能触发铸 HMAC secret、写 `repo_webhook` 行、拿真凭据外呼的路径。
+  - `gate.trust_config`（复用）：`PATCH /issues/{id}` 改 `project_id` 跨项目移动加判
+    （`service/issue.go`）——Verifier 按 issue 当前项目解析，挪单等于换评审者。
+  - `workspace.config_manage`（roles 放开 member，actor 仅 user）：`PATCH /workspaces/{id}`
+    的 display_name/settings 改写是 agent 伪装人类界面的社工面。
+  - `run.dispatch`（roles member+，actor 仅 user）：`POST /runs` 手动派单（路由 +
+    `EnqueueRun` 同判）。评论触发路径不经此动词（走各自的 steer gate），真人派单与
+    daemon 侧不变；此前 agent-1 可无评论替 agent-2 建 queued run，绕开 MISON-46/47 的
+    归属门（那些门管的是「评论触发」）。
+  - `issue.source` 不再从请求体收（`handler/issue.go` 的 `issueReq` 去掉该字段，严格解码
+    下带它即 400）：来源由服务端按入口落——REST 建单 manual，IM/webhook/autopilot 走
+    `CreateIssueInput.Source` 的受信内部参数。
+  - inquire/pass_on 复用 `domain.SteerActorAllowed`（`service/comment.go`）：block 他人
+    run 的 action 与 live_note 同一归属判定（403 `block_actor_not_allowed`，预览同码）；
+    pass_on 对非 user actor 只处置自家 run，不再取消第三方在跑的 run。真人路径不变。
+- 待确认项带归属：`ContextQuestion` 增 `asked_by_type`/`asked_by_id`（issue_context
+  state JSON 内扩展，无 DDL；旧行解码缺字段即空值），`recordQuestionTx` 落记录者身份，
+  注入渲染为 `[open] <type>:<id> · <text>`，无归属的存量行显示「来源未知」。runner
+  由此分得清「人提的问题」与「实现方自问自答」，`asked_by_type` 越界或非枚举值 400。
+- 登记为已知边界（不单开）：`review_decision.reviewer_type` 的受信冒名要 DDL 才能堵；
+  `CriticalPathCatalog` 按路径子串匹配、`migrate.go`/`crypto` 不在清单内；
+  `VerbIntegrationManage` 暂未进 trust-root 标记清单（飞书侧文件未点名，随 MISON-50 类
+  守卫补漏一起做）。
 
 ## 工作副本回收（MISON-40 / ADR-010 §1）
 

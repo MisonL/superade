@@ -17,7 +17,10 @@ func TestGateCategoriesCatalog(t *testing.T) {
 		paths []string
 		want  []string
 	}{
-		{"常规业务代码不误伤", []string{"internal/handler/issue.go", "web/app/dashboard/page.tsx"}, nil},
+		// MISON-48 起 internal/handler/issue.go（issue.source 服务端收口）是指名信任根，
+		// 不能再当"常规"样本——常规示例换成不含任何模式的 dashboard.go。
+		{"常规业务代码不误伤", []string{"internal/handler/dashboard.go", "web/app/dashboard/page.tsx"}, nil},
+		{"治理写面文件算关键路径（MISON-48）", []string{"internal/handler/issue.go"}, []string{CategoryAuthzTenancy}},
 		{"authz 矩阵", []string{"internal/authz/gate.go"}, []string{CategoryAuthzTenancy, CategoryStateMachineGate}},
 		{"tenancy 作用域", []string{"internal/tenancy/scope.go"}, []string{CategoryAuthzTenancy}},
 		{"身份与密钥", []string{"internal/identity/jwt.go", "internal/keystore/keys.go"}, []string{CategoryAuthzTenancy}},
@@ -30,7 +33,7 @@ func TestGateCategoriesCatalog(t *testing.T) {
 		{"release workflow", []string{".github/workflows/release.yml"}, []string{CategoryRelease}},
 		{"大小写归一", []string{"internal/VCS/GitLab_Webhook.go"}, []string{CategoryInboundVerify}},
 		{"多命中去重", []string{"internal/authz/authz.go", "internal/tenancy/x.go"}, []string{CategoryAuthzTenancy}},
-		{"混合大 PR", []string{"internal/handler/issue.go", "migrations/0002_x.up.sql"}, []string{CategoryMigrationDDL}},
+		{"混合大 PR", []string{"internal/handler/dashboard.go", "migrations/0002_x.up.sql"}, []string{CategoryMigrationDDL}},
 		// 返修 P1-1：真实门实现面不吃目录前缀，按文件名/路径形态点名。
 		{"认证中间件", []string{"internal/handler/middleware.go"}, []string{CategoryAuthzTenancy}},
 		{"合并门与 run 编排", []string{"internal/service/pr.go", "internal/service/run.go"}, []string{CategoryStateMachineGate}},
@@ -129,6 +132,11 @@ func TestCatalogCoversNamedTrustRootFiles(t *testing.T) {
 		"internal/service/preview.go",         // 预览与写路径的同口径镜像
 		"internal/domain/trigger.go",          // SteerActorAllowed 判定本身
 		"internal/service/daemonio_steer.go",  // 注入投递的归属与降级
+		// MISON-48：治理写面 agent 可达收口（project.visibility_manage /
+		// workspace.config_manage / run.dispatch 的挂载与判定，跨项目移动升级判定）。
+		"internal/service/issue.go",  // 跨项目移动的 gate.trust_config 升级判定
+		"internal/handler/domain.go", // workspace 写侧与 POST /runs 的 guard 挂载
+		"internal/handler/issue.go",  // issue.source 不再从请求体收
 	}
 	for _, p := range paths {
 		class, cats := ClassGateFromPaths([]string{p})
@@ -146,7 +154,11 @@ func TestCatalogCoversNamedTrustRootFiles(t *testing.T) {
 // critical。以后新增信任根站点而没进目录，这条测试立刻变红，而不是静默落在
 // 目录外——这是 P2-B 唯一能自我维持的修法（点名清单本身会被绕过）。
 func TestCatalogCoversTrustRoots(t *testing.T) {
-	trustRootMarkers := []string{"VerbGate", "VerbSkillBind", "SteerActorAllowed"}
+	// MISON-48：治理写面的三个新动词进标记词表——以后哪个文件引用它们而没被目录
+	// 认成 critical，这条测试立刻变红。（integration.manage 一族还差 feishu 挂载点
+	// 入目录才能加进标记，口径缺口随 MISON-50 的守卫盲区一并跟进。）
+	trustRootMarkers := []string{"VerbGate", "VerbSkillBind", "SteerActorAllowed",
+		"VerbProjectVisibility", "VerbWorkspaceConfig", "VerbRunDispatch"}
 	refsTrustRoot := func(text string) bool {
 		for _, m := range trustRootMarkers {
 			if strings.Contains(text, m) {

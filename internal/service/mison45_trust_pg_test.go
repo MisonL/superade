@@ -22,6 +22,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+
 	"github.com/superade/superade/internal/authz"
 	"github.com/superade/superade/internal/crypto"
 	"github.com/superade/superade/internal/domain"
@@ -266,45 +268,48 @@ func TestMison45VerifyTrustGrantIsAdminOnly(t *testing.T) {
 	pr, _ := p.registerPR(run.ID, PRInput{URL: m45EvilURL, HeadSHA: prTestHead, Reason: "对账导出"})
 	repoID := pr.RepoID
 
-	// agent 调 verify：webhook 配置动作照做，但不授信（否则等于实现方给自己签发证据源，
-	// 绕过 MISON-48 对 verify 动词的收口在这里不成立也必须成立）。
-	out, err := p.svc.VerifyRepo(ctx, p.agent1, repoID)
-	if err != nil {
-		t.Fatalf("agent verify: %v", err)
+	// MISON-48：verify 整口收 integration.manage（user-only + owner/admin）——agent
+	// 调 verify 一律 403，拒绝无痕：不外呼校验（不烧仓库凭据）、不落 repo_webhook、
+	// 不授信（否则等于实现方给自己签发证据源；MISON-45 时验的是"照做但不授信"，
+	// 收口后连照做都不给）。
+	if _, err := p.svc.VerifyRepo(ctx, p.agent1, repoID); err == nil {
+		t.Fatal("agent verify 必须 403")
+	} else if se := mustSvcErr(t, err); se.Status != 403 {
+		t.Fatalf("agent verify = %d/%s, want 403", se.Status, se.Code)
 	}
-	if out["evidence_trusted"] != false {
-		t.Fatalf("agent verify 后仍授信: %v", out)
+	if tv.pingCalls != 0 {
+		t.Fatalf("被拒的 verify 不该外呼 token 校验: ping=%d", tv.pingCalls)
 	}
-	// agent 缺的是授权那半，note 不能引导它去"绑凭据再试"（它绑了也转正不了）。
-	if out["trust_blocker"] != "actor_not_admin_user" {
-		t.Fatalf("agent verify 的受阻原因 = %v, want actor_not_admin_user", out["trust_blocker"])
+	if _, herr := p.q.GetRepoWebhookByRepo(ctx, repoID); !errors.Is(herr, pgx.ErrNoRows) {
+		t.Fatalf("被拒的 verify 不得落 repo_webhook 行: %v", herr)
 	}
-	if tv.pingCalls != 1 {
-		t.Fatalf("verify 应做了 token 校验: ping=%d", tv.pingCalls)
+	repoBefore, rerr := p.q.GetRepo(ctx, sqlc.GetRepoParams{WorkspaceID: p.ws, ID: repoID})
+	if rerr != nil || repoBefore.EvidenceTrusted {
+		t.Fatalf("被拒的 verify 不得改授信: %+v err=%v", repoBefore, rerr)
 	}
 
-	// 非 owner/admin 的真人调 verify：同样不授信。
+	// 非 owner/admin 的真人调 verify：同属 integration.manage 角色矩阵，403。
 	member := authz.Subject{ActorType: string(domain.ActorUser), ActorID: "user-member",
 		ExplicitRole: "member", WorkspaceID: p.ws}
-	if out, err = p.svc.VerifyRepo(ctx, member, repoID); err != nil || out["evidence_trusted"] != false {
-		t.Fatalf("member verify = %v err=%v, want evidence_trusted=false", out, err)
-	}
-	if out["trust_blocker"] != "actor_not_admin_user" {
-		t.Fatalf("member verify 的受阻原因 = %v, want actor_not_admin_user", out["trust_blocker"])
+	if _, err := p.svc.VerifyRepo(ctx, member, repoID); err == nil {
+		t.Fatal("member verify 必须 403")
+	} else if se := mustSvcErr(t, err); se.Status != 403 {
+		t.Fatalf("member verify = %d/%s, want 403", se.Status, se.Code)
 	}
 
 	// token 校验不过：422，不授信，也不留下半成品。
 	tv.pingErr = errors.New("401 unauthorized")
-	if _, err = p.svc.VerifyRepo(ctx, p.admin, repoID); err == nil {
+	if _, terr := p.svc.VerifyRepo(ctx, p.admin, repoID); terr == nil {
 		t.Fatal("token 校验失败必须报错")
-	} else if se := mustSvcErr(t, err); se.Status != 422 || se.Code != "repo_token_invalid" {
+	} else if se := mustSvcErr(t, terr); se.Status != 422 || se.Code != "repo_token_invalid" {
 		t.Fatalf("token 失败 = %d/%s", se.Status, se.Code)
 	}
 	tv.pingErr = nil
 
 	// 管理员 + token 校验通过，但该 repo 还没绑定托管凭据：不转正。缺这一半，管理员对
 	// 匿名可达的公共仓库一次 Ping 成功，就把 agent 挑好的 host 变成了证据源。
-	if out, err = p.svc.VerifyRepo(ctx, p.admin, repoID); err != nil || out["evidence_trusted"] != false {
+	out, err := p.svc.VerifyRepo(ctx, p.admin, repoID)
+	if err != nil || out["evidence_trusted"] != false {
 		t.Fatalf("无凭据的 admin verify = %v err=%v, want 不转正", out, err)
 	}
 	note, _ := out["trust_note"].(string)

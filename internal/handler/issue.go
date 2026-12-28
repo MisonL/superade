@@ -20,7 +20,9 @@ type issueReq struct {
 	CIMode       string `json:"ci_mode"`
 	AssigneeType string `json:"assignee_type"`
 	AssigneeID   string `json:"assignee_id"`
-	Source       string `json:"source"`
+	// MISON-48：source 不再从请求体收。im/webhook/autopilot 是服务端对「这条 issue
+	// 从哪个入口进来」的认定，只能由对应服务端流程自己落（入站建单 createIssueInTx、
+	// 门返工单）；HTTP 建单一律 manual。请求体带 source 会被未知字段拒绝。
 }
 
 func (h *Handler) createIssue(w http.ResponseWriter, r *http.Request, _ context.Context, p *identity.Principal) {
@@ -32,7 +34,7 @@ func (h *Handler) createIssue(w http.ResponseWriter, r *http.Request, _ context.
 	iss, err := h.domain.CreateIssue(r.Context(), sub, service.CreateIssueInput{
 		ProjectID: req.ProjectID, Title: req.Title, Description: req.Description,
 		Status: req.Status, Priority: req.Priority, Acceptance: req.Acceptance,
-		CIMode: req.CIMode, Source: req.Source,
+		CIMode:   req.CIMode, // source 留空：服务端按入口落 manual
 		Assignee: service.AssigneeInput{Type: req.AssigneeType, ID: req.AssigneeID},
 	})
 	if err != nil {

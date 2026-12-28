@@ -33,7 +33,8 @@ func (h *Handler) RegisterDomain(mux *http.ServeMux) {
 		mux.HandleFunc("GET /api/v1/daemon/ws", h.handleDaemonWS)
 	}
 
-	mux.HandleFunc("PATCH /api/v1/workspaces/{id}", h.Require(authz.VerbUpdate, "workspace", "id", h.updateWorkspace))
+	// MISON-48：workspace 名称/settings 写侧 user-only（agent token 403，角色矩阵不变）。
+	mux.HandleFunc("PATCH /api/v1/workspaces/{id}", h.Require(authz.VerbWorkspaceConfig, "workspace", "id", h.updateWorkspace))
 	mux.HandleFunc("DELETE /api/v1/workspaces/{id}", h.Require(authz.VerbDelete, "workspace", "id", h.deleteWorkspace))
 
 	mux.HandleFunc("POST /api/v1/projects", guard(authz.VerbCreate, "project", h.createProject))
@@ -58,7 +59,9 @@ func (h *Handler) RegisterDomain(mux *http.ServeMux) {
 	mux.HandleFunc("DELETE /api/v1/comments/{id}", guard(authz.VerbDelete, "comment", h.deleteComment))
 	mux.HandleFunc("GET /api/v1/comments/{id}/trigger-outcomes", guard(authz.VerbRead, "trigger_outcome", h.listTriggerOutcomes))
 
-	mux.HandleFunc("POST /api/v1/runs", guard(authz.VerbCreate, "run", h.createRun))
+	// MISON-48：派 run 是人工调度面（协作起 run 走评论触发的 wake/pass_on 路径，
+	// 有 trigger comment 归属）；agent 替他人入队一律 403。服务层同 verb 再核一道。
+	mux.HandleFunc("POST /api/v1/runs", guard(authz.VerbRunDispatch, "run", h.createRun))
 	mux.HandleFunc("GET /api/v1/runs", guard(authz.VerbRead, "run", h.listRuns))
 	mux.HandleFunc("POST /api/v1/runs/recover-expired", guard(authz.VerbWrite, "run", h.recoverExpired))
 	mux.HandleFunc("GET /api/v1/runs/{id}", guard(authz.VerbRead, "run", h.getRun))
