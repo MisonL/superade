@@ -20,7 +20,9 @@
 //     注意 git worktree prune 的作用域是整个所绑仓库的注册表（不只 superade 的）：它只删指向已消失
 //     目录的注册，不删任何工作树内容，可能顺带清掉其他来源的悬挂注册（如指向未挂载外置盘的）；
 //   - 非终态退出保留现场的副本由 daemon 把租约推到 now+保留窗口（RetainLease）：窗口从进入保留
-//     状态起算，而不是从副本创建起算，保证 blocked 现场在答复续跑前不被收掉；
+//     状态起算，而不是从副本创建起算，保证 blocked 现场在答复续跑前不被收掉；占用中的续租单调
+//     （只延长不缩短，取 now+TTL 与既有租约的较大者），RetainLease 推长的窗口不会被并发的
+//     active 续租改短；
 //   - dry-run 先列出完整动作清单再执行；失败逐条落报告与日志，不静默吞。
 package gc
 
@@ -64,7 +66,7 @@ const (
 )
 
 // Manifest 是一个工作副本的旁车清单：归属（CreatedBy/RunID）+ 形态 + 回收所需信息（RepoDir/Branch）
-// + 活跃租约（LeaseUntil；daemon 每轮 GC 给占用中的副本续租，进程崩溃后自然过期）。
+// + 活跃租约（LeaseUntil；daemon 每轮 GC 给占用中的副本续租，只延长不缩短，进程崩溃后自然过期）。
 type Manifest struct {
 	Schema      int       `json:"schema"`
 	CreatedBy   string    `json:"created_by"`
@@ -455,12 +457,22 @@ func decideAndAct(ctx context.Context, root string, c candidate, opts Options, n
 			if ttl <= 0 {
 				ttl = defaultLeaseTTL
 			}
-			ref := *m
-			ref.LeaseUntil = now.Add(ttl).UTC()
-			if werr := WriteManifest(c.dir, ref); werr != nil {
-				reason += "；续租写入失败: " + werr.Error()
+			// 续租单调（MISON-54 F6）：占用中续租只把 lease_until 往后推，不缩短既有更长租约。
+			// run 非终态退出时 retainWorkcopy 已把租约推到「此刻 + 保留窗口」，而它置位
+			// rh.finished / 摘出占用表之前若恰有一轮 gcPass 快照到 active，无条件覆写会把刚承诺
+			// 的保留窗口改短成 now+3×GCInterval（blocked 现场提前被收）。取「不短于既有值」后，
+			// 无论快照是否撞上退出时刻都不会改短——保留窗口只由 RetainLease 决定。
+			next := now.Add(ttl).UTC()
+			if next.After(m.LeaseUntil) {
+				ref := *m
+				ref.LeaseUntil = next
+				if werr := WriteManifest(c.dir, ref); werr != nil {
+					reason += "；续租写入失败: " + werr.Error()
+				} else {
+					reason += "；已续租至 " + ref.LeaseUntil.Format(time.RFC3339)
+				}
 			} else {
-				reason += "；已续租至 " + ref.LeaseUntil.Format(time.RFC3339)
+				reason += "；既有租约更长（到 " + m.LeaseUntil.Format(time.RFC3339) + "），不改短"
 			}
 		}
 		rep.note(opts, Action{Dir: c.dir, RunID: m.RunID, Kind: m.Kind, Decision: "keep_active", Reason: reason})

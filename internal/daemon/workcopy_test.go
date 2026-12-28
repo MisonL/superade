@@ -6,6 +6,7 @@ package daemon
 
 import (
 	"context"
+	"errors"
 	"log"
 	"os"
 	"os/exec"
@@ -515,4 +516,43 @@ func TestRetainWorkcopyKeepsParkedCopyAcrossGC(t *testing.T) {
 	if _, serr := os.Lstat(workdir); !os.IsNotExist(serr) {
 		t.Fatalf("租约到期后应被回收: %v", serr)
 	}
+}
+
+// TestPrepareWorkdirFirstWriteFailureCleansEmptyDir 钉住 MISON-54 同批项：MkdirAll 之后的首次
+// 写归属清单自身失败（磁盘满/权限）不能留下「空的无清单目录」——那种目录 GC 只能按
+// kept_unmarked 保留，永远收不到。失败路径补一次 RemoveCreatedUnit（归属证据判据不变：
+// 只有空目录或带本 run 清单的半成品才删，非空无主目录仍拒绝）。写清单失败在单测里没有
+// 自然触发点，经 writeWorkdirManifest 注入。
+func TestPrepareWorkdirFirstWriteFailureCleansEmptyDir(t *testing.T) {
+	orig := writeWorkdirManifest
+	t.Cleanup(func() { writeWorkdirManifest = orig })
+	writeWorkdirManifest = func(string, gc.Manifest) error { return errors.New("写归属清单失败（注入）") }
+
+	t.Run("平铺布局", func(t *testing.T) {
+		c := gcClient(t, t.TempDir(), "")
+		runID := "01RUNWFAILFLAT00000000F7"
+		workdir := filepath.Join(c.cfg.Workdir, runID)
+		if err := c.prepareWorkdir(context.Background(), workdir, runID, false); err == nil {
+			t.Fatal("注入写清单失败后 prepareWorkdir 应报错")
+		}
+		if _, serr := os.Lstat(workdir); !os.IsNotExist(serr) {
+			t.Fatalf("首次写清单失败后不应留下空的无清单目录: %v", serr)
+		}
+	})
+
+	t.Run("隔离布局", func(t *testing.T) {
+		c := gcClient(t, t.TempDir(), "")
+		runID := "01RUNWFAILISO00000000F8"
+		ws := c.cfg.WorkspaceID
+		workdir := filepath.Join(c.cfg.Workdir, ws, runID)
+		if err := c.prepareWorkdir(context.Background(), workdir, runID, true); err == nil {
+			t.Fatal("注入写清单失败后 prepareWorkdir 应报错")
+		}
+		if _, serr := os.Lstat(workdir); !os.IsNotExist(serr) {
+			t.Fatalf("隔离布局不应留下空的无清单目录: %v", serr)
+		}
+		if _, serr := os.Lstat(filepath.Join(c.cfg.Workdir, ws)); !os.IsNotExist(serr) {
+			t.Fatalf("空分区目录应随之清掉: %v", serr)
+		}
+	})
 }

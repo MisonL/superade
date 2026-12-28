@@ -859,6 +859,11 @@ func dirIsEmpty(dir string) bool {
 	return err == nil && len(entries) == 0
 }
 
+// writeWorkdirManifest 是 prepareWorkdir 落首次归属清单（kind=plain）的写入口。提成包级变量
+// 只为测试注入「写清单自身失败」（磁盘满/权限在单测里没有可复现的自然触发点）；生产路径恒为
+// gc.WriteManifest。清单写成功之后的失败不在此列——那时目录已有归属，GC 认得、收得掉（MISON-40 F4）。
+var writeWorkdirManifest = gc.WriteManifest
+
 // prepareWorkdir 准备隔离工作目录并写归属清单（MISON-40）：
 //   - 已有本 run 的完成态工作副本（清单 kind=worktree/clone）→ 复用（blocked 续跑/中断续跑）；
 //   - 已有本 run 的目录但只是半成品（kind=plain：隔离单元空壳或上次拉起中途失败）→
@@ -904,20 +909,36 @@ func (c *Client) prepareWorkdir(ctx context.Context, workdir, runID string, isol
 	// MISON-40 F4：先建目录并落归属标记，再做 git 动作——中途失败留下的是「有清单的半成品」，
 	// GC 认得、收得掉；先建副本后写清单的旧序在写清单失败时会留下永久无主残账（worktree 注册与
 	// superade/run/<runID> 分支都在，却没有清单，Release/Pass 都不敢碰）。
+	// MISON-54：MkdirAll / 首次写清单自身失败（磁盘满、权限）时目录已建出却还没有归属清单，
+	// 之后 GC 只能按 kept_unmarked 永久留着——失败路径上收掉它。RemoveCreatedUnit 的归属证据
+	// 判据不变：只有空目录或带本 run 清单的半成品才删，非空无主目录（崩溃现场）拒绝并留日志。
+	// 分区键按目录布局取：隔离单元 root/<ws>/<runID>，平铺 root/<runID>。
+	partition := ""
+	if isolated {
+		partition = ws
+	}
+	cleanupUnmarked := func() {
+		if rerr := gc.RemoveCreatedUnit(c.cfg.Workdir, partition, runID); rerr != nil {
+			c.log.Printf("daemon: run %s 工作目录准备失败后未清理目录（保留既有内容）: %v", runID, rerr)
+		}
+	}
 	mode := os.FileMode(0o755)
 	if isolated {
 		mode = 0o700
 	}
 	if err := os.MkdirAll(workdir, mode); err != nil {
+		cleanupUnmarked()
 		return err
 	}
 	if isolated {
 		// git 按 umask 建目录会丢权限的情况在此一并兜住：隔离单元必须 0700（MISON-12）。
 		if cerr := os.Chmod(workdir, 0o700); cerr != nil {
+			cleanupUnmarked()
 			return fmt.Errorf("隔离目录 0700 权限设置失败: %w", cerr)
 		}
 	}
-	if werr := gc.WriteManifest(workdir, gc.Manifest{RunID: runID, WorkspaceID: ws, Kind: gc.KindPlain}); werr != nil {
+	if werr := writeWorkdirManifest(workdir, gc.Manifest{RunID: runID, WorkspaceID: ws, Kind: gc.KindPlain}); werr != nil {
+		cleanupUnmarked()
 		return fmt.Errorf("写归属清单失败: %w", werr)
 	}
 	// finish 把清单升级到实际形态（worktree/clone）；plain 已写好，无需再写。
