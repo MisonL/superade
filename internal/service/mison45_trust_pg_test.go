@@ -221,6 +221,12 @@ func TestMison45AdminVerifyPromotesRepoToEvidenceSource(t *testing.T) {
 	if err != nil || !repo.EvidenceTrusted {
 		t.Fatalf("转正后 repo = %+v err=%v", repo, err)
 	}
+	// 转正必须留得开审计：处置要看清"谁把哪条 repo 转成了受信证据源"。
+	verifyEv := lastEvent(t, p.events(p.ws), "repo.verify")
+	if pl := eventPayload(t, verifyEv); pl["evidence_trusted"] != true ||
+		pl["evidence_trust_promoted"] != true {
+		t.Fatalf("repo.verify 审计载荷 = %v", pl)
+	}
 
 	// 同 head 重放登记：unknown 是临时态，受信后即重算分级（MISON-39 的重放重算机制
 	// 正好接住这里）——不用重新推提交就能回到正路。
@@ -269,6 +275,10 @@ func TestMison45VerifyTrustGrantIsAdminOnly(t *testing.T) {
 	if out["evidence_trusted"] != false {
 		t.Fatalf("agent verify 后仍授信: %v", out)
 	}
+	// agent 缺的是授权那半，note 不能引导它去"绑凭据再试"（它绑了也转正不了）。
+	if out["trust_blocker"] != "actor_not_admin_user" {
+		t.Fatalf("agent verify 的受阻原因 = %v, want actor_not_admin_user", out["trust_blocker"])
+	}
 	if tv.pingCalls != 1 {
 		t.Fatalf("verify 应做了 token 校验: ping=%d", tv.pingCalls)
 	}
@@ -278,6 +288,9 @@ func TestMison45VerifyTrustGrantIsAdminOnly(t *testing.T) {
 		ExplicitRole: "member", WorkspaceID: p.ws}
 	if out, err = p.svc.VerifyRepo(ctx, member, repoID); err != nil || out["evidence_trusted"] != false {
 		t.Fatalf("member verify = %v err=%v, want evidence_trusted=false", out, err)
+	}
+	if out["trust_blocker"] != "actor_not_admin_user" {
+		t.Fatalf("member verify 的受阻原因 = %v, want actor_not_admin_user", out["trust_blocker"])
 	}
 
 	// token 校验不过：422，不授信，也不留下半成品。
@@ -295,7 +308,8 @@ func TestMison45VerifyTrustGrantIsAdminOnly(t *testing.T) {
 		t.Fatalf("无凭据的 admin verify = %v err=%v, want 不转正", out, err)
 	}
 	note, _ := out["trust_note"].(string)
-	if out["repo_has_credentials"] != false || !strings.Contains(note, "凭据") {
+	if out["repo_has_credentials"] != false || out["trust_blocker"] != "no_credentials" ||
+		!strings.Contains(note, "凭据") {
 		t.Fatalf("无凭据必须留可见说明: %v", out)
 	}
 

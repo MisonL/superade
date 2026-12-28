@@ -748,6 +748,9 @@
     调用者过 `gate.trust_config`（workspace owner/admin 的真人）。agent 或普通成员调 verify
     只配置 webhook、不授信任，响应里 `evidence_trusted=false` 并留 `trust_note` 说明缺哪一半。
     管理员转正后同 head 幂等重放即重算分级（复用 MISON-39 的 unknown 重放重算），无须重推提交。
+    未授信时响应给出 `trust_blocker`（`token_unverified` / `actor_not_admin_user` /
+    `no_credentials`）与对应 `trust_note`，按缺的那一半如实说明，不提示调用者做不到的动作；
+    转正动作与 blocker 一并写进 `repo.verify` 审计载荷。
     verify 动词的 agent 可达收口另见 MISON-48，本条不依赖它成立。
   - 部署口径与**已知残留**：默认 TRUE 是兼容选择，代价是漏洞窗口期（MISON-39 至本单）由
     agent 自建的存量行升级后仍受信，本轮无法追溯区分来源。收紧办法见

@@ -261,7 +261,10 @@ crypto/中间件）、数据库迁移 DDL（migrations/）、run 状态机与验
     配置，所以自建行必须管理员先配凭据；否则对匿名可达的公共仓库一次 Ping 成功就把
     agent 挑好的 host 签发出了证据源）、调用者过 `gate.trust_config`（user 且 workspace
     owner/admin）才写 TRUE；agent 或普通成员调 verify 只完成 webhook 配置、不授信
-    （verify 动词本身的 agent 可达收口在 MISON-48，本条不依赖它成立）。P1a 生产只装配
+    （verify 动词本身的 agent 可达收口在 MISON-48，本条不依赖它成立）。未授信时响应带
+    `trust_blocker`（`token_unverified` / `actor_not_admin_user` / `no_credentials`）与
+    对应 `trust_note`，按"缺哪一半"如实说——不给调用者提示它做不到的动作；转正与
+    blocker 都写进 `repo.verify` 审计载荷。P1a 生产只装配
     GitLab/Gitee 适配器，`codeup/coding/generic_http` 的自建行 verify 必 422、因此恒
     未受信——方向 fail closed，与「首批托管 GitLab+Gitee」一致。
   - 幂等重放接住转正：unknown 是临时态，管理员 verify 后同 head 重登即重算分级（复用

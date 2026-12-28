@@ -603,27 +603,27 @@ func (s *Service) VerifyRepo(ctx context.Context, sub authz.Subject, repoID stri
 	trusted := repo.EvidenceTrusted
 	trustPromoted := false
 	hasCreds := repo.AuthSecretID != nil && strings.TrimSpace(*repo.AuthSecretID) != ""
-	if tokenVerified && !trusted && hasCreds {
-		if aerr := s.authorize(ctx, sub, authz.VerbGateTrust, "repo", repo.ID); aerr == nil {
-			updated, uerr := q.SetRepoEvidenceTrusted(ctx, sqlc.SetRepoEvidenceTrustedParams{
-				WorkspaceID: wsID, ID: repo.ID, EvidenceTrusted: true,
-			})
-			if uerr != nil {
-				return nil, newError(httpStatusInternal, "set_repo_trust", uerr.Error())
-			}
-			trusted = updated.EvidenceTrusted
-			trustPromoted = true
+	// 授权结果单独算出来：note 要说清"卡在哪一半"。否则 member 会被提示"绑个凭据
+	// 再 verify 就行"，而它绑了凭据也转正不了——授权这关本来就过不去。
+	canGrant := !trusted && s.authorize(ctx, sub, authz.VerbGateTrust, "repo", repo.ID) == nil
+	if tokenVerified && !trusted && hasCreds && canGrant {
+		updated, uerr := q.SetRepoEvidenceTrusted(ctx, sqlc.SetRepoEvidenceTrustedParams{
+			WorkspaceID: wsID, ID: repo.ID, EvidenceTrusted: true,
+		})
+		if uerr != nil {
+			return nil, newError(httpStatusInternal, "set_repo_trust", uerr.Error())
 		}
+		trusted = updated.EvidenceTrusted
+		trustPromoted = true
 	}
 	out["evidence_trusted"] = trusted
 	out["trust_promoted"] = trustPromoted
 	out["repo_has_credentials"] = hasCreds
-	if !trusted && tokenVerified {
-		if !hasCreds {
-			out["trust_note"] = "token 可达，但该 repo 未绑定托管凭据（auth_secret_id 由部署侧写入）；" +
-				"先绑定凭据再 verify 才能转正为受信证据源（MISON-45）"
-		} else {
-			out["trust_note"] = "token 已验证，但转正受信需 workspace owner/admin 的用户身份（MISON-45）"
+	if !trusted {
+		note, why := trustHint(tokenVerified, hasCreds, canGrant)
+		if note != "" {
+			out["trust_note"] = note
+			out["trust_blocker"] = why
 		}
 	}
 	secretID, plaintext, err := s.ensureWebhookSecret(ctx, wsID, repo.ID)
@@ -665,6 +665,25 @@ func (s *Service) VerifyRepo(ctx context.Context, sub authz.Subject, repoID stri
 		map[string]any{"webhook_configured": hook["configured"],
 			"evidence_trusted": trusted, "evidence_trust_promoted": trustPromoted})
 	return out, nil
+}
+
+// trustHint 说明"这次 verify 为什么没把 repo 转正为受信证据源"，并给出可执行的下一步。
+// 三条件各自缺哪一条就说什么，别把做不到的动作提示给调用者（member 被告知"绑凭据再
+// verify 就行"是误导——它的授权本来就不过）。返回 ("", "") 表示无需说明。
+func trustHint(tokenVerified, hasCreds, canGrant bool) (note, blocker string) {
+	switch {
+	case !tokenVerified:
+		return "未完成凭据校验（vcs 客户端不支持 Ping），因此不转正受信源；" +
+			"GitLab/Gitee 适配器支持校验（MISON-45）", "token_unverified"
+	case !canGrant:
+		return "转正受信需 workspace owner/admin 的用户身份（gate.trust_config），" +
+			"当前调用者不具备；本次仅完成 webhook 配置（MISON-45）", "actor_not_admin_user"
+	case !hasCreds:
+		return "token 已验证且调用者有权，但该 repo 未绑定托管凭据（auth_secret_id 由部署侧写入，" +
+			"代码无写入口）；先绑定凭据再 verify 即可转正（MISON-45）", "no_credentials"
+	default:
+		return "", ""
+	}
 }
 
 // ensureWebhookSecret 幂等生成仓库回调密钥：已有 webhook.secret_ref 时解出复用，
