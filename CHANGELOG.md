@@ -379,6 +379,16 @@
 
 ### Changed
 
+- **CI/发版工作流的 action 钉到不可变 commit SHA**（MISON-52，来源 MISON-42 Verifier
+  评审留档 F-4）：`.github/workflows/` 内全部 `uses:` 由浮动 tag 改为 40 位 commit SHA
+  并保留版本名行尾注释——`actions/checkout` `3d3c42e5…`（v7.0.1）、`actions/setup-go`
+  `d8cbb804…`（v7.1.0）、`actions/setup-node` `49933ea5…`（v4.4.0，仅钉不升 major）、
+  `softprops/action-gh-release` `4b16ca36…`（v3.1.1）。钉的即浮动 tag 当时的解析结果，
+  行为零变化；动机是浮动 major tag 会让实际执行的代码在两次评审之间移动（评审 F-3：#9
+  的 head 早于 v3.1.1 发布，评审描述与 head 上曾执行的已非同一份代码）。v0.2.0 发版链路
+  里 action-gh-release 执行的即 Verifier 核过 `action.yml` 的 v3.1.1，MISON-44
+  「记下 `@v3` 当时解析到的版本」就此固定。`dependabot.yml` 已开 `github-actions`
+  生态，钉 SHA 后照常提 bump PR。
 - **依赖基线收口**（MISON-42，M3.1-D）：清掉自 12-23 挂着的 5 条 dependabot PR，逐条读上游
   changelog 与破坏性变更后合入，依赖线上不再有长期 open 的升级 PR；升级带来的安全修复单列在下面的
   `### Security` 段。
@@ -399,7 +409,10 @@
     `softprops/action-gh-release` v2 → v3（三者都跑在 Node 24 运行时，hosted runner 下限
     v2.327.1，`ubuntu-latest` 满足）。checkout v6 起 `persist-credentials` 不再写仓库本地
     git config、改存 `$RUNNER_TEMP` 下独立文件，本仓工作流没有需要认证 git 的 step；
-    v7 拦的是 `pull_request_target` / `workflow_run` 检出 fork PR，本仓触发器用不到这条路径。
+    fork PR 检出限制（`pull_request_target` / `workflow_run` 检出 fork 代码需显式
+    `allow-unsafe-pr-checkout`）不是这跳 v4 → v7 引入的行为差异：checkout v4.4.0
+    （2026-07-20，与 v5.1.0 / v6.1.0 同批）已 backport 该变更，升级前 `@v4` 就解析到
+    v4.4.0、main 本就跑在这条限制下；本仓触发器（push + pull_request）也用不到这条路径。
     发版链路里 `softprops/action-gh-release@v3` 的首次真实执行发生在下一个 `v*` tag push
     （MISON-44 v0.2.0），失败按 revert 回 v2 重打 tag 处理。
 - **`github.com/jackc/pgx/v5` 5.13.0 → 5.14.1**（MISON-53 跟进，安全升级见下面的 `### Security` 段）：
