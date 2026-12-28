@@ -83,7 +83,8 @@ SET state = $4,
     ended_at        = COALESCE(sqlc.narg('ended_at'), ended_at),
     attempt         = COALESCE(sqlc.narg('attempt'), attempt),
     next_attempt_at = COALESCE(sqlc.narg('next_attempt_at'), next_attempt_at),
-    runtime_id      = COALESCE(sqlc.narg('runtime_id'), runtime_id)
+    runtime_id      = COALESCE(sqlc.narg('runtime_id'), runtime_id),
+    cancel_requested_at = COALESCE(sqlc.narg('cancel_requested_at'), cancel_requested_at)
 WHERE workspace_id = $1 AND id = $2 AND state = $3
 RETURNING *;
 
@@ -154,10 +155,28 @@ SELECT r.id, r.workspace_id, r.state
 FROM lease l
 JOIN run r ON r.id = l.run_id
 WHERE l.workspace_id = $1 AND l.expires_at <= $2
-  -- 只看在占用态/取消中的 run：已释放的租约行会长期留着（见 ReleaseLease），
+  -- 只看在占用态的 run：已释放的租约行会长期留着（见 ReleaseLease），
   -- 不过滤会让每次回收都重扫历史租约。
-  AND r.state IN ('claimed', 'preparing', 'working', 'interrupted', 'cancelling')
+  -- cancelling 不在这里（MISON-51）：它的收口交给 ListLeaselessCancellingRuns 的
+  -- ack 窗口扫尾——租约到点不等于 daemon 收不完进程树（fenceEpochOnly 明确迟到 ack
+  -- 仍有效），按"进入 cancelling 的时刻 + 窗口"判定才不会把有效 ack 抢在前面，
+  -- 也不会像旧的 lease_expired 直收那样丢掉原始取消意图的来源与收口留痕。
+  AND r.state IN ('claimed', 'preparing', 'working', 'interrupted')
 FOR UPDATE OF l;
+
+-- name: ListLeaselessCancellingRuns :many
+-- MISON-51：无 live 租约的 cancelling run（ack 超时扫尾的候选集）。这些 run 的取消
+-- 意图不会再等到 daemon 回执（orphaned 被取消、持有者换机/改名后不再回连等），
+-- 由 RecoverExpiredLeases 同入口按 cancel_requested_at 的窗口收口。锚点为空的行
+-- （迁移前入态且回填失败的老数据）由扫尾逻辑退回 updated_at，不静默漏掉。
+SELECT r.* FROM run r
+WHERE r.workspace_id = $1
+  AND r.state = 'cancelling'
+  AND NOT EXISTS (
+    SELECT 1 FROM lease l WHERE l.run_id = r.id AND l.expires_at > $2
+  )
+ORDER BY COALESCE(r.cancel_requested_at, r.updated_at)
+LIMIT $3;
 
 -- name: NextRunEventSeq :one
 -- 服务端注入序列（live_note 等），只数 src='server' 的行；daemon 序列由 daemon 自管。

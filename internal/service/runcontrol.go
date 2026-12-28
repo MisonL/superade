@@ -33,9 +33,10 @@ package service
 //
 // 掉线补投：意图事件（run_event kind=cancel_requested / interrupt_requested）与
 // run 状态是持久的；daemon 重连后由 PendingRunControls + attach 应答把同一 request_id
-// 的意图补投，直到它回 ack（或租约过期由 recover-expired 兜底）。补投只投给租约上记着
-// 的那个 runtime（返修 F5）：同一 agent 有多个 runtime 时，让非持有者连上就替它回
-// no_record，等于把远端还在跑的 run 收成终态。
+// 的意图补投，直到它回 ack（或超窗后由 MISON-51 的 ack 超时扫尾按原始意图收口，
+// 见 sweepStalledCancelling）。补投只投给租约上记着的那个 runtime（返修 F5）：
+// 同一 agent 有多个 runtime 时，让非持有者连上就替它回 no_record，等于把远端还在跑
+// 的 run 收成终态。
 
 import (
 	"context"
@@ -69,11 +70,23 @@ const (
 	escalationUnknown    = "unknown"     // 旧版 daemon 没带 escalation
 )
 
+// 服务端扫尾收口的两种 escalation（MISON-51，无 daemon 回执时由服务端落）：
+//   - ack_timeout：进入 cancelling 后无 live 租约、超窗仍未等到回执——进程树按
+//     "未确认收干净"记录（残留下界 1，同 F2 的 no_record 口径，不谎报收干净）；
+//   - interrupt_reuse：取消来自 interrupted 挂起态，且该轮打断的 ack 已确认
+//     tree_gone=true——直接复用那条确认，不再多等一个窗口。
+const (
+	escalationAckTimeout     = "ack_timeout"
+	escalationInterruptReuse = "interrupt_reuse"
+)
+
 // 导出别名（外部测试与调用方按同一口径断言；值即内部常量）。
 const (
 	StopKindCancel             = stopKindCancel
 	StopKindInterrupt          = stopKindInterrupt
 	EscalationNoExecutor       = escalationNoExecutor
+	EscalationAckTimeout       = escalationAckTimeout
+	EscalationInterruptReuse   = escalationInterruptReuse
 	RunEventCancelRequested    = runEventCancelRequested
 	RunEventCancelAcked        = runEventCancelAcked
 	RunEventInterruptRequested = runEventInterruptRequested
@@ -169,6 +182,8 @@ func (s *Service) requestRunStop(
 			// 打断是控制面动作而不是 daemon 的进度写，不要求 epoch；代价是"这个 agent
 			// 只能动自己的 run"这条必须由 runStop 显式核（返修 F1），不能靠围栏代劳。
 			CollabDriven: true, CancelSource: source,
+			// 控制面自落 interrupt_requested；applyRunTransition 不再补写界标（返修 P1）。
+			InterruptIntentRecorded: true,
 		})
 		if aerr != nil {
 			return sqlc.Run{}, aerr
@@ -636,4 +651,144 @@ func fenceEpochOnly(ctx context.Context, q *sqlc.Queries, run sqlc.Run, epoch *i
 			withDetails("run_id", run.ID, "got_epoch", *epoch, "current_epoch", lease.Epoch)
 	}
 	return nil
+}
+
+// sweepStalledCancelling 是 cancelling 的与租约无关的 ack 超时扫尾（MISON-51），
+// 由 RecoverExpiredLeases 同事务、同入口调用（SPEC-P1-03 §3 取消收口的最后一道兜底）。
+//
+// 候选 = state='cancelling' 且没有 live 租约的 run（orphaned 被人工取消、持有者
+// 换机/改名后再取消——补投只发给租约上记着的 runtime，旧机器不再回连）。收口规则：
+//
+//   - 打断确认复用：取消来自 interrupted 挂起态，且最新一轮 interrupt_requested 与
+//     最新一条 interrupt_acked 按 request_id 配对、ack.tree_gone=true → 直接落
+//     cancelled（escalation=interrupt_reuse），不再多等一个窗口。复用的安全性：run
+//     仍在 cancelling 且取消前是 interrupted，说明 ack 之后没有执行体重启过——重启要
+//     走 interrupted→working，之后的新一轮打断会写新的 request_id、令配对失效。
+//   - 超窗：进入 cancelling（run.cancel_requested_at；回填缺失的极端老行退回
+//     updated_at）距今 >= cancelAckWindow 且没有可复用的确认 → 按原始意图落
+//     cancelled，escalation=ack_timeout、tree_gone=false、residual_pids=1（下界）——
+//     applyRunTransition 会顺带写 last_error_code=cancel_residual_process 的残留留痕
+//     （没确认收干净就不写收干净，与返修 F2 同一口径）。
+//   - 未超窗且无确认 → 不动：窗口内迟到的有效 ack 仍是第一优先（fenceEpochOnly 允许
+//     过期租约的 ack 落真结论），扫尾不许抢在有效确认前面。
+//   - live 租约的 cancelling 整类不在候选里：租约回收（ExpireLeases）也已不再处理
+//     它——一个 run 的 cancelling 收口只归扫尾一套机制，不存在两套兜底重复迁移。
+//
+// 落库统一走 applyRunTransition：终态审计带 cancel_source/cancel_escalation/
+// cancel_tree_gone、ended_at、租约收尾与工作副本 abandoned；再补一条 cancel_acked
+// run_event（沿用原始 request_id、server 序列），让回放与转录看得见"取消是怎么收的口"。
+func (s *Service) sweepStalledCancelling(
+	ctx context.Context, tx pgx.Tx, q *sqlc.Queries, wsID string, sub authz.Subject, res *RecoverResult,
+) error {
+	rows, err := q.ListLeaselessCancellingRuns(ctx, sqlc.ListLeaselessCancellingRunsParams{
+		WorkspaceID: wsID, ExpiresAt: s.now(), Limit: 200,
+	})
+	if err != nil {
+		return newError(httpStatusInternal, "list_leaseless_cancelling", err.Error())
+	}
+	now := s.now()
+	for _, run := range rows {
+		// 原始意图：request_id/source/reason 与取消前的状态（判定确认复用要用 from）。
+		var intent stopIntentEvent
+		if ev, ierr := q.LatestRunEventByKind(ctx, sqlc.LatestRunEventByKindParams{
+			RunID: run.ID, Kind: runEventCancelRequested,
+		}); ierr == nil {
+			_ = json.Unmarshal(ev.Payload, &intent)
+		}
+		source := intent.Source
+		if source == "" {
+			source = cancelSourceUnknown
+		}
+		reason := intent.Reason
+		if reason == "" {
+			reason = "cancelled"
+		}
+
+		var treeGone bool
+		var residual int
+		var escalation string
+		if interruptAckReusable(ctx, q, run.ID, intent) {
+			treeGone, residual, escalation = true, 0, escalationInterruptReuse
+		} else {
+			anchor := run.CancelRequestedAt
+			if anchor == nil {
+				anchor = &run.UpdatedAt
+			}
+			if now.Before(anchor.Add(s.cancelAckWindow)) {
+				continue // 未超窗：等可能的迟到 ack，下一轮扫尾再看
+			}
+			// 没有回执可依据：进程树按未确认收干净记录（下界 1），留痕必须看得见。
+			treeGone, residual, escalation = false, 1, escalationAckTimeout
+		}
+
+		out, aerr := s.applyRunTransition(ctx, tx, q, wsID, sub, run, TransitionInput{
+			To: domain.RunCancelled, Reason: reason,
+			// 扫尾是服务端驱动迁移，不主张"还在跑"（与其它服务端路径一致显式
+			// CollabDriven，MISON-51 返修 P3-5）：今天 RecoverExpiredLeases 顶部只放
+			// user/system、cancelling 的围栏也只作用于 agent，本标记不改变现有判定；
+			// 若将来放开 agent 触发回收，没有它会以 lease_epoch_required/lease_missing
+			// 把整个回收事务按同一行反复顶回去。
+			CollabDriven:     true,
+			CancelSource:     source,
+			CancelEscalation: escalation,
+			CancelTreeGone:   &treeGone,
+		})
+		if aerr != nil {
+			// 迟到 ack 已先把 run 收口（CAS 落空）：本条跳过，不算扫尾失败。
+			var se *Error
+			if errors.As(aerr, &se) && se.Code == "state_changed" {
+				continue
+			}
+			return aerr
+		}
+		if out.rejected != nil {
+			return out.rejected // cancelling→cancelled 无附加门，真触发说明边集变了
+		}
+		if err := s.appendServerEventTx(ctx, q, run.ID, runEventCancelAcked, stopAckEvent{
+			RequestID: intent.RequestID, Source: source, Reason: reason,
+			Escalation: escalation, TreeGone: treeGone, ResidualPIDs: residual,
+		}); err != nil {
+			return err
+		}
+		s.logf("service: run %s 取消收口兜底（escalation=%s tree_gone=%v 来源=%s）",
+			run.ID, escalation, treeGone, source)
+		res.Cancelled = append(res.Cancelled, run.ID)
+	}
+	return nil
+}
+
+// interruptAckReusable 报告该取消意图能否复用打断 ack 的"进程树已收干净"结论：
+// 取消的 from 必须是 interrupted，且最新一轮 interrupt_requested 与最新一条
+// interrupt_acked 按 request_id 配对、ack 报 tree_gone=true。旧 daemon 不带
+// request_id 的 ack（空串）不配对——宁可多等一个窗口，也不把无法归属的确认当事实。
+// 配对的完备性靠"任何入 interrupted 的路径都有 request_id 界标"成立（MISON-51 返修
+// P1）：控制面自落，通用 transitions 直推 `working → interrupted`（不经 runStop、
+// 无控制帧）由 applyRunTransition 补写新 request_id——被打断轮次之后的任何重启或
+// 人工再挂起都会让"最新一轮"换 id，旧确认不再可能被复用。from=orphaned 一律不复用
+// （orphaned 可能来自 working 失联，那条路径没有"树已收"的当轮确认）。
+func interruptAckReusable(ctx context.Context, q *sqlc.Queries, runID string, intent stopIntentEvent) bool {
+	if intent.From != domain.RunInterrupted {
+		return false
+	}
+	reqEv, rerr := q.LatestRunEventByKind(ctx, sqlc.LatestRunEventByKindParams{
+		RunID: runID, Kind: runEventInterruptRequested,
+	})
+	if rerr != nil {
+		return false
+	}
+	var req stopIntentEvent
+	if json.Unmarshal(reqEv.Payload, &req) != nil {
+		return false
+	}
+	ackEv, aerr := q.LatestRunEventByKind(ctx, sqlc.LatestRunEventByKindParams{
+		RunID: runID, Kind: runEventInterruptAcked,
+	})
+	if aerr != nil {
+		return false
+	}
+	var ack stopAckEvent
+	if json.Unmarshal(ackEv.Payload, &ack) != nil {
+		return false
+	}
+	return ack.RequestID != "" && req.RequestID == ack.RequestID && ack.TreeGone
 }

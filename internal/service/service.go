@@ -31,6 +31,13 @@ const (
 	maxLeaseTTL     = 10 * time.Minute
 )
 
+// DefaultCancelAckWindow 是取消 ack 的兜底窗口（MISON-51，SPEC-P1-03 §3）：
+// 进入 cancelling 后没有 live 租约、又超过该窗口仍没等到 daemon 回执的 run，
+// 按原始取消意图收口成 cancelled。取值放宽于租约 TTL（45s~10m 上限）：
+// 窗口内迟到的有效 ack 仍是第一优先（fenceEpochOnly 允许过期租约的 ack 落真结论），
+// 扫尾只在"持有者已不可能/不再会回执"的窄缝里兜底，不抢有效确认。
+const DefaultCancelAckWindow = 30 * time.Minute
+
 // Service 持有依赖；零值不可用，请用 New。
 type Service struct {
 	pool     *pgxpool.Pool
@@ -64,6 +71,10 @@ type Service struct {
 	// gateWindow 是 ADR-019 验收门降级窗口（MISON-39）：关键路径评审请求超时无结论
 	// 允许实现 agent 降级合并的计时长度；零值在 New 落默认 60m。
 	gateWindow time.Duration
+	// cancelAckWindow 是取消 ack 的兜底窗口（MISON-51）：进入 cancelling 后无 live
+	// 租约且超过该窗口的 run，由 RecoverExpiredLeases 按原始意图收口成 cancelled；
+	// 零值在 New 落默认 30m。
+	cancelAckWindow time.Duration
 }
 
 // Options 是可选依赖；缺省即安全默认（证据核验默认拒绝、租约 45s）。
@@ -100,6 +111,9 @@ type Options struct {
 	// GateDowngradeWindow 覆盖 ADR-019 验收门降级窗口（MISON-39）；零值 = 60m。
 	// 测试注入小值以确定性驱动"超时降级留痕"，生产默认不改。
 	GateDowngradeWindow time.Duration
+	// CancelAckWindow 覆盖取消 ack 兜底窗口（MISON-51）；零值 = 30m。
+	// 测试注入小值以确定性驱动"无租约的 cancelling 超窗收口"，生产默认不改。
+	CancelAckWindow time.Duration
 }
 
 // New 组装服务。pool 与 chain 必需：没有链密钥就写不出可验证的事件脊柱，
@@ -112,30 +126,34 @@ func New(pool *pgxpool.Pool, chain *audit.Appender, opts Options) (*Service, err
 		return nil, errors.New("service: nil audit appender (chain key required)")
 	}
 	s := &Service{
-		pool:           pool,
-		chain:          chain,
-		gate:           opts.Gate,
-		verify:         opts.Verifier,
-		leaseTTL:       opts.LeaseTTL,
-		now:            opts.Now,
-		vcs:            opts.VCS,
-		vcsTokens:      opts.VCSTokens,
-		steer:          opts.Steer,
-		ctrl:           opts.RunControl,
-		secrets:        opts.Secrets,
-		webhookBaseURL: opts.WebhookBaseURL,
-		log:            opts.Log,
-		metrics:        opts.Metrics,
-		modelHosts:     opts.ModelProviderHosts,
-		feishuBaseURL:  opts.FeishuBaseURL,
-		feishuCoalesce: opts.FeishuCoalesceWindow,
-		gateWindow:     opts.GateDowngradeWindow,
+		pool:            pool,
+		chain:           chain,
+		gate:            opts.Gate,
+		verify:          opts.Verifier,
+		leaseTTL:        opts.LeaseTTL,
+		now:             opts.Now,
+		vcs:             opts.VCS,
+		vcsTokens:       opts.VCSTokens,
+		steer:           opts.Steer,
+		ctrl:            opts.RunControl,
+		secrets:         opts.Secrets,
+		webhookBaseURL:  opts.WebhookBaseURL,
+		log:             opts.Log,
+		metrics:         opts.Metrics,
+		modelHosts:      opts.ModelProviderHosts,
+		feishuBaseURL:   opts.FeishuBaseURL,
+		feishuCoalesce:  opts.FeishuCoalesceWindow,
+		gateWindow:      opts.GateDowngradeWindow,
+		cancelAckWindow: opts.CancelAckWindow,
 	}
 	if s.feishuCoalesce <= 0 {
 		s.feishuCoalesce = defaultFeishuCoalesceWindow
 	}
 	if s.gateWindow <= 0 {
 		s.gateWindow = GateDowngradeWindowDefault
+	}
+	if s.cancelAckWindow <= 0 {
+		s.cancelAckWindow = DefaultCancelAckWindow
 	}
 	if s.gate == nil {
 		// 授权判定与 M4-C 同一套矩阵（authz.RBAC）：不在这里另立一套规则。

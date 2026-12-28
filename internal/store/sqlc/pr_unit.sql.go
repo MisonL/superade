@@ -1058,7 +1058,7 @@ const setRunUnitID = `-- name: SetRunUnitID :one
 UPDATE run
 SET unit_id = $3, updated_at = now()
 WHERE workspace_id = $1 AND id = $2
-RETURNING id, workspace_id, issue_id, agent_id, unit_id, state, attempt, head_sha, ci_mode, evidence_verified_by, evidence_head_sha, review_requested_at, idempotency_key, created_at, updated_at, runtime_id, trigger_comment_id, max_attempts, last_error_code, defer_reason, next_attempt_at, scheduled_at, evidence, started_at, ended_at
+RETURNING id, workspace_id, issue_id, agent_id, unit_id, state, attempt, head_sha, ci_mode, evidence_verified_by, evidence_head_sha, review_requested_at, idempotency_key, created_at, updated_at, runtime_id, trigger_comment_id, max_attempts, last_error_code, defer_reason, next_attempt_at, scheduled_at, evidence, started_at, ended_at, cancel_requested_at
 `
 
 type SetRunUnitIDParams struct {
@@ -1096,6 +1096,7 @@ func (q *Queries) SetRunUnitID(ctx context.Context, arg SetRunUnitIDParams) (Run
 		&i.Evidence,
 		&i.StartedAt,
 		&i.EndedAt,
+		&i.CancelRequestedAt,
 	)
 	return i, err
 }

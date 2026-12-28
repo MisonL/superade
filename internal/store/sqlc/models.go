@@ -485,6 +485,7 @@ type Run struct {
 	Evidence           []byte     `json:"evidence"`
 	StartedAt          *time.Time `json:"started_at"`
 	EndedAt            *time.Time `json:"ended_at"`
+	CancelRequestedAt  *time.Time `json:"cancel_requested_at"`
 }
 
 type RunCostCheck struct {
