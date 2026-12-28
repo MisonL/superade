@@ -190,10 +190,12 @@ func (s *Service) OfferableRuns(ctx context.Context, sub authz.Subject, runtimeI
 	return rows, nil
 }
 
-// requireAgentOwnsRun 是 WS 路径的纵深防御：agent 主体只能对自己的 run 上报。
+// requireAgentOwnsRun 是"agent 主体只能动自己名下的 run"这条归属判定的唯一实现：
+// WS 数据面上报（MISON-10）与 REST 侧的认领/续租/迁移/取消/打断（MISON-47）共用，
+// 不再各处写第二份。人类 actor 不受此限（控制面本来对人开放）。
 func requireAgentOwnsRun(sub authz.Subject, run sqlc.Run) error {
 	if sub.ActorType == string(domain.ActorAgent) && run.AgentID != sub.ActorID {
-		return errForbidden("not_your_run", "agent 只能上报自己名下的 run")
+		return errForbidden("not_your_run", "agent 只能操作自己名下的 run")
 	}
 	return nil
 }
@@ -334,7 +336,7 @@ func (s *Service) ReportRunEvent(ctx context.Context, sub authz.Subject, in RunE
 			return errConflict("run_not_occupied", "run 不在占用态，拒绝写入事件").
 				withDetails("run_id", run.ID, "state", run.State)
 		}
-		if err := s.fence(ctx, tx, run, &in.Epoch); err != nil {
+		if err := s.fence(ctx, tx, sub, run, &in.Epoch, ""); err != nil {
 			return err
 		}
 		if _, ierr := q.InsertDaemonRunEvent(ctx, sqlc.InsertDaemonRunEventParams{
@@ -411,7 +413,7 @@ func (s *Service) ReportRunUsage(ctx context.Context, sub authz.Subject, in RunU
 		if !domain.WindingDown(run.State) {
 			return errConflict("run_not_occupied", "run 不在占用态，拒绝上报用量")
 		}
-		if err := s.fence(ctx, tx, run, &in.Epoch); err != nil {
+		if err := s.fence(ctx, tx, sub, run, &in.Epoch, ""); err != nil {
 			return err
 		}
 		if _, ierr := q.InsertDaemonRunEvent(ctx, sqlc.InsertDaemonRunEventParams{
@@ -510,7 +512,7 @@ func (s *Service) AttachRun(ctx context.Context, sub authz.Subject, in RunAttach
 			return errConflict("run_not_occupied", "run 不在占用态，无需 attach").
 				withDetails("state", run.State)
 		}
-		if err := s.fence(ctx, tx, run, &in.Epoch); err != nil {
+		if err := s.fence(ctx, tx, sub, run, &in.Epoch, ""); err != nil {
 			return err
 		}
 		maxSeq, err := q.MaxDaemonRunEventSeq(ctx, run.ID)

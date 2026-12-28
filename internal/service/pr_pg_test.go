@@ -1014,10 +1014,12 @@ func TestPRRegisterSemantics(t *testing.T) {
 		t.Fatalf("unit_reference.external_url = %s", refURL)
 	}
 
-	// 同一 (repo, number) 被别的 run 占用 → 冲突（先于重放判定）
+	// 同一 (repo, number) 被别的 run 占用 → 冲突（先于重放判定）。
+	// MISON-47（评审返修 F1）后登记要过归属门：run2 属 agent-1，subject 用其归属
+	// agent——原用例借 agent-2 登记他人 run，依赖的正是被收口的越权面。
 	_, run2 := p.startRun("none")
 	p.toWorking(run2.ID)
-	if _, _, err := p.svc.RegisterPR(ctx, p.agent2, run2.ID, PRInput{URL: prTestURL, HeadSHA: prTestHead}); err == nil {
+	if _, _, err := p.svc.RegisterPR(ctx, p.agent1, run2.ID, PRInput{URL: prTestURL, HeadSHA: prTestHead}); err == nil {
 		t.Fatal("PR 被别的 run 占用时应冲突")
 	} else if se := mustSvcErr(t, err); se.Status != 409 || se.Code != "pr_taken" ||
 		se.Details["pr_id"] != first.ID || se.Details["run_id"] != run.ID {

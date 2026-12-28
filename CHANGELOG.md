@@ -750,6 +750,30 @@
   - host 白名单与「零绑定项目禁派关键路径活」（issue 里的补充口径 2/3）不在本次：白名单要落
     在 agent 不可写的配置面上才有意义，随 MISON-48 的治理写面收口一起做；本轮的受信标记已
     独立堵死假记录链，不依赖那两条。
+- **run 归属与租约 fencing 在服务层收口：REST 侧不再能接管他人 run**（MISON-47，M3.1-I；评审返修补齐 `POST /runs/{id}/pr` 登记门与 runtime 判定同源）：
+  此前 HTTP 侧的 `POST /api/v1/runs/{id}/claim`、`/lease/renew`、`/transitions`、`/cancel`、`/pr`
+  只有项目可见性门（`guardRun`），同 workspace 的任何 agent 都能认领、续租、推进或取消
+  别人名下的 run——包括用他人 run 的合法 epoch 把租约无限续住（过期回收永不触发），以及
+  为他人 run 提交伪造证据（验收门的输入可被第三方改写）。现在：
+  - agent 主体在认领/续租/状态迁移/取消/打断/PR 登记上统一过 `requireAgentOwnsRun`（与 WS
+    数据面同一判定，`internal/service/claim.go` `lease.go` `run.go` `runcontrol.go`
+    `pr.go`），越权一律 403 `not_your_run`；拒绝无痕（不改 run、不改租约、不下发控制帧、
+    不落 pr_ref/issue_context、不写审计）。
+    MISON-41 评审 N8 登记的"queued/deferred/blocked 跨 agent 取消仍放行"一并收口，
+    取代该单"非占用态可见即可取消"的旧口径；人类 actor 的控制面语义不变。
+  - 租约围栏按持有者身份核（`internal/service/lease.go` 的 `fence`）：epoch 之外新增
+    runtime 回执一致性——占用态写入声称的 runtime 与租约持有者不符即 `fenced`，
+    epoch 单独泄漏不再等于取得写入权；`RenewLease` 不再接受调用方自带的新 runtime 改绑，
+    缺省按租约当前持有者回执 CAS，并补上此前缺失的 `guardRun`。runtime 判定全链路同源
+    （比对一律以租约行持有者为准），user/system 运维改绑会把租约行一并刷新，两行不再漂移。
+  - run 列表/详情视图对非归属 agent 不再外发 `lease_epoch` / `lease_expires_at`
+    （`internal/handler/views.go`），堵掉泄漏源头；归属 agent 与人类 actor 照旧可见。
+  - agent 的状态迁移不能把 run 重绑到别的 runtime（403 `runtime_mismatch`），
+    WS 数据面回传的行内值不受影响。
+  - 回归：`internal/service/mison47_pg_test.go` + `internal/handler/mison47_runownership_pg_test.go`
+    覆盖 claim/renew/transitions/cancel 四条入口的 403 与"库内无痕"，含"第三方 agent
+    为他人 run 造证据"负向用例与视图不外泄 epoch；MISON-41 的占用态归属用例与
+    WS/daemon 全链路用例行为不变。
 - **第二路评审者的输入隔离**（MISON-46，M3.1-H；ADR-019 的信任根从「谁是 Verifier」补到
   「Verifier 读什么」，SPEC-P1-03 §1/§7 与 ADR-019 同步）：MISON-39 返修锁住了 Verifier 的
   指派与 harness 异构（`gate.trust_config`），但实现方仍能改它的**判断输入**——换掉它绑定的

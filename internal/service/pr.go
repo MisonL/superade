@@ -86,6 +86,13 @@ func (s *Service) RegisterPR(ctx context.Context, sub authz.Subject, runID strin
 		if err := guardRun(ctx, q, wsID, sub, run); err != nil {
 			return err
 		}
+		// MISON-47（评审返修 F1）：PR 登记是 run 外部记录的写入口——pr_ref、
+		// issue_context 产出工件与门分级快照都随它落，第三方 agent 不得为他人 run
+		// 凭空造记录。归属判定与 claim/renew/迁移/取消同源；user/system 不受限
+		// （webhook/CI 回流走 system actor）。
+		if err := requireAgentOwnsRun(sub, run); err != nil {
+			return err
+		}
 		repo, repoID, err := s.resolvePRRepo(ctx, q, wsID, run, in)
 		if err != nil {
 			return err

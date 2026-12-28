@@ -239,13 +239,6 @@ const (
 	stopKindInterrupt = "interrupt"
 )
 
-// stopNeedsOwnership 报告该状态下 agent 发起取消/打断是否需要"这个 run 是我的"
-// （返修 F1）：占用态与 orphaned 走控制面（前者真去收进程树，后者取消落 cancelling），
-// queued/deferred/blocked 没有执行体、直接落终态，不设归属门。
-func stopNeedsOwnership(state string) bool {
-	return domain.Occupied(state) || state == domain.RunOrphaned
-}
-
 // stopControlType 把待生效意图的 run 状态映射为控制类型。
 func stopControlType(state string) string {
 	if state == domain.RunInterrupted {
@@ -282,11 +275,13 @@ func (s *Service) runStop(ctx context.Context, sub authz.Subject, runID, kind, r
 		if err := guardRun(ctx, q, wsID, sub, run); err != nil {
 			return err
 		}
-		// 返修 F1（Verifier P1-1）：占用态的取消/打断会真的去收进程树，agent 只能对
-		// 自己名下的 run 下达；别的 agent 在 base 上会被 epoch 围栏挡住，CollabDriven
-		// 绕开围栏后必须在这里补回同一条归属判定。人类 actor 不受此限。
-		if sub.ActorType == string(domain.ActorAgent) && stopNeedsOwnership(run.State) && run.AgentID != sub.ActorID {
-			return errForbidden("not_your_run", "agent 只能取消/打断自己名下的占用态 run")
+		// 返修 F1（Verifier P1-1）+ MISON-47（收口 N8）：agent 对任何状态的 run 下达
+		// 取消/打断都要核归属——占用态/orphaned 走控制面收进程树（CollabDriven 绕开
+		// epoch 围栏，必须在这里补回同一条判定），queued/deferred/blocked 虽无执行体
+		// 可收，但 cancelTarget 直接落终态，跳过判定等于让他人能凭空终结别人名下的 run。
+		// 人类 actor 不受此限（取消本来就是给人的控制面）。
+		if err := requireAgentOwnsRun(sub, run); err != nil {
+			return err
 		}
 		res, err := s.requestRunStop(ctx, tx, q, wsID, sub, run, kind, reason)
 		if err != nil {
