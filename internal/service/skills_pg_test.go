@@ -208,7 +208,7 @@ func TestSetAgentSkillsAtomicity(t *testing.T) {
 }
 
 // TestSkillVisibilityServiceLayer 钉住 private 的"仅创建者/空间管理员"口径
-// 在读、编辑、绑定三个动作上的表现。
+// 在读、编辑两个动作上的表现，以及 MISON-46 收紧后的绑定写面（仅 owner/admin 真人）。
 func TestSkillVisibilityServiceLayer(t *testing.T) {
 	h := newHarness(t)
 	priv := h.createSkill(h.admin, "secret", "机密正文", "private")
@@ -226,13 +226,19 @@ func TestSkillVisibilityServiceLayer(t *testing.T) {
 		PatchSkillInput{Description: strPtr2("改了")}); err != nil {
 		t.Fatalf("创建者应可编辑: %v", err)
 	}
-	// 非 admin 不得把他人 private 技能绑给 agent。
-	if err := h.bindSkills(member, "agent-1", []string{priv}); err == nil {
-		t.Fatalf("成员不该能绑定他人 private 技能")
-	}
-	// 但 workspace 技能可以。
+	// MISON-46：绑定写面收紧到 workspace owner/admin 的真人。成员连 workspace 技能都
+	// 不能绑（403 在 Gate 的 skill.bind_manage 口，不再走到 private 分支——那条检查留作
+	// 内层兜底，万一 verb 口径再放宽仍然拦得住越权绑定他人 private）。
 	pub := h.createSkill(h.admin, "pub", "公开正文", "workspace")
-	h.mustBind(member, "agent-1", []string{pub})
+	if se := mustSvcErr(t, h.bindSkills(member, "agent-1", []string{priv})); se.Status != 403 ||
+		se.Code != "permission_denied" {
+		t.Fatalf("成员绑他人 private = %d/%s, want 403 permission_denied", se.Status, se.Code)
+	}
+	if se := mustSvcErr(t, h.bindSkills(member, "agent-1", []string{pub})); se.Status != 403 {
+		t.Fatalf("成员绑 workspace 技能也应 403: %d/%s", se.Status, se.Code)
+	}
+	// 管理员可以（含他人创建的 workspace 技能）。
+	h.mustBind(h.admin, "agent-1", []string{pub})
 	// 列表可见性：成员列表里没有 private。
 	views, err := h.svc.ListSkills(context.Background(), member)
 	if err != nil {

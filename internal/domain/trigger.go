@@ -73,6 +73,22 @@ func SteerAllowed(runState string, perSource, total int) bool {
 	return perSource < SteerPerRunPerSource && total < SteerPerRunTotal
 }
 
+// SteerActorAllowed 报告 actor 是不是这条 run 的"相关方"（MISON-46）：
+//   - 人（user）可以对任何 run 注入——协作意见本就来自人；
+//   - agent 只能注入自己名下的 run。跨 agent 的注入会让实现方趁第二路评审者的
+//     run 在跑时塞原样文本，结论仍署评审者的名，判断的内容却是实现方写的；
+//   - 其他类型（system 等）没登记，fail closed。
+func SteerActorAllowed(actorType, actorID, runAgentID string) bool {
+	switch actorType {
+	case "user":
+		return true
+	case "agent":
+		return actorID != "" && runAgentID != "" && actorID == runAgentID
+	default:
+		return false
+	}
+}
+
 // CoalesceOutcome 决定入队结果：同线程同基线已有未终态 run 时并入，不另起。
 func CoalesceOutcome(hasActiveRun bool) string {
 	if hasActiveRun {

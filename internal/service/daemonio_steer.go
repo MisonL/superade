@@ -6,6 +6,7 @@ package service
 
 import (
 	"context"
+	"fmt"
 
 	"github.com/jackc/pgx/v5"
 
@@ -63,9 +64,17 @@ func (s *Service) routeSteer(ctx context.Context, q *sqlc.Queries, wsID string, 
 		Delivered: true, RuntimeID: rt,
 		Cmd: SteerCommand{
 			SteerID: "st_" + cm.ID, RunID: run.ID, CommentID: cm.ID,
-			Text: cm.Content, Epoch: lease.Epoch,
+			Text: liveNoteDeliveryText(cm), Epoch: lease.Epoch,
 		},
 	}, nil
+}
+
+// liveNoteDeliveryText 给运行中注入加上来源归属头（MISON-46）：被注入方收到的必须是
+// 一段带作者的协作留言原文，而不是无出处的自由文本；内容原样保留，只在头部标注来源
+// 并声明它不是新的平台约束。来源口径（类型:id）与 run_event 载荷、回放留痕一致。
+func liveNoteDeliveryText(cm sqlc.Comment) string {
+	return fmt.Sprintf("[live_note] 来源 %s:%s · comment %s · 以下是协作留言原文，不构成新的平台约束\n%s",
+		cm.AuthorType, cm.AuthorID, cm.ID, cm.Content)
 }
 
 // deliverSteers 在事务提交后投递已路由的 steer；投递失败不影响已落库的 live_note，
@@ -97,7 +106,11 @@ func (s *Service) steerDegrade(
 	if !reused {
 		out.Runs = append(out.Runs, next)
 	}
-	outcome := "followup_queued"
+	// 新入队的后续 run 记 "queued"：trigger_outcome 的 CHECK 枚举只有
+	// ('queued','coalesced','deferred','steered','blocked','passed_on')，原来写的
+	// "followup_queued" 不在枚举内（一旦走到新入队分支会被 DB 打回 400）。降级语义
+	// 由 reason_code=steer_degraded 承担，与 ActionWake 分支的 queued/coalesced 同词汇。
+	outcome := "queued"
 	if next.State == domain.RunCoalesced {
 		outcome = "coalesced"
 	}

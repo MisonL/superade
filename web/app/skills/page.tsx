@@ -85,6 +85,7 @@ export default function SkillsPage() {
       <h1>技能库</h1>
       <p className="muted small">
         技能是数字员工的知识条目：绑定到 agent 后，正文会随下一次 run 注入其提示上下文（超预算自动截断并留痕）。
+        绑定决定员工读到什么，属治理面——只有空间 owner/admin 的真人能改绑定；技能一旦绑定，正文也只由创建者或管理员真人修订。
       </p>
       <form onSubmit={create} className="card">
         <h2 style={{ fontSize: 17 }}>新建技能</h2>
