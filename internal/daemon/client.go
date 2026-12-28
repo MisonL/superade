@@ -1035,6 +1035,12 @@ drained:
 		return
 	}
 	ev := c.collectEvidence(ctx, rh, result)
+	// 6.8) MISON-43 投递步骤：push run 分支 + 按交接文件上报 pr.created。
+	//      先于 run.done 上报，服务端核验时"已登记 PR"就在位——证据链一次成型；
+	//      失败留痕进转录、不阻断结论上报（该拒的由证据门拒）。
+	c.deliverPRReport(ctx, rh, func(kind, text string) {
+		emit(kind, text, nil, time.Now().UTC())
+	}, ev.HeadSHA)
 	dctx, dcancel := context.WithTimeout(context.Background(), 15*time.Second)
 	_, derr := c.callWithReconnect(dctx, protocol.TypeRunDone, protocol.RunDoneMsg{
 		RunID: rh.runID, LeaseEpoch: rh.epoch.Load(), Seq: rh.seq.Add(1),

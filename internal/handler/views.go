@@ -255,6 +255,13 @@ type prView struct {
 	GateClass        string          `json:"gate_class,omitempty"`
 	GateCategories   json.RawMessage `json:"gate_categories,omitempty"`
 	GateClassifiedAt *string         `json:"gate_classified_at,omitempty"`
+	// MISON-43：来历与状态回流快照。Source=rest|daemon（生命周期行写入面）；
+	// CiState/MergeStatus 只由服务端 VCS 读回写；SyncedAt 是最近一次读回时间。
+	Source         string  `json:"source"`
+	CiState        string  `json:"ci_state,omitempty"`
+	MergeStatus    string  `json:"merge_status,omitempty"`
+	GateRequestDue bool    `json:"gate_request_due,omitempty"`
+	SyncedAt       *string `json:"synced_at,omitempty"`
 }
 
 func toPR(p sqlc.PrRef) prView {
@@ -265,6 +272,8 @@ func toPR(p sqlc.PrRef) prView {
 		MergedBy: nz(p.MergedBy), HeadSHAVerified: p.HeadShaVerified, CreatedAt: ts(p.CreatedAt),
 		GateClass: nz(p.GateClass), GateCategories: json.RawMessage(p.GateCategories),
 		GateClassifiedAt: tsp(p.GateClassifiedAt),
+		Source:           p.Source, CiState: nz(p.CiState), MergeStatus: nz(p.MergeStatus),
+		GateRequestDue: p.GateRequestDue, SyncedAt: tsp(p.SyncedAt),
 	}
 }
 

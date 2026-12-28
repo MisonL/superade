@@ -74,6 +74,8 @@ func (h *Handler) RegisterDomain(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/v1/runs/{id}/prs", guard(authz.VerbRead, "run", h.listRunPRs))
 	mux.HandleFunc("GET /api/v1/prs/{id}", guard(authz.VerbRead, "pr", h.getPR))
 	mux.HandleFunc("POST /api/v1/prs/{id}/merge", guard(authz.VerbMerge, "pr", h.mergePR))
+	// MISON-43：PR 状态回流的手动刷新口（事实来自服务端 VCS 读回，事件泵之外的兜底）。
+	mux.HandleFunc("POST /api/v1/prs/{id}/sync", guard(authz.VerbUpdate, "pr", h.syncPR))
 	mux.HandleFunc("GET /api/v1/workspace-units", guard(authz.VerbRead, "workspace_unit", h.listWorkspaceUnits))
 	mux.HandleFunc("GET /api/v1/workspace-units/{id}", guard(authz.VerbRead, "workspace_unit", h.getWorkspaceUnit))
 	mux.HandleFunc("GET /api/v1/runs/{id}/transcript", guard(authz.VerbRead, "run", h.runTranscript))

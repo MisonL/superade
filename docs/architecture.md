@@ -282,6 +282,30 @@ crypto/中间件）、数据库迁移 DDL（migrations/）、run 状态机与验
 - 默认工作目录根固定为 `<TMPDIR>/superade-daemon`（不再每次进程随机 MkdirTemp），
   崩溃残留才能被下次启动的同一根收掉。
 
+## daemon 上报 PR 与状态回流（MISON-43）
+
+- `pr.created` 从"协议预留即 nack"接通为正式上行（`internal/service/pr_daemon.go`）：daemon 在
+  run 收尾前 push `superade/run/<runID>` 分支，再按工作区交接文件 `.superade/pr.json`
+  （4KiB 上限、拒 symlink、字段白名单、坏文件可见跳过）上报 PR 的**来历与身份**
+  （provider/repo/number/url/head_sha），与 REST `POST /runs/{id}/pr` 走同一个登记核心
+  `registerPRCoreTx`，`pr_ref.source` 区分建档通道。帧里没有任何状态字段——严格解码拒绝未知键，
+  daemon 或 harness 自报 `merged`/CI 结论在解码层即 `bad_payload`，自述永远不是证据。
+- 受理门：属主 + `WindingDown` 占用 + `lease.epoch` 围栏 + `(run_id, seq)` 幂等锚；重放整帧幂等
+  返回原 PR（不重造行、不重发评审请求），review/终态后迟到的新 PR 帧 nack `run_terminal`。
+  伪造 head 不受新通道影响：`run.done` 证据校验照旧以托管读回为准，head 对不上即 blocked。
+- 状态回流以**服务端 VCS 读回为唯一事实**（`internal/service/prsync.go`）：webhook 的
+  merge_request/pull_request/pipeline 事件只是提示，入 `pr_sync_job` 队列（同仓 pending 去重）
+  由 `RunPRSyncLoop` 按退避消费，或 `POST /api/v1/prs/{id}/sync` 按需拉（CLI `superade pr sync`）。
+  读回更新 head（漂移即重注册 + 旧 gate 请求作废转 stale）、托管 merged/closed、
+  merge_status 冲突与恢复、当前 tip 的流水线结论（`ci_state`）。GitLab `merge_status` 实际是
+  五值词表（`checking`/`cannot_be_merged_recheck` 是推送后重算的瞬时态），投影处归一到
+  `pr_ref` 白名单、service 写库前再过滤一道——词表外的值跳过不写，不撞 CHECK 回滚整轮回流（评审 P1）。
+  **托管侧合并不会把 run 推成
+  终态**——外部信号不越过状态机，收口仍需评审环节人工/验收门放行。
+- 验收门接线补上"落库即触发"的另一半：critical/unknown 级 PR 在 daemon 上报时 run 还在占用态
+  （`gate.review` 要求 review 态），登记置 `gate_request_due`，run 进 `review` 即自动发起第二路
+  评审请求；被业务规则拒绝则保留旗标并落 `gate_request_deferred` 事件留痕。
+
 ## 数据库
 
 - PostgreSQL 17；DDL 在 `migrations/NNNN_*.up.sql`（附 `.down.sql`）。已编号：`0001_init`、
@@ -289,7 +313,7 @@ crypto/中间件）、数据库迁移 DDL（migrations/）、run 状态机与验
   `0006_inbound_callback`、`0007_budget`、`0008_issue_context`、`0009_model_cost`、
   `0010_dashboard_indexes`（纯索引）、`0012_notification_inbox`、`0013_claim_record`、
   `0014_skill_content`、`0015_feishu_inbound`、`0016_feishu_outbound`、
-  `0017_acceptance_gate`、`0018_verifier_binding`。编号不回改已发布的；
+  `0017_acceptance_gate`、`0018_verifier_binding`、`0019_pr_report_backflow`。编号不回改已发布的；
   新迁移按 MISON-5 分工表预留号（0011 归 MISON-27），并行 issue 不自挑编号。
   新增迁移要同时把 `*.up.sql` 追加进 `sqlc.yaml` 的 schema 列表（纯索引的可省），并跑 `sqlc vet && sqlc diff`。
 - 查询由 `sqlc` 从 `db/queries/*.sql` 生成到 `internal/store/sqlc`；修改后跑 `make sqlc` 并提交生成物。
