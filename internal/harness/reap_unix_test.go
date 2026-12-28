@@ -118,10 +118,14 @@ func TestReapEscalatesWhenLeaderExitsButChildIgnoresSigint(t *testing.T) {
 	// 组长按 SIGINT 退出了，但它用 & 拉起的子进程明确忽略 SIGINT（非交互 shell 的
 	// 异步命令本来就继承 SIGINT=ignore，这里显式写出来让行为与 /bin/sh 实现无关）：
 	// 进程组没空就不能报"sigint 收住了"，要升级到 SIGTERM 把子进程带走。
+	// 子进程装好 trap 写 ready 文件后组长才写 pid 文件：否则信号可能在 trap 生效前
+	// 送达，子进程按默认动作直接死掉，用例会偶发地判成 sigint（CI 实测）。
 	cmd, done, pidFile := startGroup(t, `
-( trap '' INT; exec sleep 60 ) &
+( trap '' INT; : > __PIDFILE__.ready; exec sleep 60 ) &
+child=$!
+while [ ! -f __PIDFILE__.ready ]; do sleep 0.01; done
 echo $$ > __PIDFILE__
-echo $! >> __PIDFILE__
+echo $child >> __PIDFILE__
 wait
 `)
 	pids := pidsFrom(t, pidFile, 3*time.Second)
