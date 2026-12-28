@@ -450,6 +450,12 @@ func (s *Service) transitionRunTx(
 	if err := guardRun(ctx, q, wsID, sub, run); err != nil {
 		return transitionOutcome{}, err
 	}
+	// MISON-47：REST/daemon 状态机入口统一核归属——agent 只能迁移自己名下的 run。
+	// 服务端协作路径（inquire/pass-on/门返工/取消下达）走 applyRunTransition 直连，
+	// 各自的授权门自证；这里挡的是"以 agent 身份驱动他人 run"（推状态、伪造证据、报 failed）。
+	if err := requireAgentOwnsRun(sub, run); err != nil {
+		return transitionOutcome{}, err
+	}
 	return s.applyRunTransition(ctx, tx, q, wsID, sub, run, in)
 }
 
@@ -502,7 +508,7 @@ func (s *Service) applyRunTransition(
 			if err := fenceEpochOnly(ctx, q, run, in.LeaseEpoch); err != nil {
 				return transitionOutcome{}, err
 			}
-		} else if err := s.fence(ctx, tx, run, in.LeaseEpoch); err != nil {
+		} else if err := s.fence(ctx, tx, sub, run, in.LeaseEpoch, in.RuntimeID); err != nil {
 			return transitionOutcome{}, err
 		}
 	}
@@ -617,6 +623,15 @@ func (s *Service) applyRunTransition(
 		params.DeferReason = optStr(in.Reason)
 	}
 	if in.RuntimeID != "" {
+		// MISON-47：agent 主体的 runtime_id 只是"当前绑定的回执"，不接受改绑——
+		// WS 数据面传的本来就是行内值，REST 请求体想借迁移把 run 重绑到别的 runtime
+		// 一律拒。user/system 保留运维语义（认领/恢复路径可能要换 runtime）。
+		if sub.ActorType == string(domain.ActorAgent) && run.RuntimeID != nil &&
+			*run.RuntimeID != "" && in.RuntimeID != *run.RuntimeID {
+			return transitionOutcome{}, errForbidden("runtime_mismatch",
+				"agent 迁移不能重绑 run 的 runtime，只能回执当前绑定").
+				withDetails("run_runtime", *run.RuntimeID, "claimed_runtime", in.RuntimeID)
+		}
 		params.RuntimeID = optStr(in.RuntimeID)
 	}
 
