@@ -345,6 +345,22 @@
 
 ### Fixed
 
+- **工作副本租约与失败路径两处收口**（MISON-54，MISON-40 第二轮独立评审的 P3 跟进）：
+  - 占用中续租改为单调（`gc.decideAndAct` 取 `now+TTL` 与既有 `lease_until` 的较大者，
+    更短就不写、只记 `keep_active` 并在 reason 说明）。修前：run 非终态退出时
+    `retainWorkcopy` 已把租约推到「此刻 + 保留窗口」，但它置位 `finished`/摘出占用表之前
+    若恰有一轮 `gcPass` 快照到该 run，active 分支会把刚承诺的保留窗口覆写回
+    `now+3×gc-interval`（默认 24h → 90m），长 run 的 blocked 现场可能在人答复续跑前被收掉；
+    撞车窗口毫秒级、巡检默认 30m 一次，概率极低，故按 P3 随 #34 合入后单独落点。
+  - `prepareWorkdir` 在 `MkdirAll`/隔离权限设置/首次写归属清单自身失败（磁盘满、权限）时
+    补一次 `gc.RemoveCreatedUnit`：这种目录还没有清单，GC 只能按 `kept_unmarked` 永久留着；
+    归属证据判据不变（空目录或带本 run 清单才删，非空无主目录拒绝并留日志），git 动作之后的
+    失败仍按 MISON-40 F4 留「有清单的半成品」交 GC 回收。
+  - 回归：`gc_test.go` 钉住「`RetainLease(24h)` 后紧接一轮 active 续租不被改短、既有租约更短
+    时照常延长」；`workcopy_test.go` 钉住首次写清单失败后平铺与隔离两种布局都不留空目录
+    （写清单失败无自然触发点，经包级写入口注入）。
+
+
 - **ci_mode=ci 的 daemon run.done 无法进 Review**（MISON-37 联合验收发现）：`RunDone`
   此前在调用方未自称核验来源时缺省盖 `claimed_verified_by=daemon`，而核验器在 ci 模式把
   自报 daemon 结论一律拒绝（`daemon_self_attested`），导致真实 daemon 上报的完成永远在
