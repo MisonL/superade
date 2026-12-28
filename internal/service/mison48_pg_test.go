@@ -28,6 +28,18 @@ func mison48Member(wsID string) authz.Subject {
 		ExplicitRole: "member", WorkspaceID: wsID}
 }
 
+// mison48Project 建指定名字的项目：harness.project() 写死「结算服务」，而 project 表
+// 有 UNIQUE (workspace_id, name)（迁移 0001），同一 harness 里第二次调用会撞约束——
+// 需要第二个项目作靶子时用这个（MISON-48 评审 P1-2）。
+func mison48Project(t *testing.T, h *harness, name string) sqlc.Project {
+	t.Helper()
+	p, err := h.svc.CreateProject(context.Background(), h.user, name, "", "workspace")
+	if err != nil {
+		t.Fatalf("create project %s: %v", name, err)
+	}
+	return p
+}
+
 // mison48WorkingFor 把某 agent 的 run 沿正路推到 working（harness.toWorking 固定用 agent-1）。
 func mison48WorkingFor(t *testing.T, h *harness, sub authz.Subject, runID string) {
 	t.Helper()
@@ -112,7 +124,8 @@ func TestMison48WorkspaceWriteUserOnly(t *testing.T) {
 func TestMison48CrossProjectMoveRequiresTrust(t *testing.T) {
 	h := newHarness(t)
 	ctx := context.Background()
-	p1, p2 := h.project(), h.project()
+	p1 := h.project()
+	p2 := mison48Project(t, h, "巡店服务")
 	iss := h.issue(h.user, p1.ID)
 
 	moved := CreateIssueInput{ProjectID: p2.ID}
@@ -269,7 +282,7 @@ func TestMison48PassOnKeepsForeignRuns(t *testing.T) {
 	}
 
 	// 第二段：人的 pass_on 原语义保持——第三方 run 也一并收口。
-	iss2 := h.issue(h.user, h.project().ID)
+	iss2 := h.issue(h.user, mison48Project(t, h, "门店巡检").ID)
 	own2, _ := h.enqueue(h.user, iss2.ID, "agent-1")
 	foreign2, _ := h.enqueue(h.user, iss2.ID, "agent-3")
 	mison48WorkingFor(t, h, h.agent1, own2.ID)

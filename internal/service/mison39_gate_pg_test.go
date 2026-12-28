@@ -130,7 +130,9 @@ func (gh *gateHarness) setHarness(agentID, harness string) {
 }
 
 var (
-	m39StandardFiles = []vcs.DiffFile{{Path: "internal/handler/issue.go"}, {Path: "web/app/dashboard/page.tsx"}}
+	// MISON-48：internal/handler/issue.go 已是指名信任根（source 服务端收口），"常规"样本
+	// 换成不含任何目录模式的 dashboard.go——与 domain 侧 acceptance_test 的同步替换一致。
+	m39StandardFiles = []vcs.DiffFile{{Path: "internal/handler/dashboard.go"}, {Path: "web/app/dashboard/page.tsx"}}
 	m39CriticalFiles = []vcs.DiffFile{{Path: "internal/handler/issue.go"}, {Path: "migrations/0018_ledger.up.sql"}}
 )
 
