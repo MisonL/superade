@@ -21,13 +21,15 @@ const (
 )
 
 // 关键路径类别（ADR-019 决策 2 的枚举化：认证/授权/多租户、数据库迁移、
-// run 状态机与验收 gate、外部入站验签、发版）。
+// run 状态机与验收 gate、外部入站验签、发版；CategoryCriticalDependency 是
+// MISON-52 的口径增补，理由写在目录对应条目的注释里）。
 const (
-	CategoryAuthzTenancy     = "authz_tenancy"
-	CategoryMigrationDDL     = "migration_ddl"
-	CategoryStateMachineGate = "statemachine_gate"
-	CategoryInboundVerify    = "inbound_verify"
-	CategoryRelease          = "release"
+	CategoryAuthzTenancy       = "authz_tenancy"
+	CategoryMigrationDDL       = "migration_ddl"
+	CategoryStateMachineGate   = "statemachine_gate"
+	CategoryInboundVerify      = "inbound_verify"
+	CategoryRelease            = "release"
+	CategoryCriticalDependency = "critical_dependency"
 )
 
 // GateRule 是一条关键路径规则：类别 + 路径模式（小写包含匹配）。
@@ -76,6 +78,20 @@ var CriticalPathCatalog = []GateRule{
 	}},
 	{Category: CategoryRelease, Patterns: []string{
 		"release", "versioning", "changelog", ".github/workflows",
+	}},
+	// MISON-52（Verifier 分级口径盲区）：go.mod/go.sum 是依赖版本跳变的载体，
+	// 旧表没有任何模式覆盖它们——纯清单 PR 恒判 standard。pgx 5.7.6→5.13.0
+	// （上游带着 4 条未修公告、其中 GHSA-w722-7wvf-5whx 为 high）就是这样以
+	// standard 合入的（MISON-42 #6），逼出返工单 MISON-53。Verifier 给的口径是
+	// 「清单中升级了关键路径类别的直接依赖（jwt、pgx、websocket 等）→ critical」，
+	// 但分级输入只有 PR 变更文件清单（路径子串匹配），看不见 diff 内容里改了哪个
+	// 依赖——收窄要先给分级引入 diff 内容解析这条新信任通道（MISON-45 同源议题），
+	// 不在本条范围。按本文件「宁误严不漏放」原则把清单变更整类判 critical：
+	// 误伤的代价是普通依赖 bump 多一道评审（或一次降级留痕），漏放的代价是
+	// 认证面/持久化面无核验合入。web/package-lock.json 同类盲区暂未纳入，
+	// 见 MISON-52 交付说明。
+	{Category: CategoryCriticalDependency, Patterns: []string{
+		"go.mod", "go.sum",
 	}},
 }
 
