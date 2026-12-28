@@ -42,6 +42,8 @@ type Querier interface {
 	ClaimFeishuOutboundBatch(ctx context.Context, arg ClaimFeishuOutboundBatchParams) ([]FeishuOutbound, error)
 	// 投递循环认领：到点 pending 整批置 inflight、attempts+1（复制 feishu_outbound 口径）。
 	ClaimGateDeliveryBatch(ctx context.Context, arg ClaimGateDeliveryBatchParams) ([]GatePrDelivery, error)
+	// 按空间认领一批到点任务：pending → inflight、attempts+1。
+	ClaimPRSyncBatch(ctx context.Context, arg ClaimPRSyncBatchParams) ([]PrSyncJob, error)
 	// 不变量：同 agent 同 issue 串行。入队前检查是否已有未终态 run。
 	CountActiveRunsByAgentIssue(ctx context.Context, arg CountActiveRunsByAgentIssueParams) (int64, error)
 	// 队列水位 gauge 的取数（投递循环每轮附带）。
@@ -83,6 +85,8 @@ type Querier interface {
 	// ------------------------------------------------------------ model_provider
 	CreateModelProvider(ctx context.Context, arg CreateModelProviderParams) (ModelProvider, error)
 	CreateNotification(ctx context.Context, arg CreateNotificationParams) (Notification, error)
+	// source：rest = agent 自登记（MISON-11）；daemon = daemon WS pr.created 上报（MISON-43）。
+	// 来历是生命周期记录的一部分，落列而不是只落审计——issue 视图与回放要稳定可查。
 	CreatePRRef(ctx context.Context, arg CreatePRRefParams) (PrRef, error)
 	CreateProject(ctx context.Context, arg CreateProjectParams) (Project, error)
 	CreateRepo(ctx context.Context, arg CreateRepoParams) (Repo, error)
@@ -108,6 +112,8 @@ type Querier interface {
 	DeferFeishuOutbound(ctx context.Context, arg DeferFeishuOutboundParams) (pgconn.CommandTag, error)
 	// 发送失败：退避重试；attempts 达上限落 failed 终态留 last_error（可观测，不静默）。
 	DeferGateDelivery(ctx context.Context, arg DeferGateDeliveryParams) (pgconn.CommandTag, error)
+	// 读回失败：退避重试；attempts 达上限落 failed 终态留 last_error（可观测，不静默）。
+	DeferPRSyncJob(ctx context.Context, arg DeferPRSyncJobParams) (pgconn.CommandTag, error)
 	// 整组替换第一步（调用方在同一事务里，失败一起回滚）。
 	DeleteAgentSkills(ctx context.Context, arg DeleteAgentSkillsParams) error
 	DeleteBudget(ctx context.Context, arg DeleteBudgetParams) (pgconn.CommandTag, error)
@@ -120,6 +126,11 @@ type Querier interface {
 	DismissPendingClaim(ctx context.Context, arg DismissPendingClaimParams) (PendingClaim, error)
 	// 取价锚点 = run 完成时刻；同刻多版按版本号大者生效（改价事务里时间可能相同）。
 	EffectiveModelPrice(ctx context.Context, arg EffectiveModelPriceParams) (ModelPrice, error)
+	// MISON-43：PR 状态回流的读回任务队列（webhook 事件 → VCS 读回）。
+	// 队列语义复制 gate_pr_delivery 口径：事务内入队、循环认领、退避重试、触顶 failed 留痕。
+	// 入站 merge_request/pipeline 事件驱动的读回提示：同仓短时间多条事件合并成一条
+	// 待执行任务（repo 维度部分唯一索引）；已 done/failed 的历史行不阻塞再次入队。
+	EnqueuePRSyncJob(ctx context.Context, arg EnqueuePRSyncJobParams) error
 	// 事件脊柱（SPEC-P1-02 §8 / SPEC-P1-03 §6）：链头串行 + append-only 事件。
 	// 创世：无链头时建 last_seq=0 / last_hash=32 字节全零；已有链头不覆盖（0 行返回）。
 	EnsureChainHead(ctx context.Context, arg EnsureChainHeadParams) (ChainHead, error)
@@ -189,6 +200,8 @@ type Querier interface {
 	GetPRRef(ctx context.Context, arg GetPRRefParams) (PrRef, error)
 	GetPRRefByRepoNumber(ctx context.Context, arg GetPRRefByRepoNumberParams) (PrRef, error)
 	GetPRRefForUpdate(ctx context.Context, arg GetPRRefForUpdateParams) (PrRef, error)
+	// 测试与排障：按仓库读任务台账（新在前）。
+	GetPRSyncJobByRepo(ctx context.Context, arg GetPRSyncJobByRepoParams) ([]PrSyncJob, error)
 	GetPasswordCredential(ctx context.Context, userID string) (Credential, error)
 	GetPendingClaim(ctx context.Context, arg GetPendingClaimParams) (PendingClaim, error)
 	GetPendingClaimByID(ctx context.Context, arg GetPendingClaimByIDParams) (PendingClaim, error)
@@ -297,9 +310,12 @@ type Querier interface {
 	ListDashboardRuns(ctx context.Context, arg ListDashboardRunsParams) ([]ListDashboardRunsRow, error)
 	// 投递循环先取"有到点行"的空间集，再按空间认领（复制 feishu 循环的空间维度）。
 	ListDueGateDeliveryWorkspaces(ctx context.Context) ([]string, error)
+	// 读回循环先取"有到点任务"的空间集，再按空间认领（同 gate 投递）。
+	ListDuePRSyncWorkspaces(ctx context.Context) ([]string, error)
 	// 个人提醒判定（channel=feishu）：只有显式开启的行生效（默认关，未配置=不发）。
 	// '*' 通配整渠道。与 inapp 的"默认开、列静音"相反——新渠道必须用户主动 opt-in。
 	ListEnabledFeishuKinds(ctx context.Context, arg ListEnabledFeishuKindsParams) ([]string, error)
+	ListGateDuePRRefsByRun(ctx context.Context, arg ListGateDuePRRefsByRunParams) ([]PrRef, error)
 	ListGateRequestsByPR(ctx context.Context, arg ListGateRequestsByPRParams) ([]GateReviewRequest, error)
 	// MISON-36（M3-F）飞书回推：入队侧读判定 + 投递态 outbox 的认领与结算。
 	// 规矩与 MISON-17 一致：入队写发生在业务事务内（调用方传 tx 绑定的 Queries），
@@ -328,6 +344,8 @@ type Querier interface {
 	ListNotifications(ctx context.Context, arg ListNotificationsParams) ([]Notification, error)
 	// WS 认领 offer 用：绑定在该 runtime 上的 agent 的 queued run（先进先出）。
 	ListOfferableRuns(ctx context.Context, arg ListOfferableRunsParams) ([]Run, error)
+	// 读回循环的取数面：仓库内未合并 PR（有上限，防单仓 PR 风暴拖住一轮泵）。
+	ListOpenPRRefsByRepo(ctx context.Context, arg ListOpenPRRefsByRepoParams) ([]PrRef, error)
 	ListPRRefsByRun(ctx context.Context, arg ListPRRefsByRunParams) ([]PrRef, error)
 	// MISON-32（M3-C）：外部身份待认领队列的读写口。
 	// 列表只选队列需要的列（payload 原文一律不选：来件事件体属外部不可信内容，
@@ -386,8 +404,15 @@ type Querier interface {
 	MarkIntegrationVerified(ctx context.Context, arg MarkIntegrationVerifiedParams) (Integration, error)
 	// 只动自己的未读行；已读重复调用 0 行受影响，天然幂等。
 	MarkNotificationRead(ctx context.Context, arg MarkNotificationReadParams) error
+	// 证据核验通过（该 head 的 CI 为 success）时同写 ci_state（MISON-43：
+	// run.done 链上的 CI 结论也要在 PR 行可见，不止 run.evidence）。
 	MarkPRRefHeadVerified(ctx context.Context, arg MarkPRRefHeadVerifiedParams) (PrRef, error)
 	MarkPRRefMerged(ctx context.Context, arg MarkPRRefMergedParams) (PrRef, error)
+	// 托管侧人工合并回流（平台合并门外的事实）：merged/review_state/merged_at 落库；
+	// merged_by 仅在托管账号能映射到平台用户时填，映射不到留 NULL（不冒充）。
+	// 与 MarkPRRefMerged 分开：平台合并门会同时核证据并推 run 终态，这里只记 PR 事实。
+	MarkPRRefMergedOnHost(ctx context.Context, arg MarkPRRefMergedOnHostParams) (PrRef, error)
+	MarkPRSyncJobDone(ctx context.Context, id string) (pgconn.CommandTag, error)
 	// run.attach 应答用：服务端已持久化的最大 daemon seq，daemon 据此裁剪重放队列。
 	MaxDaemonRunEventSeq(ctx context.Context, runID string) (int64, error)
 	// MISON-19（M5-F）· SPEC-P1-01 §6 度量的取数层：`GET /api/v1/metrics/summary` 专用。
@@ -437,6 +462,8 @@ type Querier interface {
 	ReclaimStaleFeishuOutbound(ctx context.Context, staleSecs int32) (pgconn.CommandTag, error)
 	// 崩溃恢复：inflight 超宽限期重回 pending（attempts 已计数，不突破重试上限）。
 	ReclaimStaleGateDelivery(ctx context.Context, staleSecs int32) (pgconn.CommandTag, error)
+	// 崩溃恢复：inflight 超宽限期重回 pending（attempts 已计数，不突破重试上限）。
+	ReclaimStalePRSyncJobs(ctx context.Context, staleSecs int32) (pgconn.CommandTag, error)
 	// 释放不删行：保留 epoch，让重新认领走 ReacquireLease 递增。删行的话新租约又回到
 	// epoch=1，断线的旧 daemon 拿旧代次就能冒充在任持有者，SPEC-P1-03 §7 的 fencing 失效。
 	ReleaseLease(ctx context.Context, arg ReleaseLeaseParams) error
@@ -450,6 +477,15 @@ type Querier interface {
 	SetGateRequestVerdict(ctx context.Context, arg SetGateRequestVerdictParams) (GateReviewRequest, error)
 	// 登记/更新 PR 时重写判定快照（head 变了类别可能变）。
 	SetPRGateClass(ctx context.Context, arg SetPRGateClassParams) error
+	// 托管侧关闭 PR 回流：run 不进终态（打回仍是人的动作），这里只记 PR 事实。
+	SetPRRefClosed(ctx context.Context, arg SetPRRefClosedParams) (PrRef, error)
+	// ---------------------------------------------------------------- MISON-43 pr.created 与状态回流
+	// 关键路径（critical|unknown）PR 登记时 run 还未进 review：置延迟触发标记，
+	// run 进 review 的事务里补发第二路评审请求（MISON-39 的请求绑定"带证据的产出"）。
+	SetPRRefGateDue(ctx context.Context, arg SetPRRefGateDueParams) error
+	// 状态回流的可信源快照：ci_state/merge_status/synced_at 只会由服务端 VCS 读回写入。
+	// 参数可空即"本次读回该项无结论"，与"未变"区分：调用方只在值变化时带上。
+	SetPRRefSyncSnapshot(ctx context.Context, arg SetPRRefSyncSnapshotParams) error
 	SetRunEvidenceOverride(ctx context.Context, arg SetRunEvidenceOverrideParams) (Run, error)
 	SetRunUnitID(ctx context.Context, arg SetRunUnitIDParams) (Run, error)
 	// 终态核验成功（一致或已按价目重算出权威值）后清除 unknown 标记；
@@ -488,7 +524,8 @@ type Querier interface {
 	UpdateMembershipRole(ctx context.Context, arg UpdateMembershipRoleParams) (Membership, error)
 	// narg = 传 NULL 表示该列不动（enabled 用指针区分"未提供"与显式 false）。
 	UpdateModelProvider(ctx context.Context, arg UpdateModelProviderParams) (ModelProvider, error)
-	// PR 更新推送：head/base/url 变更新，旧的 head_sha_verified 作废。
+	// PR 更新推送：head/base/url 变更新，旧的 head_sha_verified 作废；
+	// ci_state 属于旧 head，一并清空（MISON-43：新 head 的结论必须由下一次读回给出）。
 	UpdatePRRefHead(ctx context.Context, arg UpdatePRRefHeadParams) (PrRef, error)
 	// MISON-39 返修：verifier_agent_id 用 set_verifier 显式开关——不传=不动，
 	// 传 true + 值=设置，传 true + NULL=清除（COALESCE 表达不了"置空"）。

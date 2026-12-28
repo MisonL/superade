@@ -56,7 +56,7 @@ const (
 	TypeRunFailed       = "run.failed"
 	TypeRunCancelled    = "run.cancelled"   // run.cancel 的 ack：进程树已收，可落终态
 	TypeRunInterrupted  = "run.interrupted" // run.interrupt 的 ack：执行体已停，run 挂起
-	TypePRCreated       = "pr.created"      // MISON-11 落地；本 issue 收到按 unknown 语义 nack
+	TypePRCreated       = "pr.created"      // MISON-43 接通：daemon 上报本场 run 产出的 PR
 	TypeOrphanRecovered = "orphan.recovered"
 	TypeHeartbeat       = "heartbeat"
 	TypeRunAttach       = "run.attach"
@@ -253,6 +253,45 @@ type RunFailedMsg struct {
 	ReasonCode   string `json:"reason_code"`
 	Message      string `json:"message,omitempty"`
 	Retryable    bool   `json:"retryable"`
+}
+
+// PRCreateMsg 是 pr.created 的上行帧（MISON-43）：daemon 在本场 run push 分支并开出
+// PR 后，把 PR 的身份信息（provider/repo/number/url/head_sha）带上租约代次与流内
+// seq 上报，服务端写进 PR 生命周期（pr_ref，source='daemon'），与 run.done 的证据
+// 核验串成一条链。
+//
+// 载荷刻意只有"来历与身份"，没有任何状态字段（没有 merged、没有 CI 结论、没有
+// review 结果）：状态回流以服务端 VCS 读回为唯一来源（SPEC-P1-03 §4 的可信源规则，
+// agent/daemon 自述不作证据）。封套解码是严格的（DisallowUnknownFields），旧帧里
+// 塞 "merged": true 会直接 bad_payload nack，自报状态在协议层就没有通道。
+//
+// Number/Repo 允许为空：空时服务端按 URL 末段推导编号、按 run 的项目绑定或 URL host
+// 定位仓库（与 POST /runs/{id}/pr 同一套解析）。HeadSHA 必填——它是与 run.done 证据
+// 对齐的锚点，对不上就在证据门被拒。
+type PRCreateMsg struct {
+	RunID      string `json:"run_id"`
+	LeaseEpoch int64  `json:"lease_epoch"`
+	Seq        int64  `json:"seq"` // 与其它上报共用同一 run 流序号（去重键）
+	Provider   string `json:"provider,omitempty"`
+	Repo       string `json:"repo,omitempty"` // repo.id；缺省按 run 项目绑定/URL 推导
+	Number     int64  `json:"number,omitempty"`
+	URL        string `json:"url"`
+	HeadSHA    string `json:"head_sha"`
+	BaseSHA    string `json:"base_sha,omitempty"`
+	Title      string `json:"title,omitempty"`
+}
+
+// PRCreatedAckData 是 pr.created 的 ack.data：daemon 记日志用，也让本机看到服务端
+// 实际登记/复用了哪条 PR 行与验收门动作（replayed = 断线重放命中既有行）。
+type PRCreatedAckData struct {
+	PRID      string `json:"pr_id"`
+	Number    int64  `json:"number"`
+	URL       string `json:"url"`
+	Replayed  bool   `json:"replayed"`
+	GateClass string `json:"gate_class"`
+	// GateRequest：requested | replayed | deferred（run 未进 review，进 review 时补发）
+	// | not_required（standard）| failed:<code>（业务拒绝，原因可见）。
+	GateRequest string `json:"gate_request,omitempty"`
 }
 
 type LeaseRenewMsg struct {

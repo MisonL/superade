@@ -160,11 +160,14 @@ type webhookConfig struct {
 	WorkspaceID string
 	Provider    string
 	Target      string // repo id 或 integration id（审计 objID）
-	SignAlgo    string
-	HeaderName  string
-	SecretRef   string
-	EventKinds  []string
-	AllowAny    bool // integration.config.allow_all_events（仅显式开启时放宽 allowlist）
+	// RepoID 仅仓库回调通道非空（MISON-43：merge_request/pipeline 事件据此排一次
+	// PR 状态回流读回；integration 通道没有仓库归属，只留审计）。
+	RepoID     string
+	SignAlgo   string
+	HeaderName string
+	SecretRef  string
+	EventKinds []string
+	AllowAny   bool // integration.config.allow_all_events（仅显式开启时放宽 allowlist）
 }
 
 // HandleRepoWebhook 处理 POST /api/v1/repos/{id}/webhook（三要件全套）。
@@ -189,6 +192,7 @@ func (s *Service) HandleRepoWebhook(ctx context.Context, repoID string, header h
 	}
 	cfg := webhookConfig{
 		WorkspaceID: repo.WorkspaceID, Provider: repo.HostKind, Target: repo.ID,
+		RepoID:   repo.ID,
 		SignAlgo: hook.SignAlgo, HeaderName: hook.HeaderName,
 		SecretRef: derefStr(hook.SecretRef), EventKinds: hook.EventKinds,
 	}
@@ -259,8 +263,26 @@ func (s *Service) processInbound(ctx context.Context, cfg webhookConfig, header 
 		s.auditInboundBestEffort(ctx, cfg.WorkspaceID, cfg.Provider, cfg.Target, "inbound.accept", map[string]any{
 			"event": ev.Event, "event_id": eventID, "identity": ident.State,
 		})
+		// MISON-43：仓库回调通道的 merge_request/pipeline 事件排一次 PR 状态读回。
+		// 事件只是提示（不可信输入），事实在 pr_sync_job 被泵消费时的 VCS 读回里
+		// 产生。入队失败只记日志、不拖 200 回执：下一次事件或手动 sync 都能补上。
+		if cfg.RepoID != "" && prRefFlowEvent(ev.Event) {
+			if qerr := s.EnqueuePRSyncJob(ctx, cfg.WorkspaceID, cfg.RepoID); qerr != nil {
+				s.logf("inbound: PR 回流读回入队失败 repo=%s event=%s err=%v", cfg.RepoID, ev.Event, qerr)
+			}
+		}
 	}
 	return *verdict, err
+}
+
+// prRefFlowEvent 判定入站事件是否与 PR 生命周期状态相关（词表按 provider 归一后的
+// canonical 事件名）：只有这两类值得触发读回，push 等事件不改 PR 行。
+func prRefFlowEvent(event string) bool {
+	switch strings.ToLower(strings.TrimSpace(event)) {
+	case "merge_request", "pull_request", "pipeline":
+		return true
+	}
+	return false
 }
 
 // inboundIdentity 是 (c) 要件的判定明细：state ∈ bound|machine|pending_claim；

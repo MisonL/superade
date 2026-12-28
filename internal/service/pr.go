@@ -25,6 +25,7 @@ import (
 //     离开占用态/终态时按结果回收（blocked 保留、merged 记 merged、打回记 abandoned、
 //     orphaned 记 dirty），下一次认领新建。
 //   - agent 只能登记 PR（POST /runs/{id}/pr，idempotent 按 repo+number）；
+//     MISON-43 起 daemon 也可经 WS pr.created 上报同一颗登记核心（source='daemon'）。
 //     证据核验以"已登记 PR 的 tip == 证据 head_sha 且该 SHA 的 CI 为 success"为准。
 //   - 合并门分两级（ADR-019 取代旧"user-only"全量口径）：人终审直合照旧；实现 agent
 //     自合要求 CI 可信证据 + 关键路径验收门（Verifier 结论或 60 分钟降级留痕）。
@@ -39,9 +40,12 @@ const (
 	auditUnitRecycle = "unit.recycle"
 	auditPRCreate    = "pr.create"
 	auditPRMerge     = "run.merge"
+	// MISON-43：PR 状态回流（服务端 VCS 读回）的脊柱 verb。
+	auditPRSync = "pr.sync"
 )
 
-// PRInput 是登记 PR 的入参（POST /runs/{id}/pr）。
+// PRInput 是登记 PR 的入参（POST /runs/{id}/pr，以及 MISON-43 的 daemon WS
+// pr.created 帧——两条入口共用同一颗核心 registerPRCoreTx，幂等与分级口径不漂移）。
 type PRInput struct {
 	URL      string
 	HeadSHA  string
@@ -51,6 +55,9 @@ type PRInput struct {
 	Title    string
 	Reason   string
 	RepoKind string // 可选覆盖 host_kind；缺省取仓库记录
+	// Source 记录生命周期行的写入面：rest = agent 自登记；daemon = daemon WS 上报。
+	// 空按 rest。它只是来历，不参与任何判定。
+	Source string
 }
 
 // RegisterPR 把一个 run 的 PR 回流登记到服务端：它是证据核验的"tip"来源，
@@ -63,9 +70,6 @@ func (s *Service) RegisterPR(ctx context.Context, sub authz.Subject, runID strin
 	}
 	if err := s.authorize(ctx, sub, "update", "run", runID); err != nil {
 		return sqlc.PrRef{}, false, err
-	}
-	if strings.TrimSpace(in.URL) == "" || strings.TrimSpace(in.HeadSHA) == "" {
-		return sqlc.PrRef{}, false, errInvalid("pr_fields_required", "pr 登记需要 url 与 head_sha")
 	}
 	var (
 		out      sqlc.PrRef
@@ -86,140 +90,161 @@ func (s *Service) RegisterPR(ctx context.Context, sub authz.Subject, runID strin
 		if err := guardRun(ctx, q, wsID, sub, run); err != nil {
 			return err
 		}
-		repo, repoID, err := s.resolvePRRepo(ctx, q, wsID, run, in)
-		if err != nil {
-			return err
-		}
-		// MISON-14 交汇校验：项目声明了 project_repo 绑定时，run 涉及的仓库
-		// 必须命中绑定且执行 agent 有 reach 授权，否则不放行。
-		if err := s.enforceRunRepoAccess(ctx, q, wsID, run, repo.ID); err != nil {
-			return err
-		}
-		number, err := s.resolvePRNumber(ctx, q, wsID, repo.ID, in, run.ID)
-		if err != nil {
-			return err
-		}
-		existing, err := q.GetPRRefByRepoNumber(ctx, sqlc.GetPRRefByRepoNumberParams{
-			WorkspaceID: wsID, RepoID: repo.ID, Number: number,
-		})
-		if err == nil {
-			// 同 (repo, number) 已被别的 run 登记 → 冲突，先于幂等重放判定，避免误回放别人的 PR。
-			if existing.RunID != nil && *existing.RunID != run.ID {
-				return errConflict("pr_taken", "该 PR 已登记在其它 run 名下").
-					withDetails("pr_id", existing.ID, "run_id", *existing.RunID)
-			}
-			// 同 run 的重复登记 → 幂等重放；head_sha 变化则视为 PR 更新（失效旧核验）。
-			if existing.HeadSha == in.HeadSHA && existing.Url == in.URL {
-				// 独立评审 F-2：unknown 是 fail closed 的临时态，不该被幂等重放永久固化。
-				// 登记时托管侧瞬时故障（超时/导出失败/清单截断）会落 unknown，同 head
-				// 重试却直接回放旧行——该 PR 就被永久钉在 critical，Verifier 收到一批
-				// 本不需要的评审请求。重放时若仍是 unknown 就重算一次快照；重算拿不到清单
-				// 依旧落 unknown，方向仍是 fail closed。
-				if gateClassOrDefault(existing.GateClass) == domain.GateClassUnknown {
-					gateClass, gateCats, _, gateErr := s.classifyPRGateAtRegister(ctx, q, wsID, repo, existing)
-					if gateErr != nil {
-						return gateErr
-					}
-					applyGateSnapshot(&existing, gateClass, gateCats, s.now())
-				}
-				out = existing
-				replayed = true
-				return nil
-			}
-			if existing.Merged {
-				return errConflict("pr_already_merged", "已合并的 PR 不能再改 head").withDetails("pr_id", existing.ID)
-			}
-			updated, err := q.UpdatePRRefHead(ctx, sqlc.UpdatePRRefHeadParams{
-				WorkspaceID: wsID, ID: existing.ID, Url: in.URL,
-				HeadSha: in.HeadSHA, BaseSha: optStr(in.BaseSHA),
-			})
-			if err != nil {
-				return newError(httpStatusInternal, "update_pr", err.Error())
-			}
-			// MISON-39（ADR-019）：head 变了分级要重算——快照随登记/更新一并落库。
-			gateClass, gateCats, gateNote, gateErr := s.classifyPRGateAtRegister(ctx, q, wsID, repo, updated)
-			if gateErr != nil {
-				return gateErr // 分级快照写失败即反滚整次 head 更新，不留旧分级（fail closed）
-			}
-			// MISON-39 返修（Verifier P1-2）：head 推进即作废该 PR 全部 pending 评审请求——
-			// 结论/降级窗口只属于登记时的 head，新 head 必须重开请求重新计时。
-			staled, serr := q.StalePendingGateRequestsByPR(ctx, sqlc.StalePendingGateRequestsByPRParams{
-				WorkspaceID: wsID, PrID: updated.ID,
-			})
-			if serr != nil {
-				return newError(httpStatusInternal, "stale_gate_requests", serr.Error())
-			}
-			if _, err := s.appendAudit(ctx, tx, wsID, sub, auditPRCreate, "pr", updated.ID, run.ID, in.Reason,
-				map[string]any{
-					"event": "updated", "pr_id": updated.ID, "repo_id": updated.RepoID,
-					"number": updated.Number, "head_sha": updated.HeadSha,
-					"previous_head_sha": existing.HeadSha,
-					"gate_class":        gateClass, "gate_categories": gateCats, "gate_note": gateNote,
-					"staled_gate_requests": len(staled),
-				}); err != nil {
-				return err
-			}
-			// MISON-22：PR 又推了新提交 -> 产出的 head_sha 跟着走（返工时要继承最新产出）。
-			if err := s.recordArtifactTx(ctx, tx, q, wsID, sub, run.IssueID, "pr", in.Reason, ContextArtifact{
-				Kind: "pr", URL: updated.Url, Number: updated.Number,
-				HeadSHA: updated.HeadSha, State: "updated", RunID: run.ID,
-			}); err != nil {
-				return err
-			}
-			// MISON-39 二轮 P3-C：响应体里的分级要与库里落的一致。created/updated 这两行
-			// 是 SetPRGateClass 之前读/写的，不回写就出现「首次登记响应没有 gate_class、
-			// head 更新响应是旧分级」——实现方看不到自己被判定成哪一级。
-			applyGateSnapshot(&updated, gateClass, gateCats, s.now())
-			out = updated
-			return nil
-		}
-		if !errors.Is(err, pgx.ErrNoRows) {
-			return newError(httpStatusInternal, "get_pr", err.Error())
-		}
-		runIDPtr := run.ID
-		created, err := q.CreatePRRef(ctx, sqlc.CreatePRRefParams{
-			ID: ids.New(), WorkspaceID: wsID, RepoID: repo.ID, RunID: &runIDPtr,
-			Number: number, Url: in.URL, HeadSha: in.HeadSHA, BaseSha: optStr(in.BaseSHA),
-		})
-		if err != nil {
-			if isUniqueViolation(err) {
-				return errConflict("pr_taken", "该 PR 已登记")
-			}
-			return newError(httpStatusInternal, "create_pr", err.Error())
-		}
-		if run.UnitID != nil {
-			if err := q.AddUnitReference(ctx, sqlc.AddUnitReferenceParams{
-				UnitID: *run.UnitID, ExternalUrl: created.Url, IssueKey: optStr(strings.TrimSpace(in.Reason)),
-			}); err != nil && !isUniqueViolation(err) && !isCheckViolation(err) {
-				return newError(httpStatusInternal, "unit_reference", err.Error())
-			}
-		}
-		// MISON-39（ADR-019）：登记即分级——向 VCS 取 PR 变更清单按 CriticalPathCatalog
-		// 落 gate 快照；拿不到清单按 unknown fail closed，不静默放行。
-		gateClass, gateCats, gateNote, gateErr := s.classifyPRGateAtRegister(ctx, q, wsID, repo, created)
-		if gateErr != nil {
-			return gateErr // 同上：登记与分级快照必须同成同败
-		}
-		if _, err := s.appendAudit(ctx, tx, wsID, sub, auditPRCreate, "pr", created.ID, run.ID, in.Reason,
-			map[string]any{
-				"event": "created", "pr_id": created.ID, "repo_id": created.RepoID, "repo_id_in": repoID,
-				"number": created.Number, "head_sha": created.HeadSha, "url": created.Url,
-				"gate_class": gateClass, "gate_categories": gateCats, "gate_note": gateNote,
-			}); err != nil {
-			return err
-		}
-		// MISON-22：产出登记进上下文，下一个 run 继承的是"PR 在哪、head 是哪个"。
-		if err := s.recordArtifactTx(ctx, tx, q, wsID, sub, run.IssueID, "pr", in.Reason, ContextArtifact{
-			Kind: "pr", URL: created.Url, Number: created.Number,
-			HeadSHA: created.HeadSha, State: "open", RunID: run.ID,
-		}); err != nil {
-			return err
-		}
-		applyGateSnapshot(&created, gateClass, gateCats, s.now())
-		out = created
-		return nil
+		out, replayed, err = s.registerPRCoreTx(ctx, tx, q, wsID, sub, run, in, prSourceOrDefault(in.Source))
+		return err
 	})
 	return out, replayed, err
+}
+
+// prSourceOrDefault 把入参来源归一到词表（未知值按 rest，不给新词开后门）。
+func prSourceOrDefault(src string) string {
+	if src == "daemon" {
+		return "daemon"
+	}
+	return "rest"
+}
+
+// registerPRCoreTx 是 PR 登记的唯一实现体，REST 与 daemon WS 两条入口共用。
+// 调用方必须已锁住 run 行（GetRunForUpdate）、完成归属/可见性/终态核验。
+// 返回 replayed=true 表示幂等重放命中既有行（head/url 未变），不重复写审计。
+func (s *Service) registerPRCoreTx(ctx context.Context, tx pgx.Tx, q *sqlc.Queries, wsID string,
+	sub authz.Subject, run sqlc.Run, in PRInput, source string,
+) (sqlc.PrRef, bool, error) {
+	if strings.TrimSpace(in.URL) == "" || strings.TrimSpace(in.HeadSHA) == "" {
+		return sqlc.PrRef{}, false, errInvalid("pr_fields_required", "pr 登记需要 url 与 head_sha")
+	}
+	repo, repoID, err := s.resolvePRRepo(ctx, q, wsID, run, in)
+	if err != nil {
+		return sqlc.PrRef{}, false, err
+	}
+	// MISON-14 交汇校验：项目声明了 project_repo 绑定时，run 涉及的仓库
+	// 必须命中绑定且执行 agent 有 reach 授权，否则不放行。
+	if err := s.enforceRunRepoAccess(ctx, q, wsID, run, repo.ID); err != nil {
+		return sqlc.PrRef{}, false, err
+	}
+	number, err := s.resolvePRNumber(ctx, q, wsID, repo.ID, in, run.ID)
+	if err != nil {
+		return sqlc.PrRef{}, false, err
+	}
+	existing, err := q.GetPRRefByRepoNumber(ctx, sqlc.GetPRRefByRepoNumberParams{
+		WorkspaceID: wsID, RepoID: repo.ID, Number: number,
+	})
+	if err == nil {
+		// 同 (repo, number) 已被别的 run 登记 → 冲突，先于幂等重放判定，避免误回放别人的 PR。
+		if existing.RunID != nil && *existing.RunID != run.ID {
+			return sqlc.PrRef{}, false, errConflict("pr_taken", "该 PR 已登记在其它 run 名下").
+				withDetails("pr_id", existing.ID, "run_id", *existing.RunID)
+		}
+		// 同 run 的重复登记 → 幂等重放；head_sha 变化则视为 PR 更新（失效旧核验）。
+		if existing.HeadSha == in.HeadSHA && existing.Url == in.URL {
+			// 独立评审 F-2：unknown 是 fail closed 的临时态，不该被幂等重放永久固化。
+			// 登记时托管侧瞬时故障（超时/导出失败/清单截断）会落 unknown，同 head
+			// 重试却直接回放旧行——该 PR 就被永久钉在 critical，Verifier 收到一批
+			// 本不需要的评审请求。重放时若仍是 unknown 就重算一次快照；重算拿不到清单
+			// 依旧落 unknown，方向仍是 fail closed。
+			if gateClassOrDefault(existing.GateClass) == domain.GateClassUnknown {
+				gateClass, gateCats, _, gateErr := s.classifyPRGateAtRegister(ctx, q, wsID, repo, existing)
+				if gateErr != nil {
+					return sqlc.PrRef{}, false, gateErr
+				}
+				applyGateSnapshot(&existing, gateClass, gateCats, s.now())
+			}
+			return existing, true, nil
+		}
+		if existing.Merged {
+			return sqlc.PrRef{}, false, errConflict("pr_already_merged", "已合并的 PR 不能再改 head").
+				withDetails("pr_id", existing.ID)
+		}
+		updated, err := q.UpdatePRRefHead(ctx, sqlc.UpdatePRRefHeadParams{
+			WorkspaceID: wsID, ID: existing.ID, Url: in.URL,
+			HeadSha: in.HeadSHA, BaseSha: optStr(in.BaseSHA),
+		})
+		if err != nil {
+			return sqlc.PrRef{}, false, newError(httpStatusInternal, "update_pr", err.Error())
+		}
+		// MISON-39（ADR-019）：head 变了分级要重算——快照随登记/更新一并落库。
+		gateClass, gateCats, gateNote, gateErr := s.classifyPRGateAtRegister(ctx, q, wsID, repo, updated)
+		if gateErr != nil {
+			return sqlc.PrRef{}, false, gateErr // 分级快照写失败即反滚整次 head 更新，不留旧分级（fail closed）
+		}
+		// MISON-39 返修（Verifier P1-2）：head 推进即作废该 PR 全部 pending 评审请求——
+		// 结论/降级窗口只属于登记时的 head，新 head 必须重开请求重新计时。
+		staled, serr := q.StalePendingGateRequestsByPR(ctx, sqlc.StalePendingGateRequestsByPRParams{
+			WorkspaceID: wsID, PrID: updated.ID,
+		})
+		if serr != nil {
+			return sqlc.PrRef{}, false, newError(httpStatusInternal, "stale_gate_requests", serr.Error())
+		}
+		if _, err := s.appendAudit(ctx, tx, wsID, sub, auditPRCreate, "pr", updated.ID, run.ID, in.Reason,
+			map[string]any{
+				"event": "updated", "pr_id": updated.ID, "repo_id": updated.RepoID,
+				"number": updated.Number, "head_sha": updated.HeadSha,
+				"previous_head_sha": existing.HeadSha,
+				"gate_class":        gateClass, "gate_categories": gateCats, "gate_note": gateNote,
+				"staled_gate_requests": len(staled), "source": source,
+			}); err != nil {
+			return sqlc.PrRef{}, false, err
+		}
+		// MISON-22：PR 又推了新提交 -> 产出的 head_sha 跟着走（返工时要继承最新产出）。
+		if err := s.recordArtifactTx(ctx, tx, q, wsID, sub, run.IssueID, "pr", in.Reason, ContextArtifact{
+			Kind: "pr", URL: updated.Url, Number: updated.Number,
+			HeadSHA: updated.HeadSha, State: "updated", RunID: run.ID,
+		}); err != nil {
+			return sqlc.PrRef{}, false, err
+		}
+		// MISON-39 二轮 P3-C：响应体里的分级要与库里落的一致。created/updated 这两行
+		// 是 SetPRGateClass 之前读/写的，不回写就出现「首次登记响应没有 gate_class、
+		// head 更新响应是旧分级」——实现方看不到自己被判定成哪一级。
+		applyGateSnapshot(&updated, gateClass, gateCats, s.now())
+		return updated, false, nil
+	}
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return sqlc.PrRef{}, false, newError(httpStatusInternal, "get_pr", err.Error())
+	}
+	runIDPtr := run.ID
+	srcPtr := source
+	created, err := q.CreatePRRef(ctx, sqlc.CreatePRRefParams{
+		ID: ids.New(), WorkspaceID: wsID, RepoID: repo.ID, RunID: &runIDPtr,
+		Number: number, Url: in.URL, HeadSha: in.HeadSHA, BaseSha: optStr(in.BaseSHA),
+		Source: &srcPtr,
+	})
+	if err != nil {
+		if isUniqueViolation(err) {
+			return sqlc.PrRef{}, false, errConflict("pr_taken", "该 PR 已登记")
+		}
+		return sqlc.PrRef{}, false, newError(httpStatusInternal, "create_pr", err.Error())
+	}
+	if run.UnitID != nil {
+		if err := q.AddUnitReference(ctx, sqlc.AddUnitReferenceParams{
+			UnitID: *run.UnitID, ExternalUrl: created.Url, IssueKey: optStr(strings.TrimSpace(in.Reason)),
+		}); err != nil && !isUniqueViolation(err) && !isCheckViolation(err) {
+			return sqlc.PrRef{}, false, newError(httpStatusInternal, "unit_reference", err.Error())
+		}
+	}
+	// MISON-39（ADR-019）：登记即分级——向 VCS 取 PR 变更清单按 CriticalPathCatalog
+	// 落 gate 快照；拿不到清单按 unknown fail closed，不静默放行。
+	gateClass, gateCats, gateNote, gateErr := s.classifyPRGateAtRegister(ctx, q, wsID, repo, created)
+	if gateErr != nil {
+		return sqlc.PrRef{}, false, gateErr // 同上：登记与分级快照必须同成同败
+	}
+	if _, err := s.appendAudit(ctx, tx, wsID, sub, auditPRCreate, "pr", created.ID, run.ID, in.Reason,
+		map[string]any{
+			"event": "created", "pr_id": created.ID, "repo_id": created.RepoID, "repo_id_in": repoID,
+			"number": created.Number, "head_sha": created.HeadSha, "url": created.Url,
+			"gate_class": gateClass, "gate_categories": gateCats, "gate_note": gateNote,
+			"source": source,
+		}); err != nil {
+		return sqlc.PrRef{}, false, err
+	}
+	// MISON-22：产出登记进上下文，下一个 run 继承的是"PR 在哪、head 是哪个"。
+	if err := s.recordArtifactTx(ctx, tx, q, wsID, sub, run.IssueID, "pr", in.Reason, ContextArtifact{
+		Kind: "pr", URL: created.Url, Number: created.Number,
+		HeadSHA: created.HeadSha, State: "open", RunID: run.ID,
+	}); err != nil {
+		return sqlc.PrRef{}, false, err
+	}
+	applyGateSnapshot(&created, gateClass, gateCats, s.now())
+	return created, false, nil
 }
 
 // applyGateSnapshot 把 classifyPRGateAtRegister 刚落库的分级快照同步回内存行，
@@ -389,7 +414,7 @@ type MergePRInput struct {
 	Reason          string
 }
 
-// MergePR 是 PR 合并门（ADR-019 分级：user 直合 / 实现 agent 经验收门自合，
+// MergePR 是 PR 合并门（ADR-019 分级：user 终审直合 / 实现 agent 经验收门自合，
 // 经 Gate + 状态机双层校验）：
 //  1. PR 未合并；所属 run 必须在 review 状态（否则 not_in_review）；
 //  2. 证据必须已核验（verified_by 非空），且 PR head 与证据 head 一致（否则 head_sha_mismatch）；

@@ -606,8 +606,28 @@ func (h *Handler) dispatchDaemonMsg(ctx context.Context, c *daemonConn, env prot
 		h.ack(c, env.ID, nil)
 
 	case protocol.TypePRCreated:
-		// PR 上报属于 MISON-11；本 issue 明确 nack，不假装受理。
-		h.ackErr(c, env, "unknown_type", "pr.created 尚未启用（MISON-11）", nil)
+		// MISON-43：PR 上报接通 MISON-11 的 PR 生命周期（登记核心与 REST 同一颗，
+		// 归属/围栏/流内去重在服务层收口）。载荷是严格解码（DisallowUnknownFields）：
+		// 帧里没有 merged/CI 字段的位置，自报状态在协议层就被 bad_payload 挡下——
+		// 状态回流只认服务端 VCS 读回（SPEC-P1-03 §4 可信源规则）。
+		p, err := protocol.DecodePayload[protocol.PRCreateMsg](env)
+		if err != nil {
+			h.ackErr(c, env, "bad_payload", err.Error(), nil)
+			return
+		}
+		res, err := h.domain.DaemonPRCreated(ctx, c.sub, service.DaemonPRInput{
+			RunID: p.RunID, Epoch: p.LeaseEpoch, Seq: p.Seq,
+			Provider: p.Provider, Repo: p.Repo, Number: p.Number,
+			URL: p.URL, HeadSHA: p.HeadSHA, BaseSHA: p.BaseSHA, Title: p.Title,
+		})
+		if err != nil {
+			h.dataPlaneErr(ctx, c, env, err)
+			return
+		}
+		h.ack(c, env.ID, protocol.PRCreatedAckData{
+			PRID: res.PRID, Number: res.Number, URL: res.URL, Replayed: res.Replayed,
+			GateClass: res.GateClass, GateRequest: res.GateNote,
+		})
 
 	default:
 		h.ackErr(c, env, "unknown_type", "未知消息类型: "+env.Type, nil)

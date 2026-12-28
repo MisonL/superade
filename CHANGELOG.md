@@ -8,6 +8,37 @@
 
 ### Added
 
+- **daemon 上报 `pr.created`，接通 PR 生命周期与状态回流**（MISON-43，M3.1-E / SPEC-P1-03 §1/§2 同步）：
+  - 上行接通（`internal/service/pr_daemon.go` + `internal/handler/daemonws.go`）：协议里预留即 nack 的
+    `pr.created` 帧正式接入 MISON-11 的服务端核心 `registerPRCoreTx`（与 REST `RegisterPR` 同一入口，
+    语义一致），`pr_ref.source='daemon'` 与 REST 建档可区分。帧只带**来历与身份**
+    （provider/repo/number/url/head_sha/base_sha/title），严格解码拒绝未知字段——自报 `merged`、
+    自报 CI 结论在解码层就死掉（`bad_payload` nack），不存在"自述状态"的通道。
+    受理前置：run 属主 + `WindingDown` 占用 + `lease.epoch` 围栏 + `(run_id,seq)` 幂等锚
+    （重放整帧幂等返回原 PR，不重造行、不重发评审请求；review/终态后迟到的新 PR 帧 nack `run_terminal`）；
+    校验不过零副作用。daemon 侧投递步骤（`internal/daemon/deliver.go`）：run 收尾前 push
+    `superade/run/<runID>` 分支，再读工作区 `.superade/pr.json` 交接文件上报（4KiB 上限、拒 symlink、
+    白名单字段、坏文件可见跳过不静默）；无远端（代码不出本机的个人档形态）如实留痕不报错。
+    交接文件按外部不可信输入处置：daemon 只转述，服务端读回校验才作数。
+  - 状态回流（`internal/service/prsync.go`）：**webhook 只是"去看看"的提示，事实一律来自服务端 VCS 读回**。
+    `merge_request`/`pull_request`/`pipeline` 事件入 `pr_sync_job` 队列（同仓 pending 合并去重），
+    `RunPRSyncLoop` 按退避重试消费；另有 `POST /api/v1/prs/{id}/sync`（CLI `superade pr sync`）按需拉。
+    读回映射：head 漂移 → 重注册（旧 pending 评审请求作废转 stale）、托管侧 merged → `merged=true`
+    并映射 `merged_by`（外部账号对不上平台用户就留 NULL，不编造）、closed → 关闭态、
+    `merge_status` 冲突与恢复、当前 tip 的流水线结论 → `ci_state`（success/failed/running/missing）。
+    **托管合并不会把 run 推成终态**——外部信号不越过状态机，收口仍需人在评审环节放行；
+    PR 在托管被删只留痕 `pr_not_found_on_vcs`，不猜状态。全程 `pr.sync` 审计 + 有变化才在 run 转录留行。
+  - 验收门接线（ADR-019 的"落库即触发"补齐）：critical/unknown 级 PR 在 daemon 上报时 run 还在占用态
+    （`gate.review` 要求 review 态，MISON-39 不变量），登记时置 `gate_request_due`，
+    run 进 `review` 的那一刻 `fireDueGateRequestsTx` 自动发起第二路评审请求；被业务规则拒绝
+    （如 verifier 未绑定）不吞错——保留旗标并落 `gate_request_deferred` 事件供转录/排查。
+    ack 应答回 `gate_class`/`gate_request`（requested/replayed/deferred[:code]/not_required）。
+  - 伪造 head 的闭环不变：`pr.created` 登记后，`run.done` 的证据校验仍按 MISON-11
+    `verifyWithVCS` 读回托管 tip——上报 head 对不上真实 tip 的 run 落 `blocked`
+    （`head_sha_not_pr_tip`），上报通道不提供任何绕过。
+  - 回归面：MISON-11 `RegisterPR`/`MergePR` 与 MISON-39 验收门行为不变（核心提取为 tx 内函数，
+    REST 路径语义零改动）；e2e/`run.done` 时序不变（投递步骤在 done 之前，失败不阻断收口）。
+
 - **run 取消/打断的服务端下发 + 大输出有界分段**（MISON-41，M3.1-C / 新增 ADR-020，SPEC-P1-03 §2/§3/§6/§7 与 SPEC-P1-02 §8 同步）：
   - 服务端主动控制面（`internal/service/runcontrol.go` + 新增 `POST /api/v1/runs/{id}/interrupt`
     与既有 `/cancel` + `superade run cancel|interrupt --reason`）：取消/打断意图先落库

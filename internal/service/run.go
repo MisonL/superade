@@ -643,6 +643,13 @@ func (s *Service) applyRunTransition(
 			return transitionOutcome{}, newError(httpStatusInternal, "get_pr", perr.Error())
 		}
 	}
+	// MISON-43：进 review 的事务里兑现 pr.created 落库时记下的关键路径评审请求
+	// （第二路评审绑定"带证据的产出"——证据门刚过就自动接线，不等实现方手工发起）。
+	if to == domain.RunReview {
+		if gerr := s.fireDueGateRequestsTx(ctx, tx, q, wsID, sub, updated); gerr != nil {
+			return transitionOutcome{}, gerr
+		}
+	}
 
 	// 5) 租约收尾：认领建租约，离开占用态释放（cancelling 仍等 daemon ack，不提前放）
 	if to == domain.RunClaimed {
