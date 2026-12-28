@@ -318,6 +318,22 @@
     v7 拦的是 `pull_request_target` / `workflow_run` 检出 fork PR，本仓触发器用不到这条路径。
     发版链路里 `softprops/action-gh-release@v3` 的首次真实执行发生在下一个 `v*` tag push
     （MISON-44 v0.2.0），失败按 revert 回 v2 重打 tag 处理。
+- **`github.com/jackc/pgx/v5` 5.13.0 → 5.14.1**（MISON-53 跟进，安全升级见下面的 `### Security` 段）：
+  只动 `go.mod` / `go.sum`，传递依赖 `github.com/jackc/puddle/v2` 随之 2.2.3 → 2.2.4（pgx 5.14.0 要求）。
+  需要部署方注意的一条行为变更：5.14.0 起 `sslmode=verify-ca` 且没有配服务端根证书
+  （`sslrootcert` / `PGSSLROOTCERT` / `~/.postgresql/root.crt` / `TLSConfig.RootCAs`）时也校验主机名，
+  与 `verify-full` 一致——原先靠「不校验主机名」连上的库会开始报主机名不符，这是修复
+  GHSA-w722-7wvf-5whx 的预期结果，配上根证书即可保留原 `verify-ca` 语义；已配根证书的
+  `verify-ca` 不变。本仓自带的配置与测试全部是 `sslmode=disable`（12 处），生产 DSN 由部署方经
+  `SUPERADE_DATABASE_URL` 提供（`internal/config/config.go:35`），所以这条只影响部署方的 TLS 选项。
+  其余变更核过、不触及本仓用法：PostgreSQL 14 起不再支持（上游测 15–19，本仓 CI 与文档是 17）；
+  `pgxpool.NewWithConfig` 对 `HealthCheckPeriod <= 0` 改为返回错误（此前是后台健康检查 panic 崩进程），
+  本仓 11 处建池都先 `pgxpool.ParseConfig`、其默认仍是 1 分钟；`CopyFrom` 拒绝超过
+  1,073,741,822 字节的字段（本仓不用 `CopyFrom`）；`LoadTypes` 的类型名解析改为按 SQL 类型名
+  （大写与保留字需双引号、不在 search path 的需带 schema、匹配不到即报错，本仓无调用）；
+  两条 simple 协议 sanitizer 修复只影响显式设 `QueryExecMode=SimpleProtocol` 的调用方——
+  本仓不设置执行模式，走 pgx 默认的 `QueryExecModeCacheStatement`（扩展协议），sqlc 生成代码同样。
+  其余行为差异见 [pgx CHANGELOG](https://github.com/jackc/pgx/blob/v5.14.1/CHANGELOG.md)。
 
 ### Fixed
 
@@ -697,11 +713,35 @@
     `Rows.Values` 越界 panic。
   - 说明：GHSA-95fj-3fxw-g62g（`require_auth` / `channel_binding` 绕过，high）区间是
     `>= 5.9.0, < 5.12.0`，5.7.6 从未受影响，只是升级跨过的版本区间里顺带包含这个修复。
-  - 仍未修：GHSA-w722-7wvf-5whx（high，`sslmode=verify-ca` 未配根证书时接受任意公信 CA 证书）
-    等 4 条公告要 5.14.0 / 5.14.1 才修，5.13.0 仍在范围内，跟进见 MISON-53。
+  - 后续：这次升级停在 5.13.0，其时 GHSA-w722-7wvf-5whx 等 4 条公告仍未修复（要 5.14.0 / 5.14.1
+    才修），已由 MISON-53 升到 5.14.1 覆盖，见下一条。
   - 出处：GHSA-j38q-h3ph-jjpq、GHSA-95fj-3fxw-g62g、GHSA-w9rp-vfrh-q8vv 是 pgx 的仓库级公告
     （`https://github.com/jackc/pgx/security/advisories/<id>`），GitHub 全局公告库查不到，
     别按 404 判成编号不存在。
+- **pgx v5 5.13.0 → 5.14.1**（MISON-53 跟进，含 5.14.0 与 5.14.1 两个上游版本）：本次升级覆盖
+  5.13.0 仍处在受影响区间的 4 条公告。
+  - GHSA-w722-7wvf-5whx（high，`< 5.14.0`）：`sslmode=verify-ca` 且未配根证书文件时只按系统根证书
+    校验链、不校验主机名，链路上的攻击者可用任意公信 CA 签发的证书冒充数据库并取到口令。
+    5.14.0 起这种配置下 `verify-ca` 也校验主机名（与 `verify-full` 一致），**行为变更**：主机名与
+    服务端证书不符的连接会开始失败；要保留原 `verify-ca` 行为需显式配置服务端根证书
+    （`sslrootcert` / `PGSSLROOTCERT` / `~/.postgresql/root.crt` / `TLSConfig.RootCAs`）。
+    已配根证书的 `verify-ca` 行为不变。
+  - GHSA-xj8m-whmx-jxhc（medium，`< 5.14.0`）：simple 协议下未加引号的标识符没有被当作单个 token——
+    以 `$$` / `$tag$` 结尾（如 `column$$`）被当成 dollar-quote 起点，以 `e` 紧邻引号结尾
+    （如 `name'a'` 里的类型名）被当成 `E''` 起点，sanitizer 的 dollar-quote 跟踪随之错位，后面的
+    占位符被替换，攻击可控的字符串参数可闭合字面量执行任意 SQL。
+  - GHSA-6h54-xp68-7vc5（medium，`< 5.14.0`）：`CopyFrom` 写字段长度时按 int32 截断且不检查范围，
+    编码为 2^32+n 字节的字段以长度 n 送出，PostgreSQL 把剩余字节读成额外的行；约 4 GiB 的构造值
+    配合已知列名即可向目标表注入行。5.14.0 起超过 1,073,741,822 字节（PostgreSQL 上限）的字段直接报错。
+  - GHSA-m6r9-8553-h4xj（medium，`< 5.14.1`）：simple 协议下 `E''` 转义字面量跨续行被读成新的标准
+    字符串，其中的 `\'` 对 sanitizer 结束了字符串、对 PostgreSQL 没有，后续 `$1` 因此被替换成参数值。
+    5.14.1 起 sanitizer 按 PostgreSQL 的方式续读该字符串，并对紧跟在 `E''` 字符串与换行之后的
+    字符串 / `[]byte` / `time.Time` 参数直接报错。
+  - 行为变更与部署影响（含 `verify-ca` 从 5.14.0 起也校验主机名这一条）见上面 `### Changed` 的
+    「`github.com/jackc/pgx/v5` 5.13.0 → 5.14.1」条目，本段只列本次升级覆盖的公告。
+  - 出处：这 4 条同样是 pgx 的仓库级公告（见上一条的出处说明），区间与修复版本按
+    `https://github.com/jackc/pgx/security-advisories/<id>` 实查，逐条行为取自
+    `CHANGELOG.md` 的 5.14.0 / 5.14.1 段（`?ref=v5.14.1`）。
 - **golang-jwt/v5 5.2.1 → 5.4.0**（MISON-42 / dependabot #8）：GHSA-mh63-6h87-95cp
   （high，CVSS 7.5，`>= 5.0.0-rc.1, < 5.2.2`，5.2.2 修复）：header 解析阶段内存放大 DoS。
   升级前 main 停在 5.2.1，即在该公告的受影响区间内。
