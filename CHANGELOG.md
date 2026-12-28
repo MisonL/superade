@@ -686,6 +686,28 @@
 
 ### Security
 
+- **run 归属与租约 fencing 在服务层收口：REST 侧不再能接管他人 run**（MISON-47，M3.1-I）：
+  此前 HTTP 侧的 `POST /api/v1/runs/{id}/claim`、`/lease/renew`、`/transitions`、`/cancel`
+  只有项目可见性门（`guardRun`），同 workspace 的任何 agent 都能认领、续租、推进或取消
+  别人名下的 run——包括用他人 run 的合法 epoch 把租约无限续住（过期回收永不触发），以及
+  为他人 run 提交伪造证据（验收门的输入可被第三方改写）。现在：
+  - agent 主体在认领/续租/状态迁移/取消/打断上统一过 `requireAgentOwnsRun`（与 WS 数据面
+    同一判定，`internal/service/claim.go` `lease.go` `run.go` `runcontrol.go`），越权一律
+    403 `not_your_run`；拒绝无痕（不改 run、不改租约、不下发控制帧、不写审计）。
+    MISON-41 评审 N8 登记的"queued/deferred/blocked 跨 agent 取消仍放行"一并收口，
+    取代该单"非占用态可见即可取消"的旧口径；人类 actor 的控制面语义不变。
+  - 租约围栏按持有者身份核（`internal/service/lease.go` 的 `fence`）：epoch 之外新增
+    runtime 回执一致性——占用态写入声称的 runtime 与租约持有者不符即 `fenced`，
+    epoch 单独泄漏不再等于取得写入权；`RenewLease` 不再接受调用方自带的新 runtime 改绑，
+    缺省按租约当前持有者回执 CAS，并补上此前缺失的 `guardRun`。
+  - run 列表/详情视图对非归属 agent 不再外发 `lease_epoch` / `lease_expires_at`
+    （`internal/handler/views.go`），堵掉泄漏源头；归属 agent 与人类 actor 照旧可见。
+  - agent 的状态迁移不能把 run 重绑到别的 runtime（403 `runtime_mismatch`），
+    WS 数据面回传的行内值不受影响。
+  - 回归：`internal/service/mison47_pg_test.go` + `internal/handler/mison47_runownership_pg_test.go`
+    覆盖 claim/renew/transitions/cancel 四条入口的 403 与"库内无痕"，含"第三方 agent
+    为他人 run 造证据"负向用例与视图不外泄 epoch；MISON-41 的占用态归属用例与
+    WS/daemon 全链路用例行为不变。
 - **pgx v5 5.7.6 → 5.13.0**（MISON-42 / dependabot #6）：本次升级覆盖对 5.7.6 生效的 5 条公告。
   - GHSA-xgrm-4fwx-7qm8 / CVE-2026-33815（critical，CVSS 9.8，`< 5.9.0`）：内存安全缺陷。
   - GHSA-9jj7-4m8r-rfcm / CVE-2026-33816（critical，CVSS 9.8，`< 5.9.0`）：内存安全缺陷。
