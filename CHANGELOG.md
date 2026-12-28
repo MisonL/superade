@@ -760,6 +760,40 @@
 
 ### Security
 
+- **关键路径证据与分级的受信源收口（MISON-45，M3.1-G）**：修掉 ADR-019 验收门的一条
+  整段绕过链（MISON-39 复核时自查发现）。此前 `POST /runs/{id}/pr` 在 issue 无项目或项目
+  零 repo 绑定时，会按 agent 自带 URL 自动建一条 `repo` 行——host 不受白名单约束、不带
+  `auth_secret_id`、从未 `verify` 过，而 CI 证据回读（`verified_by=ci`）与分级清单
+  （`gate_class`）都无条件把该行指向的 host 当可信源。实现 agent 拿自己的 token 即可在
+  自有主机按 GitLab API 形状自报「MR tip + pipeline=success + 只碰非关键文件的变更清单」，
+  凑出「CI 绿 + standard + 自合并」的完整假记录，不经 Verifier、不留降级痕、不建返工单，
+  真实仓库从头到尾没被碰过。与 MISON-35 入站验签、ADR-014「不信任内部网络」同一条原则：
+  **受信任的是管理员的配置动作，不是记录存在本身**。
+  - 新列 `repo.evidence_trusted`（迁移 0020，expand-only，列默认 TRUE——既有数据与管理员
+    预置行行为不变）；`CreateRepo` 查询把该标记改为**必传**（不给 sqlc 留 fail-open 缺省，
+    将来新增调用点漏传不会建出受信行），`resolvePRRepo` 自建的行由服务层显式传 FALSE。
+  - 未受信 repo 三处 fail closed：证据回读拒给 `verified_by=ci`（`repo_untrusted`，run 落
+    blocked 留痕）；分级不再向该 host 取变更清单、直接 `unknown`（critical 口径）；agent
+    自合并在合并门复核受信标记（409 `repo_untrusted`，旁路写 standard 也拦）。人终审
+    （直接合并 / human_override）不受影响——人是最高判定。
+  - 转正路径三件缺一不可：`POST /repos/{id}/verify` token 校验通过、该行**已绑定托管凭据**
+    （`auth_secret_id` 非空；代码里没有任何写它的入口，只能由部署/管理员配置，所以 agent
+    自建行必须管理员先配凭据——否则对匿名可达的假 host 一次 Ping 成功就等于签发了证据源）、
+    调用者过 `gate.trust_config`（workspace owner/admin 的真人）。agent 或普通成员调 verify
+    只配置 webhook、不授信任，响应里 `evidence_trusted=false` 并留 `trust_note` 说明缺哪一半。
+    管理员转正后同 head 幂等重放即重算分级（复用 MISON-39 的 unknown 重放重算），无须重推提交。
+    未授信时响应给出 `trust_blocker`（`token_unverified` / `actor_not_admin_user` /
+    `no_credentials`）与对应 `trust_note`，按缺的那一半如实说明，不提示调用者做不到的动作；
+    转正动作与 blocker 一并写进 `repo.verify` 审计载荷。
+    verify 动词的 agent 可达收口另见 MISON-48，本条不依赖它成立。
+  - 部署口径与**已知残留**：默认 TRUE 是兼容选择，代价是漏洞窗口期（MISON-39 至本单）由
+    agent 自建的存量行升级后仍受信，本轮无法追溯区分来源。收紧办法见
+    `docs/architecture.md`（按 workspace 分批把 `evidence_trusted` 落 false、优先复查
+    `auth_secret_id IS NULL` 的行，再逐库 verify）；是否把「无凭据即不受信」写进迁移本身，
+    作为决策项单独登记。
+  - host 白名单与「零绑定项目禁派关键路径活」（issue 里的补充口径 2/3）不在本次：白名单要落
+    在 agent 不可写的配置面上才有意义，随 MISON-48 的治理写面收口一起做；本轮的受信标记已
+    独立堵死假记录链，不依赖那两条。
 - **run 归属与租约 fencing 在服务层收口：REST 侧不再能接管他人 run**（MISON-47，M3.1-I；评审返修补齐 `POST /runs/{id}/pr` 登记门与 runtime 判定同源）：
   此前 HTTP 侧的 `POST /api/v1/runs/{id}/claim`、`/lease/renew`、`/transitions`、`/cancel`、`/pr`
   只有项目可见性门（`guardRun`），同 workspace 的任何 agent 都能认领、续租、推进或取消

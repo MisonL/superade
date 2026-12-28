@@ -128,6 +128,13 @@ func (v DefaultVerifier) verifyWithVCS(ctx context.Context, q *sqlc.Queries, run
 		}
 		return Verdict{}, err
 	}
+	// MISON-45：CI 证据只认受信源。agent 在 PR 登记时自建的 repo 行（host 由 agent
+	// 自带 URL 决定、无凭据、未经管理员核验）不得产出 verified_by=ci——假 host 可以
+	// 按 GitLab API 形状自报 pipeline=success。管理员 verify 转正前一律按未核验拒绝。
+	if !repo.EvidenceTrusted {
+		return Verdict{ReasonCode: "repo_untrusted",
+			Detail: "PR 指向的仓库未经管理员受信（agent 自建 repo 行），不能作为 CI 证据源；verify 转正后再提交证据"}, nil
+	}
 	ref, err := v.vcsRef(ctx, q, repo)
 	if err != nil {
 		return Verdict{}, err

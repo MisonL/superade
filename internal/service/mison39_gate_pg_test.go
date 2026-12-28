@@ -83,6 +83,10 @@ type gateHarness struct {
 func newGateHarness(t *testing.T) *gateHarness {
 	t.Helper()
 	h := newHarness(t)
+	// MISON-45：门用例的正路前提是「管理员预置的受信 repo」——预置 (gitlab, g/p)
+	// 这条受信行，registerPR 的默认 URL 复用它；未受信自建行的负向用例另见
+	// mison45_trust_pg_test.go。
+	h.seedTrustedDefaultRepo()
 	base := newFakeVCS()
 	g := &gateVCS{fakeVCS: base, files: map[int64][]vcs.DiffFile{},
 		changesOverride: map[int64]vcs.ChangeFiles{}, comments: map[int64][]string{}}

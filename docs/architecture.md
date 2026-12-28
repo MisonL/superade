@@ -245,6 +245,33 @@ crypto/中间件）、数据库迁移 DDL（migrations/）、run 状态机与验
   （`internal/service/replay.go`）。托管侧 PR 评论走 `gate_pr_delivery` outbox：与降级状态
   同事务入队，只在合并事务提交成功后由投递循环（`MergePR` 即时补投 + `RunGateDeliveryLoop`
   周期兜底）送出，失败退避重试、触顶 `failed` 留 `last_error`——合并回滚绝不留下"已合并"假评论。
+- **证据与分级只读受信源（MISON-45）**：上面两条可信输入（CI 证据、分级清单）读的
+  都是 PR 所属 `repo` 行指向的 host，所以「这条 repo 行是谁建的」必须先于「它答什么」。
+  `POST /runs/{id}/pr` 在项目零绑定时会按 agent 自带 URL 自动建 repo 行——host 不受白名单
+  约束、无凭据、从未核验，若直接当 oracle，实现方拿自己的 token 就能在假 host 上按 GitLab
+  API 形状自报「pipeline=success + 只碰非关键文件」，凑出整条自合并记录。口径（对齐
+  MISON-35 入站验签与 ADR-014「不信任内部网络」）：**受信任的是管理员的配置动作，不是
+  记录存在本身**。落点 `repo.evidence_trusted`（迁移 0020，默认 TRUE——管理员预置行不变；
+  服务层自建行显式落 false）：
+  - 未受信 repo：证据回读直接拒（`repo_untrusted`，拿不到 `verified_by=ci`）、分级不调
+    该 host 直接落 `unknown`（fail closed）、合并门对 agent 再复核一次（409
+    `repo_untrusted`，即便快照被旁路写成 standard 也拦）；人终审不受该标记限制。
+  - 转正只认管理员动作，且三件缺一不可：`POST /repos/{id}/verify` token 校验通过、该
+    行已绑定托管凭据（`auth_secret_id` 非空——代码里没有任何写它的入口，只能由部署侧
+    配置，所以自建行必须管理员先配凭据；否则对匿名可达的公共仓库一次 Ping 成功就把
+    agent 挑好的 host 签发出了证据源）、调用者过 `gate.trust_config`（user 且 workspace
+    owner/admin）才写 TRUE；agent 或普通成员调 verify 只完成 webhook 配置、不授信
+    （verify 动词本身的 agent 可达收口在 MISON-48，本条不依赖它成立）。未授信时响应带
+    `trust_blocker`（`token_unverified` / `actor_not_admin_user` / `no_credentials`）与
+    对应 `trust_note`，按"缺哪一半"如实说——不给调用者提示它做不到的动作；转正与
+    blocker 都写进 `repo.verify` 审计载荷。P1a 生产只装配
+    GitLab/Gitee 适配器，`codeup/coding/generic_http` 的自建行 verify 必 422、因此恒
+    未受信——方向 fail closed，与「首批托管 GitLab+Gitee」一致。
+  - 幂等重放接住转正：unknown 是临时态，管理员 verify 后同 head 重登即重算分级（复用
+    MISON-39 的重放重算机制），无须重推提交。更严的部署可把「默认受信」收成「显式受信」：
+    别跑无 WHERE 的全表 UPDATE，先 `SELECT count(*) FROM repo WHERE workspace_id = $1`
+    数清影响行数，再按 workspace/分批把 `evidence_trusted` 落 false，然后逐库 verify；
+    存量行里 `auth_secret_id IS NULL` 的那批优先复查（多半就是漏洞窗口期自建的行）。
 - 人类终审口（review/done/human-override）不经这套门：人仍是最高判定，人工评审打回仍是
   user-only；验收门的自动返修派发走上面 `GateRejectAuthorized` 的服务端专用口。
 
@@ -313,7 +340,7 @@ crypto/中间件）、数据库迁移 DDL（migrations/）、run 状态机与验
   `0006_inbound_callback`、`0007_budget`、`0008_issue_context`、`0009_model_cost`、
   `0010_dashboard_indexes`（纯索引）、`0012_notification_inbox`、`0013_claim_record`、
   `0014_skill_content`、`0015_feishu_inbound`、`0016_feishu_outbound`、
-  `0017_acceptance_gate`、`0018_verifier_binding`、`0019_pr_report_backflow`。编号不回改已发布的；
+  `0017_acceptance_gate`、`0018_verifier_binding`、`0019_pr_report_backflow`、`0020_repo_evidence_trust`。编号不回改已发布的；
   新迁移按 MISON-5 分工表预留号（0011 归 MISON-27），并行 issue 不自挑编号。
   新增迁移要同时把 `*.up.sql` 追加进 `sqlc.yaml` 的 schema 列表（纯索引的可省），并跑 `sqlc vet && sqlc diff`。
 - 查询由 `sqlc` 从 `db/queries/*.sql` 生成到 `internal/store/sqlc`；修改后跑 `make sqlc` 并提交生成物。

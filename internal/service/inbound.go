@@ -601,14 +601,52 @@ func (s *Service) VerifyRepo(ctx context.Context, sub authz.Subject, repoID stri
 	}
 	out := map[string]any{"repo_id": repo.ID, "vcs": repo.HostKind}
 	// token 校验：客户端支持 Ping 才验；不支持就明说"未验证"，绝不标 verified。
+	tokenVerified := false
 	if pinger, ok := s.vcs.(vcs.Pinger); ok {
 		if perr := pinger.Ping(ctx, ref); perr != nil {
 			return nil, newError(http.StatusUnprocessableEntity, "repo_token_invalid", "仓库凭据校验失败: "+perr.Error())
 		}
+		tokenVerified = true
 		out["token_verified"] = true
 	} else {
 		out["token_verified"] = false
 		out["token_note"] = "vcs 客户端不支持凭据校验，跳过（未验证）"
+	}
+	// MISON-45：受信转正。repo 行只有经管理员核验才配作为 CI 证据回读与验收门分级
+	// 的可信源；PR 登记时 agent 自建的行默认未受信。转正条件三条缺一不可：
+	//   - token 校验通过（上面 Ping 成功；不支持 Pinger 的客户端不算验过）；
+	//   - 该行已绑定托管凭据（`auth_secret_id` 只由部署/管理员写入——代码里没有任何
+	//     能写它的入口，agent 自建行恒为 NULL）。缺这条，管理员对匿名可达的公共仓库
+	//     一次 Ping 成功就会把 agent 挑好的 host 转正成证据源；
+	//   - 调用者过 gate.trust_config 授权（仅 workspace owner/admin 的真人，与
+	//     MISON-39 信任根同口径）。agent 或未提级的人调 verify 只完成 webhook 配置，
+	//     evidence_trusted 不变——否则实现方可以自己给自己签发证据源。
+	// verify 动词本身的 agent 可达收口在 MISON-48；这里不依赖它。
+	trusted := repo.EvidenceTrusted
+	trustPromoted := false
+	hasCreds := repo.AuthSecretID != nil && strings.TrimSpace(*repo.AuthSecretID) != ""
+	// 授权结果单独算出来：note 要说清"卡在哪一半"。否则 member 会被提示"绑个凭据
+	// 再 verify 就行"，而它绑了凭据也转正不了——授权这关本来就过不去。
+	canGrant := !trusted && s.authorize(ctx, sub, authz.VerbGateTrust, "repo", repo.ID) == nil
+	if tokenVerified && !trusted && hasCreds && canGrant {
+		updated, uerr := q.SetRepoEvidenceTrusted(ctx, sqlc.SetRepoEvidenceTrustedParams{
+			WorkspaceID: wsID, ID: repo.ID, EvidenceTrusted: true,
+		})
+		if uerr != nil {
+			return nil, newError(httpStatusInternal, "set_repo_trust", uerr.Error())
+		}
+		trusted = updated.EvidenceTrusted
+		trustPromoted = true
+	}
+	out["evidence_trusted"] = trusted
+	out["trust_promoted"] = trustPromoted
+	out["repo_has_credentials"] = hasCreds
+	if !trusted {
+		note, why := trustHint(tokenVerified, hasCreds, canGrant)
+		if note != "" {
+			out["trust_note"] = note
+			out["trust_blocker"] = why
+		}
 	}
 	secretID, plaintext, err := s.ensureWebhookSecret(ctx, wsID, repo.ID)
 	if err != nil {
@@ -646,8 +684,28 @@ func (s *Service) VerifyRepo(ctx context.Context, sub authz.Subject, repoID stri
 	}
 	out["webhook"] = hook
 	s.auditInboundBestEffort(ctx, wsID, repo.HostKind, repo.ID, "repo.verify",
-		map[string]any{"webhook_configured": hook["configured"]})
+		map[string]any{"webhook_configured": hook["configured"],
+			"evidence_trusted": trusted, "evidence_trust_promoted": trustPromoted})
 	return out, nil
+}
+
+// trustHint 说明"这次 verify 为什么没把 repo 转正为受信证据源"，并给出可执行的下一步。
+// 三条件各自缺哪一条就说什么，别把做不到的动作提示给调用者（member 被告知"绑凭据再
+// verify 就行"是误导——它的授权本来就不过）。返回 ("", "") 表示无需说明。
+func trustHint(tokenVerified, hasCreds, canGrant bool) (note, blocker string) {
+	switch {
+	case !tokenVerified:
+		return "未完成凭据校验（vcs 客户端不支持 Ping），因此不转正受信源；" +
+			"GitLab/Gitee 适配器支持校验（MISON-45）", "token_unverified"
+	case !canGrant:
+		return "转正受信需 workspace owner/admin 的用户身份（gate.trust_config），" +
+			"当前调用者不具备；本次仅完成 webhook 配置（MISON-45）", "actor_not_admin_user"
+	case !hasCreds:
+		return "token 已验证且调用者有权，但该 repo 未绑定托管凭据（auth_secret_id 由部署侧写入，" +
+			"代码无写入口）；先绑定凭据再 verify 即可转正（MISON-45）", "no_credentials"
+	default:
+		return "", ""
+	}
 }
 
 // ensureWebhookSecret 幂等生成仓库回调密钥：已有 webhook.secret_ref 时解出复用，

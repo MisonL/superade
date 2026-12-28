@@ -92,6 +92,11 @@ type Querier interface {
 	// 来历是生命周期记录的一部分，落列而不是只落审计——issue 视图与回放要稳定可查。
 	CreatePRRef(ctx context.Context, arg CreatePRRefParams) (PrRef, error)
 	CreateProject(ctx context.Context, arg CreateProjectParams) (Project, error)
+	// evidence_trusted（MISON-45）：CI 证据回读与验收门分级的受信标记，**必传**——不走
+	// narg 缺省，否则将来任何新调用点漏传就会默认建出一条"走正门"的受信行（评审 P3-4）。
+	// 管理员预置/部署侧建库传 true；agent 在 PR 登记时自建的行由服务层显式传 false，
+	// 不得作为 verified_by=ci 与 standard 分级的依据。列默认 TRUE 只兜 raw SQL 写入
+	// （升级前的既有数据），见 migrations/0020。
 	CreateRepo(ctx context.Context, arg CreateRepoParams) (Repo, error)
 	CreateReviewDecision(ctx context.Context, arg CreateReviewDecisionParams) (ReviewDecision, error)
 	// run / lease / run_event 的领域查询（MISON-8：入队 + 状态机 + 租约 CAS）。
@@ -489,6 +494,10 @@ type Querier interface {
 	// 状态回流的可信源快照：ci_state/merge_status/synced_at 只会由服务端 VCS 读回写入。
 	// 参数可空即"本次读回该项无结论"，与"未变"区分：调用方只在值变化时带上。
 	SetPRRefSyncSnapshot(ctx context.Context, arg SetPRRefSyncSnapshotParams) error
+	// MISON-45：管理员（gate.trust_config 口径）经 POST /repos/{id}/verify、token 校验通过
+	// 且该行已绑定托管凭据（auth_secret_id 非空）时，把 repo 转正为受信证据源；
+	// 只改这一列，不动其它字段。
+	SetRepoEvidenceTrusted(ctx context.Context, arg SetRepoEvidenceTrustedParams) (Repo, error)
 	SetRunEvidenceOverride(ctx context.Context, arg SetRunEvidenceOverrideParams) (Run, error)
 	SetRunUnitID(ctx context.Context, arg SetRunUnitIDParams) (Run, error)
 	// 终态核验成功（一致或已按价目重算出权威值）后清除 unknown 标记；
