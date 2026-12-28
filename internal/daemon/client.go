@@ -70,6 +70,9 @@ type Config struct {
 	HeartbeatEvery time.Duration
 	// ReconnectBackoff 重连退避起点；测试可调小。
 	ReconnectBackoff time.Duration
+	// StopGrace 是取消/打断收进程树时每一级信号（SIGINT→SIGTERM→SIGKILL）的宽限期；
+	// 零值取 2s。测试注入小值以确定性驱动升级链（MISON-41）。
+	StopGrace time.Duration
 
 	// MISON-40 工作副本回收：GCInterval 是孤儿巡检间隔（0 = 默认 30m；<0 = 关掉巡检，
 	// 终态即时回收仍生效）；GCRetention 是孤儿保留窗口（0 = 默认 24h；<0 = 租约过期即收）。
@@ -87,11 +90,18 @@ type Client struct {
 	conn   *wsConn
 	connCh chan struct{} // conn 就绪信号（重连后唤醒等待者）
 
+	// MISON-41：控制意图的迟到回执。run 句柄已结束时服务端可能还在补投取消
+	// （重连补投/重试），这里留一小份"刚收掉的 run"记录，让重投能拿到同一结论
+	// 而不是被当成没见过的 run。
+	reaped map[string]reapedRecord
+
 	// MISON-31 harness 选型态：entries 是优先级序的候选集；detected/primary 随
 	// 每次 hello 的探测结果刷新（runLoop 按 run.prepare 点名的 harness 取适配器）。
 	entries  []harnessEntry
 	detected map[string]harnessEntry
 	primary  string
+	// maxEventPayload 是 welcome 协商的单事件上限（0 = 用协议默认值，MISON-41）。
+	maxEventPayload atomic.Int64
 }
 
 // harnessEntry 是一个候选适配器；label 是 hello/run.prepare 协议里用的 harness 名。
@@ -140,11 +150,14 @@ func New(cfg Config) (*Client, error) {
 	if cfg.ReconnectBackoff <= 0 {
 		cfg.ReconnectBackoff = 500 * time.Millisecond
 	}
+	if cfg.StopGrace <= 0 {
+		cfg.StopGrace = 2 * time.Second
+	}
 	lg := cfg.Log
 	if lg == nil {
 		lg = log.Default()
 	}
-	return &Client{cfg: cfg, log: lg, runs: map[string]*runHandle{},
+	return &Client{cfg: cfg, log: lg, runs: map[string]*runHandle{}, reaped: map[string]reapedRecord{},
 		connCh: make(chan struct{}, 1), entries: entries}, nil
 }
 
@@ -237,6 +250,9 @@ func (c *Client) serve(ctx context.Context) error {
 	}
 	if welcome.ProtocolVersion != protocol.Version {
 		return fmt.Errorf("server protocol %q 不兼容", welcome.ProtocolVersion)
+	}
+	if welcome.MaxEventPayloadBytes > 0 {
+		c.maxEventPayload.Store(int64(welcome.MaxEventPayloadBytes))
 	}
 	c.setConn(conn)
 	c.mu.Lock()
@@ -340,20 +356,149 @@ func (c *Client) route(conn *wsConn, env protocol.Envelope) {
 	rh := c.runs[runID]
 	c.mu.Unlock()
 	if rh == nil {
-		// 没在跟的 run：新 offer 起新协程，其余忽略（服务端重发）。
-		if env.Type == protocol.TypeClaimOffer {
+		switch env.Type {
+		case protocol.TypeClaimOffer:
+			// 没在跟的 run：新 offer 起新协程。
 			var offer protocol.ClaimOfferPayload
 			if err := json.Unmarshal(env.Payload, &offer); err != nil {
 				return
 			}
 			rh = c.newRunHandle(offer)
 			go c.runLoop(conn, rh)
+		case protocol.TypeRunCancel, protocol.TypeRunInterrupt:
+			// 取消/打断落在已经没有句柄的 run 上（daemon 重启、或 run 已结束而服务端
+			// 还在补投）：没有执行体可收，照样回执让服务端收口（MISON-41）。
+			go c.ackStopWithoutHandle(env)
 		}
 		return
 	}
 	select {
 	case rh.in <- env:
 	default:
+	}
+}
+
+// stopFromEnv 解出一条取消/打断控制帧；非控制帧返回 ok=false。
+func (c *Client) stopFromEnv(env protocol.Envelope) (*stopRequest, bool) {
+	switch env.Type {
+	case protocol.TypeRunCancel:
+		p, err := protocol.DecodePayload[protocol.RunCancelPayload](env)
+		if err != nil {
+			return nil, false
+		}
+		return &stopRequest{
+			kind: env.Type, requestID: p.RequestID, source: p.Source, reason: p.Reason, epoch: p.LeaseEpoch,
+			runID: extractRunID(env),
+		}, true
+	case protocol.TypeRunInterrupt:
+		p, err := protocol.DecodePayload[protocol.RunInterruptPayload](env)
+		if err != nil {
+			return nil, false
+		}
+		return &stopRequest{
+			kind: env.Type, requestID: p.RequestID, source: p.Source, reason: p.Reason, epoch: p.LeaseEpoch,
+			runID: extractRunID(env),
+		}, true
+	}
+	return nil, false
+}
+
+func extractRunID(env protocol.Envelope) string { return payloadRunID(env) }
+
+// ackStopWithoutHandle 给"没有本地句柄"的取消/打断回执：有近期收口记录就原样复述
+// 结论（重投不产生第二种说法）；没有记录就如实报 no_record——且**不能**报"收干净"。
+//
+// 为什么 no_record 必须是 tree_gone=false（Verifier 返修 F2）：daemon 自身没有任何启动期
+// 孤儿回收，而 harness 子进程是用 Setpgid 自成一组起的，daemon 被杀/重启时它们不会跟着
+// 死。新 daemon 对一场没见过的 run 什么都不知道，报 tree_gone=true 等于在审计脊柱上
+// 写一条"进程树已收干净"，而机器上那组进程可能还在跑。按未确认收干净上报（residual
+// 取 1 作下界），服务端落 last_error_code=cancel_residual_process，让"这次没确认到"
+// 在 run 行与回放里看得见。
+func (c *Client) ackStopWithoutHandle(env protocol.Envelope) {
+	req, ok := c.stopFromEnv(env)
+	if !ok {
+		return
+	}
+	runID := extractRunID(env)
+	c.mu.Lock()
+	rec, seen := c.reaped[runID]
+	c.mu.Unlock()
+	escalation, treeGone, residual, epoch, requestID, source, reason :=
+		escalationNoRecord, false, 1, req.epoch, req.requestID, req.source, req.reason
+	if seen {
+		escalation, treeGone, residual, epoch = rec.escalation, rec.treeGone, rec.residual, rec.epoch
+		if requestID == "" {
+			requestID = rec.requestID
+		}
+		if source == "" {
+			source = rec.source
+		}
+		if reason == "" {
+			reason = rec.reason
+		}
+	}
+	typ, payload := stopAckMessage(req.kind, runID, epoch, requestID, source, reason,
+		escalation, treeGone, residual, "")
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if _, err := c.callWithReconnect(ctx, typ, payload); err != nil {
+		c.log.Printf("daemon: run %s 的补投 %s 回执上报失败: %v", runID, env.Type, err)
+		return
+	}
+	if !seen {
+		c.rememberReaped(runID, &stopRequest{kind: req.kind, requestID: requestID, source: source, reason: reason, epoch: epoch},
+			harness.ReapResult{Escalation: escalation, TreeGone: treeGone, ResidualPIDs: residual})
+	}
+}
+
+// stopAckMessage 组一条取消/打断回执的上行消息。
+func stopAckMessage(reqKind, runID string, epoch int64, requestID, source, reason, escalation string,
+	treeGone bool, residual int, sessionRef string) (string, any) {
+	if reqKind == protocol.TypeRunInterrupt {
+		return protocol.TypeRunInterrupted, protocol.RunInterruptedMsg{
+			RunID: runID, LeaseEpoch: epoch, RequestID: requestID, Source: source, Reason: reason,
+			Escalation: escalation, TreeGone: treeGone, ResidualPIDs: residual, SessionRef: sessionRef,
+		}
+	}
+	return protocol.TypeRunCancelled, protocol.RunCancelledMsg{
+		RunID: runID, LeaseEpoch: epoch, RequestID: requestID, Source: source, Reason: reason,
+		Escalation: escalation, TreeGone: treeGone, ResidualPIDs: residual,
+	}
+}
+
+// rememberReaped 留一条近期收口记录（有界：只留最近 128 条），供迟到的重投配平。
+func (c *Client) rememberReaped(runID string, req *stopRequest, res harness.ReapResult) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.reaped == nil {
+		c.reaped = map[string]reapedRecord{}
+	}
+	if len(c.reaped) >= 128 {
+		for id, r := range c.reaped {
+			if time.Since(r.at) > 30*time.Minute {
+				delete(c.reaped, id)
+			}
+		}
+		if len(c.reaped) >= 128 { // 都还新鲜：清掉最旧的一条，保持有界
+			var oldestID string
+			var oldest time.Time
+			for id, r := range c.reaped {
+				if oldestID == "" || r.at.Before(oldest) {
+					oldestID, oldest = id, r.at
+				}
+			}
+			delete(c.reaped, oldestID)
+		}
+	}
+	kind := protocol.TypeRunCancelled
+	if req.kind == protocol.TypeRunInterrupt {
+		kind = protocol.TypeRunInterrupted
+	}
+	c.reaped[runID] = reapedRecord{
+		kind: kind, epoch: req.epoch, requestID: req.requestID,
+		source: req.source, reason: req.reason,
+		escalation: res.Escalation, treeGone: res.TreeGone, residual: res.ResidualPIDs,
+		at: time.Now(),
 	}
 }
 
@@ -381,7 +526,93 @@ type runHandle struct {
 	// MISON-12：隔离启用时声明测试命令同样跑在洗除环境/代理/降权之下。
 	env      []string
 	procAttr *syscall.SysProcAttr
+
+	// MISON-41：取消/打断意图与收口结果。reapOnce 保证进程树只收一次
+	// （打断升级成取消时复用同一次收口的结果）。
+	stopMu   sync.Mutex
+	stop     *stopRequest
+	reapRes  *harness.ReapResult
+	reapCh   chan struct{}
+	reapOnce sync.Once
 }
+
+// stopRequest 是一条已生效的取消/打断意图（下行控制帧或 attach 带回）。
+type stopRequest struct {
+	runID     string
+	kind      string // protocol.TypeRunCancel | protocol.TypeRunInterrupt
+	requestID string
+	source    string
+	reason    string
+	epoch     int64
+}
+
+// setStop 记下控制意图；取消可以覆盖尚未完成的打断（终局意图强于软停）。
+func (rh *runHandle) setStop(req *stopRequest) {
+	rh.stopMu.Lock()
+	defer rh.stopMu.Unlock()
+	if rh.stop == nil || (rh.stop.kind == protocol.TypeRunInterrupt && req.kind == protocol.TypeRunCancel) {
+		rh.stop = req
+	}
+}
+
+// getStop 返回当前控制意图（无则 nil）。返回副本，调用方拿去上报不会与并发修改打架。
+func (rh *runHandle) getStop() *stopRequest {
+	rh.stopMu.Lock()
+	defer rh.stopMu.Unlock()
+	if rh.stop == nil {
+		return nil
+	}
+	cp := *rh.stop
+	return &cp
+}
+
+// runReap 只执行一次进程树收口，结果留给 waitReap 取（MISON-41）。
+func (rh *runHandle) runReap(fn func() harness.ReapResult) {
+	rh.reapOnce.Do(func() {
+		res := fn()
+		rh.stopMu.Lock()
+		rh.reapRes = &res
+		rh.stopMu.Unlock()
+		close(rh.reapCh)
+	})
+}
+
+// waitReap 等收口结果；超时返回 ok=false（调用方按"未确认收干净"如实上报）。
+func (rh *runHandle) waitReap(timeout time.Duration) (harness.ReapResult, bool) {
+	t := time.NewTimer(timeout)
+	defer t.Stop()
+	select {
+	case <-rh.reapCh:
+		rh.stopMu.Lock()
+		defer rh.stopMu.Unlock()
+		if rh.reapRes == nil {
+			return harness.ReapResult{}, false
+		}
+		return *rh.reapRes, true
+	case <-t.C:
+		return harness.ReapResult{}, false
+	}
+}
+
+// reapedRecord 是"已收掉/已结束"的 run 的迟到回执底账（供重投的取消帧配平）。
+type reapedRecord struct {
+	kind       string // protocol.TypeRunCancelled | protocol.TypeRunInterrupted
+	epoch      int64
+	requestID  string
+	source     string
+	reason     string
+	escalation string
+	treeGone   bool
+	residual   int
+	at         time.Time
+}
+
+// daemon 侧自产的 escalation 标签（与 harness 的几档并列）。
+const (
+	escalationNotStarted = "not_started" // harness 还没起起来就收到了取消/打断
+	escalationNoRecord   = "no_record"   // daemon 重启后无该 run 的任何记录（执行体已不在）
+	escalationTimeout    = "timeout"     // 等收口结果超时：按未确认收干净上报
+)
 
 type journalEntry struct {
 	Seq  int64
@@ -391,7 +622,7 @@ type journalEntry struct {
 }
 
 func (c *Client) newRunHandle(offer protocol.ClaimOfferPayload) *runHandle {
-	rh := &runHandle{runID: offer.RunID, in: make(chan protocol.Envelope, 16)}
+	rh := &runHandle{runID: offer.RunID, in: make(chan protocol.Envelope, 16), reapCh: make(chan struct{})}
 	c.mu.Lock()
 	c.runs[offer.RunID] = rh
 	c.mu.Unlock()
@@ -430,6 +661,11 @@ func (c *Client) resumeActiveRuns(ctx context.Context, conn *wsConn) {
 		if err := decodeAckData(ack, &data); err != nil {
 			continue
 		}
+		// 服务端有待生效的取消/打断（掉线期间下的令）：合成一条同义控制帧投给该
+		// run 的处理协程，与下行帧走同一条收口路径（MISON-41）。
+		if data.Control != nil {
+			c.deliverAttachControl(conn, rh, data)
+		}
 		rh.mu.Lock()
 		entries := append([]journalEntry(nil), rh.journal...)
 		rh.mu.Unlock()
@@ -450,6 +686,48 @@ func (c *Client) resumeActiveRuns(ctx context.Context, conn *wsConn) {
 				rh.ackedSeq.Store(e.Seq)
 			}
 		}
+	}
+}
+
+// deliverAttachControl 把 attach 应答里的控制意图转成一条下行同型帧投入 run 队列；
+// 队列满或已收口时不阻塞（服务端下次补投仍接得住）。
+func (c *Client) deliverAttachControl(conn *wsConn, rh *runHandle, data protocol.RunAttachedData) {
+	runID := rh.runID
+	typ := protocol.TypeRunCancel
+	payload := protocol.RunCancelPayload{
+		RunID: runID, RequestID: data.Control.RequestID, Source: data.Control.Source,
+		Reason: data.Control.Reason, LeaseEpoch: data.Control.LeaseEpoch,
+	}
+	if payload.LeaseEpoch == 0 {
+		payload.LeaseEpoch = data.LeaseEpoch
+	}
+	if payload.LeaseEpoch == 0 {
+		payload.LeaseEpoch = rh.epoch.Load()
+	}
+	if data.Control.Type == "interrupt" || data.Control.Type == protocol.TypeRunInterrupt {
+		typ = protocol.TypeRunInterrupt
+		payload := protocol.RunInterruptPayload{
+			RunID: runID, RequestID: data.Control.RequestID, Source: data.Control.Source,
+			Reason: data.Control.Reason, LeaseEpoch: payload.LeaseEpoch,
+		}
+		env, err := protocol.NewEnvelope(typ, "attach-ctrl-"+runID, 0, payload)
+		if err == nil {
+			c.pushToRun(rh, env)
+		}
+		return
+	}
+	env, err := protocol.NewEnvelope(typ, "attach-ctrl-"+runID, 0, payload)
+	if err == nil {
+		c.pushToRun(rh, env)
+	}
+}
+
+// pushToRun 把一条下行帧塞进 run 处理队列（满则丢，服务端会重投）。
+func (c *Client) pushToRun(rh *runHandle, env protocol.Envelope) {
+	select {
+	case rh.in <- env:
+	default:
+		c.log.Printf("daemon: run %s 控制帧入队失败（队列满），等下次补投", rh.runID)
 	}
 }
 
@@ -486,6 +764,9 @@ func (c *Client) runLoop(conn *wsConn, rh *runHandle) {
 	// 2) 等 run.prepare
 	var prep protocol.RunPreparePayload
 	if !c.waitFor(ctx, rh, protocol.TypeRunPrepare, &prep, 30*time.Second) {
+		if c.stopAckBeforeStart(rh) {
+			return
+		}
 		c.log.Printf("daemon: run %s 未收到 run.prepare", rh.runID)
 		return
 	}
@@ -532,6 +813,9 @@ func (c *Client) runLoop(conn *wsConn, rh *runHandle) {
 	// 3) 等 run.start（带提示词）
 	var start protocol.RunStartPayload
 	if !c.waitFor(ctx, rh, protocol.TypeRunStart, &start, 30*time.Second) {
+		if c.stopAckBeforeStart(rh) {
+			return
+		}
 		c.log.Printf("daemon: run %s 未收到 run.start", rh.runID)
 		return
 	}
@@ -556,6 +840,9 @@ func (c *Client) runLoop(conn *wsConn, rh *runHandle) {
 	adapter, harnessLabel, err := c.resolveAdapter(prep.Harness)
 	if err != nil {
 		c.failRun(ctx, rh, "start", "harness_unavailable", err.Error(), false)
+		return
+	}
+	if c.stopAckBeforeStart(rh) {
 		return
 	}
 	c.log.Printf("daemon: run %s 使用 harness %s", rh.runID, harnessLabel)
@@ -623,26 +910,33 @@ func (c *Client) runLoop(conn *wsConn, rh *runHandle) {
 	defer close(renewDone)
 
 	// 事件泵：每条事件编号、入日志、上报等 ack；同时响应 run.cancel / interrupt / lease.lost。
+	// 超限正文不在这里整条丢弃：按 protocol.SplitEventChunks 切成有界若干块，
+	// 每块自占一个 seq，装不下的尾巴标 truncated 并留全文哈希（MISON-41）。
+	// 分块只是传输形态，run 的 log_hash 仍由 harness 在全量输出上算，不受影响。
 	emit := func(kind string, text string, raw json.RawMessage, at time.Time) {
-		seq := rh.seq.Add(1)
 		if raw == nil {
 			raw, _ = json.Marshal(map[string]any{"text": text})
 		}
-		rh.mu.Lock()
-		rh.journal = append(rh.journal, journalEntry{Seq: seq, Kind: kind, Raw: raw, At: at})
-		rh.mu.Unlock()
-		ectx, ecancel := context.WithTimeout(context.Background(), 10*time.Second)
-		_, eerr := c.callWithReconnect(ectx, protocol.TypeRunEvent, protocol.RunEventMsg{
-			RunID: rh.runID, LeaseEpoch: rh.epoch.Load(), Seq: seq, Kind: kind, Payload: raw, At: at,
-		})
-		ecancel()
-		if eerr != nil {
-			c.log.Printf("daemon: run.event seq=%d 上报失败: %v", seq, eerr)
+		if chunks := protocol.SplitEventChunks(kind, raw, c.eventLimit()); len(chunks) > 0 {
+			c.log.Printf("daemon: run %s 事件超限已分段：%s", rh.runID, protocol.ChunkSummary(chunks[0].Meta))
+			// 编码失败不"丢一块发其余"：EncodeEventChunks 会把留痕重算成实际送出的前缀
+			// （少送即标 truncated），这里只负责把没送出去这件事喊出来（返修 F8）。
+			payloads, encErr := protocol.EncodeEventChunks(chunks)
+			if encErr != nil {
+				c.log.Printf("daemon: run %s 超限事件有分块未能送出（已按截断留痕上报 %d/%d 块）: %v",
+					rh.runID, len(payloads), len(chunks), encErr)
+			}
+			if len(payloads) == 0 {
+				c.log.Printf("daemon: run %s 超限事件（%d 字节，full=%s）整条无法编码，已丢弃并在此留痕",
+					rh.runID, len(raw), protocol.ChunkSHAOf(raw))
+				return
+			}
+			for _, payload := range payloads {
+				c.emitEvent(ctx, rh, kind, payload, at)
+			}
 			return
 		}
-		if seq > rh.ackedSeq.Load() {
-			rh.ackedSeq.Store(seq)
-		}
+		c.emitEvent(ctx, rh, kind, raw, at)
 	}
 
 	stopWatch := make(chan struct{})
@@ -654,7 +948,16 @@ func (c *Client) runLoop(conn *wsConn, rh *runHandle) {
 			case env := <-rh.in:
 				switch env.Type {
 				case protocol.TypeRunCancel, protocol.TypeRunInterrupt:
-					_ = sess.Interrupt(context.Background())
+					req, ok := c.stopFromEnv(env)
+					if !ok {
+						continue
+					}
+					rh.setStop(req)
+					// 分级收进程树（SIGINT→SIGTERM→SIGKILL），结果留给主循环回执；
+					// 同一个 run 只收一次（打断升级成取消时复用首轮结果）。
+					rh.runReap(func() harness.ReapResult {
+						return c.reapSession(sess, rh.getStop())
+					})
 					cancel()
 				case protocol.TypeLeaseLost:
 					_ = sess.Stop(context.Background())
@@ -691,6 +994,12 @@ func (c *Client) runLoop(conn *wsConn, rh *runHandle) {
 	}
 drained:
 	close(stopWatch)
+	// 收口瞬间到达的取消/打断不能丢（否则服务端会停在 cancelling 等租约过期兜底）：
+	// 扫一遍队列，意图若在此刻才被记下就当场收口。
+	c.drainStopFrames(rh)
+	if req := rh.getStop(); req != nil {
+		rh.runReap(func() harness.ReapResult { return c.reapSession(sess, rh.getStop()) })
+	}
 
 	// 5) usage（先报，再报结论；同流序号，重放去重）
 	if result.Usage.ModelIn > 0 || result.Usage.ModelOut > 0 || result.Usage.CacheRead > 0 {
@@ -707,7 +1016,19 @@ drained:
 		}
 	}
 
-	// 6) 结论：失败分类 → run.failed；成功 → 采证据 → run.done
+	// 6) 结论优先级：取消/打断意图 > 运行结果（先到者为准的另一半——意图已下达时
+	//    不再把它当成功或失败上报，服务端按 cancelling/interrupted 收口，MISON-41）。
+	if req := rh.getStop(); req != nil {
+		res, ok := rh.waitReap(c.cfg.StopGrace*4 + 2*time.Second)
+		if !ok {
+			res = harness.ReapResult{Escalation: escalationTimeout, TreeGone: false, ResidualPIDs: 1}
+			c.log.Printf("daemon: run %s 收进程结果超时（按未确认收干净上报）", rh.runID)
+		}
+		c.reportStop(rh, req, res, result.SessionRef)
+		return
+	}
+
+	// 7) 结论：失败分类 → run.failed；成功 → 采证据 → run.done
 	if runErr != nil {
 		f := asFailure(runErr)
 		c.failRun(ctx, rh, f.Stage, f.Reason, f.Message, f.Retryable)
@@ -733,6 +1054,8 @@ drained:
 const welcomeRenewEvery = 20 // 默认续租间隔（秒）；服务端 welcome 会覆盖
 
 // waitFor 等 rh.in 上指定类型的下行消息并解到 dst。
+// 途中遇到 run.cancel / run.interrupt 时记下意图并立刻返回 false：harness 还没起来，
+// 没有进程可收，调用方据 rh.getStop() 回执 not_started（MISON-41）。
 func (c *Client) waitFor(ctx context.Context, rh *runHandle, typ string, dst any, timeout time.Duration) bool {
 	t := time.NewTimer(timeout)
 	defer t.Stop()
@@ -743,12 +1066,79 @@ func (c *Client) waitFor(ctx context.Context, rh *runHandle, typ string, dst any
 		case <-t.C:
 			return false
 		case env := <-rh.in:
+			if req, ok := c.stopFromEnv(env); ok {
+				rh.setStop(req)
+				return false
+			}
 			if env.Type != typ {
 				continue
 			}
 			return json.Unmarshal(env.Payload, dst) == nil
 		}
 	}
+}
+
+// stopAckBeforeStart 处理"harness 还没起起来就收到取消/打断"：没有进程要收，
+// 直接回执，让服务端的意图能收口而不是等租约过期（MISON-41）。
+func (c *Client) stopAckBeforeStart(rh *runHandle) bool {
+	req := rh.getStop()
+	if req == nil {
+		return false
+	}
+	c.reportStop(rh, req, harness.ReapResult{Escalation: escalationNotStarted, TreeGone: true}, "")
+	return true
+}
+
+// reportStop 把一次进程树收口的结果上报（run.cancelled / run.interrupted），
+// 并留一条收口记录供迟到的重投配平。ack 不占转录 seq：它不是转录事件，
+// 幂等由服务端状态机保证。
+func (c *Client) reportStop(rh *runHandle, req *stopRequest, res harness.ReapResult, sessionRef string) {
+	escalation := res.Escalation
+	if escalation == "" {
+		escalation = escalationTimeout
+	}
+	epoch := rh.epoch.Load()
+	if epoch == 0 {
+		epoch = req.epoch
+	}
+	full := &stopRequest{
+		runID: rh.runID, kind: req.kind, requestID: req.requestID,
+		source: req.source, reason: req.reason, epoch: epoch,
+	}
+	typ, payload := stopAckMessage(req.kind, rh.runID, epoch, req.requestID, req.source, req.reason,
+		escalation, res.TreeGone, res.ResidualPIDs, sessionRef)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	if _, err := c.callWithReconnect(ctx, typ, payload); err != nil {
+		c.log.Printf("daemon: run %s 的 %s 回执上报失败: %v", rh.runID, typ, err)
+		return
+	}
+	c.log.Printf("daemon: run %s 已按 %s 收口（来源 %s，escalation=%s，tree_gone=%v，residual=%d）",
+		rh.runID, typ, sourceLabel(req.source), escalation, res.TreeGone, res.ResidualPIDs)
+	c.rememberReaped(rh.runID, full, res)
+	// MISON-40 的接缝（评审 N1）：收口回执不一律当"终态即收"。只有"取消 + 进程树确认
+	// 收干净"才置 terminal（runLoop 退出即 releaseWorkcopy）；tree_gone=false 的场次
+	// （no_record / timeout / SIGKILL 后仍有残留）那组进程很可能还在写这份工作副本，
+	// 删目录、摘 worktree 注册、删 superade/run/<runID> 分支等于把活体现场抹掉，按
+	// 非终态保留、交给 GC 保留窗口。打断落非终态 interrupted：持有者可能带同代次
+	// epoch 续跑，孤儿重派也会 reuse 同一 run 的副本（prepareWorkdir 按清单复用），
+	// 所以打断回执一律保留现场。
+	if stopReclaimsWorkcopy(req.kind, res.TreeGone) {
+		rh.terminal.Store(true)
+	}
+}
+
+// stopReclaimsWorkcopy 判定一次取消/打断收口回执后能否按"终态即收"回收工作副本
+// （评审 N1）：取消且进程树确认收干净才收；tree_gone=false 与打断（非终态挂起）都保留。
+func stopReclaimsWorkcopy(reqKind string, treeGone bool) bool {
+	return treeGone && reqKind != protocol.TypeRunInterrupt
+}
+
+func sourceLabel(s string) string {
+	if s == "" {
+		return "unknown"
+	}
+	return s
 }
 
 // callWithReconnect 在连接断开时等重连再重试一次（续传路径）。
@@ -767,6 +1157,69 @@ func (c *Client) callWithReconnect(ctx context.Context, typ string, payload any)
 		return protocol.Envelope{}, err
 	}
 	return conn.call(ctx, typ, payload)
+}
+
+// drainStopFrames 非阻塞地把队列里已到达的取消/打断帧记到句柄上。
+func (c *Client) drainStopFrames(rh *runHandle) {
+	for {
+		select {
+		case env := <-rh.in:
+			if req, ok := c.stopFromEnv(env); ok {
+				rh.setStop(req)
+			}
+		default:
+			return
+		}
+	}
+}
+
+// emitEvent 上报一条转录事件（占一个 run 流 seq，入 journal 供断线重放）。
+func (c *Client) emitEvent(ctx context.Context, rh *runHandle, kind string, raw json.RawMessage, at time.Time) {
+	seq := rh.seq.Add(1)
+	rh.mu.Lock()
+	rh.journal = append(rh.journal, journalEntry{Seq: seq, Kind: kind, Raw: raw, At: at})
+	rh.mu.Unlock()
+	ectx, ecancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer ecancel()
+	_, eerr := c.callWithReconnect(ectx, protocol.TypeRunEvent, protocol.RunEventMsg{
+		RunID: rh.runID, LeaseEpoch: rh.epoch.Load(), Seq: seq, Kind: kind, Payload: raw, At: at,
+	})
+	if eerr != nil {
+		c.log.Printf("daemon: run.event seq=%d 上报失败: %v", seq, eerr)
+		return
+	}
+	if seq > rh.ackedSeq.Load() {
+		rh.ackedSeq.Store(seq)
+	}
+}
+
+// eventLimit 取单事件正文上限（welcome 协商值优先，缺省用协议常量，MISON-41）。
+func (c *Client) eventLimit() int {
+	if v := c.maxEventPayload.Load(); v > 0 {
+		return int(v)
+	}
+	return protocol.MaxEventPayloadBytes
+}
+
+// reapSession 按会话能力收进程树：支持 Reaper 的适配器走分级收口并回报结果，
+// 不支持的退回 Interrupt（只发 SIGINT）+ Stop（TERM/KILL 兜底），并如实标注
+// escalation=stop_fallback（不谎报"按进程组收干净"）。
+func (c *Client) reapSession(sess harness.Session, req *stopRequest) harness.ReapResult {
+	grace := c.cfg.StopGrace
+	if grace <= 0 {
+		grace = 2 * time.Second
+	}
+	kind := "cancelled"
+	if req != nil && req.kind == protocol.TypeRunInterrupt {
+		kind = "interrupted"
+	}
+	if r, ok := sess.(harness.Reaper); ok {
+		return r.Reap(context.Background(), harness.ReapRequest{Grace: grace, StopKind: kind})
+	}
+	_ = sess.Interrupt(context.Background())
+	time.Sleep(grace)
+	_ = sess.Stop(context.Background())
+	return harness.ReapResult{Escalation: "stop_fallback", TreeGone: false, ResidualPIDs: 1}
 }
 
 func (c *Client) failRun(ctx context.Context, rh *runHandle, stage, reason, msg string, retryable bool) {

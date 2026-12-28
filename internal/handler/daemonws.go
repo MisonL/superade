@@ -87,6 +87,22 @@ func (h *DaemonHub) SupportsInFlightSteer(runtimeID string) bool {
 	return false
 }
 
+// SendCancel 实现 service.RunControlRouter：把 run.cancel 排进该 runtime 连接的发送队列。
+func (h *DaemonHub) SendCancel(runtimeID string, cmd service.RunControlCommand) error {
+	return h.Send(runtimeID, protocol.TypeRunCancel, protocol.RunCancelPayload{
+		RunID: cmd.RunID, RequestID: cmd.RequestID, Source: cmd.Source,
+		Reason: cmd.Reason, LeaseEpoch: cmd.Epoch,
+	})
+}
+
+// SendInterrupt 实现 service.RunControlRouter：下发 run.interrupt（软停，非终态）。
+func (h *DaemonHub) SendInterrupt(runtimeID string, cmd service.RunControlCommand) error {
+	return h.Send(runtimeID, protocol.TypeRunInterrupt, protocol.RunInterruptPayload{
+		RunID: cmd.RunID, RequestID: cmd.RequestID, Source: cmd.Source,
+		Reason: cmd.Reason, LeaseEpoch: cmd.Epoch,
+	})
+}
+
 // QueueSteer 实现 service.SteerRouter：把运行中注入排进该连接的发送队列。
 func (h *DaemonHub) QueueSteer(runtimeID string, cmd service.SteerCommand) error {
 	return h.Send(runtimeID, protocol.TypeRunSteer, protocol.RunSteerPayload{
@@ -273,11 +289,14 @@ func (h *Handler) serveDaemon(ctx context.Context, ws *websocket.Conn, p *identi
 	if err := c.push(protocol.TypeWelcome, protocol.WelcomePayload{
 		ProtocolVersion: protocol.Version, RuntimeID: view.Runtime.ID,
 		LeaseTTLSeconds: int64(view.LeaseTTL.Seconds()), RenewEverySeconds: int64(view.RenewAt.Seconds()),
-		MaxPayloadBytes: protocol.MaxPayloadBytes,
+		MaxPayloadBytes:      protocol.MaxPayloadBytes,
+		MaxEventPayloadBytes: protocol.MaxEventPayloadBytes,
 	}); err != nil {
 		return
 	}
 	_ = ws.SetReadDeadline(time.Time{})
+	// MISON-41：掉线期间下达的取消/打断在这里补投（同一 request_id，ack 能配对）。
+	h.redeliverRunControls(ctx, c)
 
 	offerCtx, cancelOffer := context.WithCancel(ctx)
 	defer cancelOffer()
@@ -501,6 +520,40 @@ func (h *Handler) dispatchDaemonMsg(ctx context.Context, c *daemonConn, env prot
 		}
 		h.ack(c, env.ID, map[string]any{"state": run.State})
 
+	case protocol.TypeRunCancelled:
+		p, err := protocol.DecodePayload[protocol.RunCancelledMsg](env)
+		if err != nil {
+			h.ackErr(c, env, "bad_payload", err.Error(), nil)
+			return
+		}
+		run, err := h.domain.DaemonRunCancelled(ctx, c.sub, service.RunCancelledInput{
+			RunID: p.RunID, Epoch: p.LeaseEpoch, RequestID: p.RequestID,
+			Source: p.Source, Reason: p.Reason, Escalation: p.Escalation,
+			TreeGone: p.TreeGone, ResidualPIDs: p.ResidualPIDs,
+		})
+		if err != nil {
+			h.dataPlaneErr(ctx, c, env, err)
+			return
+		}
+		h.ack(c, env.ID, map[string]any{"state": run.State, "tree_gone": p.TreeGone})
+
+	case protocol.TypeRunInterrupted:
+		p, err := protocol.DecodePayload[protocol.RunInterruptedMsg](env)
+		if err != nil {
+			h.ackErr(c, env, "bad_payload", err.Error(), nil)
+			return
+		}
+		run, err := h.domain.DaemonRunInterrupted(ctx, c.sub, service.RunInterruptedInput{
+			RunID: p.RunID, Epoch: p.LeaseEpoch, RequestID: p.RequestID,
+			Source: p.Source, Reason: p.Reason, Escalation: p.Escalation,
+			TreeGone: p.TreeGone, ResidualPIDs: p.ResidualPIDs, SessionRef: p.SessionRef,
+		})
+		if err != nil {
+			h.dataPlaneErr(ctx, c, env, err)
+			return
+		}
+		h.ack(c, env.ID, map[string]any{"state": run.State})
+
 	case protocol.TypeRunAttach:
 		p, err := protocol.DecodePayload[protocol.RunAttachMsg](env)
 		if err != nil {
@@ -512,9 +565,24 @@ func (h *Handler) dispatchDaemonMsg(ctx context.Context, c *daemonConn, env prot
 			h.dataPlaneErr(ctx, c, env, err)
 			return
 		}
-		h.ack(c, env.ID, protocol.RunAttachedData{
-			RunState: res.RunState, StoredMaxSeq: res.StoredMaxSeq, LeaseExpiresAt: res.LeaseExpiresAt,
-		})
+		attached := protocol.RunAttachedData{
+			RunState: res.RunState, StoredMaxSeq: res.StoredMaxSeq,
+			LeaseExpiresAt: res.LeaseExpiresAt, LeaseEpoch: res.LeaseEpoch,
+		}
+		// 待生效的控制意图随 attach 应答带回（MISON-41 返修 F3：这段映射此前缺失，
+		// 于是 service 侧算好的 Control 永远到不了 daemon，重连的 daemon 只能把这一场
+		// 跑到自然结束）。Kind 缺省按 cancel——terminal 分支的意图就是"把进程收掉"。
+		if res.Control != nil {
+			kind := res.ControlKind
+			if kind == "" {
+				kind = "cancel"
+			}
+			attached.Control = &protocol.PendingControl{
+				Type: kind, RequestID: res.Control.RequestID, Source: res.Control.Source,
+				Reason: res.Control.Reason, LeaseEpoch: res.Control.Epoch,
+			}
+		}
+		h.ack(c, env.ID, attached)
 
 	case protocol.TypeHeartbeat:
 		p, err := protocol.DecodePayload[protocol.HeartbeatMsg](env)
@@ -669,6 +737,38 @@ func (h *Handler) offerLoop(ctx context.Context, c *daemonConn) {
 			}
 		}
 		c.mu.Unlock()
+	}
+}
+
+// redeliverRunControls 在该 runtime 连上后，把它名下仍待执行控制意图的 run 重新下发
+// （MISON-41：掉线期间的取消在重连后可补投）。单条投递失败只记日志，
+// 后续 attach 应答与租约过期兜底仍会接住。
+func (h *Handler) redeliverRunControls(ctx context.Context, c *daemonConn) {
+	if h.domain == nil {
+		return
+	}
+	cmds, err := h.domain.PendingRunControls(ctx, c.sub, c.runtimeID)
+	if err != nil {
+		h.logPrintf("daemonws: 待补投控制帧查询失败 runtime=%s: %v", c.runtimeID, err)
+		return
+	}
+	for _, cmd := range cmds {
+		switch cmd.Kind {
+		case "interrupt":
+			if perr := c.push(protocol.TypeRunInterrupt, protocol.RunInterruptPayload{
+				RunID: cmd.RunID, RequestID: cmd.RequestID, Source: cmd.Source,
+				Reason: cmd.Reason, LeaseEpoch: cmd.Epoch,
+			}); perr != nil {
+				h.logPrintf("daemonws: run.interrupt 补投失败 run=%s: %v", cmd.RunID, perr)
+			}
+		default:
+			if perr := c.push(protocol.TypeRunCancel, protocol.RunCancelPayload{
+				RunID: cmd.RunID, RequestID: cmd.RequestID, Source: cmd.Source,
+				Reason: cmd.Reason, LeaseEpoch: cmd.Epoch,
+			}); perr != nil {
+				h.logPrintf("daemonws: run.cancel 补投失败 run=%s: %v", cmd.RunID, perr)
+			}
+		}
 	}
 }
 

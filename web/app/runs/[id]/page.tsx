@@ -21,6 +21,9 @@ const markerTone: Partial<Record<ReplayMarker, string>> = {
   override: "warn", cost_check: "warn",
   gate_review: "info", gate_downgrade: "warn",
   inquire: "accent", answered: "ok", rework: "bad", pr: "accent",
+  cancel_requested: "warn", cancel_ack: "warn",
+  interrupt: "warn", interrupt_ack: "warn", truncated: "warn",
+  chunk_incomplete: "bad",
 };
 
 const srcLabel: Record<ReplayItem["src"], string> = {
@@ -147,6 +150,11 @@ export default function RunReplayPage() {
       {replay && (
         <section className="card">
           <h2 style={{ fontSize: 17, marginTop: 0 }}>回放时间线（{replay.totals.events} 条转录 · {replay.totals.markers} 个标记）</h2>
+          {replay.output_truncated && (
+            <p className="muted" style={{ fontSize: 13 }}>
+              本轮有超限转录被截断：时间线上带 truncated 标记的节点是分块留痕（保留原文哈希与字节数）。
+            </p>
+          )}
           {replay.truncated && (
             <p className="badge warn">事件超过上限，时间线只含前段；全量走 transcript 分页端点。</p>
           )}

@@ -17,14 +17,17 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/superade/superade/internal/authz"
+	"github.com/superade/superade/internal/daemon/protocol"
 	"github.com/superade/superade/internal/domain"
 	"github.com/superade/superade/internal/ids"
 	"github.com/superade/superade/internal/store/sqlc"
 )
 
-// maxRunEventPayload 是单条转录事件的正文字节上限（SPEC-P1-03 §2：超限走对象存储引用，
-// 这里先拒收并让 daemon 改发引用，不把大输出塞进事件表）。
-const maxRunEventPayload = 256 * 1024
+// maxRunEventPayload 是单条转录事件的正文字节上限（SPEC-P1-03 §2）。超限事件由
+// daemon 按 protocol.SplitEventChunks 分块/截断后上报（MISON-41，不再提"对象存储
+// 引用"——Phase 1 零外部依赖）；这里拒收只是兜底：非法/旧版 daemon 的超限直发
+// 显式 nack，不静默丢。
+const maxRunEventPayload = protocol.MaxEventPayloadBytes
 
 // HarnessCapability 是 daemon 自报的单个 harness 能力。
 type HarnessCapability struct {
@@ -304,10 +307,17 @@ func (s *Service) ReportRunEvent(ctx context.Context, sub authz.Subject, in RunE
 		payload = []byte("{}")
 	}
 	if len(payload) > maxRunEventPayload {
-		return false, errInvalid("payload_too_large", "单条事件超过大小上限，应改发对象存储引用")
+		return false, errInvalid("payload_too_large", "单条事件超过大小上限，应由 daemon 分块/截断后上报（MISON-41）")
 	}
 	if !json.Valid(payload) {
 		return false, errInvalid("payload_invalid", "事件 payload 不是合法 JSON")
+	}
+	// 分块封套的自报头要核（MISON-41）：计数/区间/哈希形态/未截断必须全留。
+	// 未核的自报值直接进证据链等于让 daemon 自己给自己发证明。
+	if meta, ok := protocol.ChunkMetaOf(payload); ok {
+		if cerr := protocol.ValidateChunk(meta, maxRunEventPayload); cerr != nil {
+			return false, errInvalid("chunk_invalid", cerr.Error())
+		}
 	}
 	err = s.wsTx(ctx, wsID, func(tx pgx.Tx, q *sqlc.Queries) error {
 		run, err := q.GetRunForUpdate(ctx, sqlc.GetRunForUpdateParams{WorkspaceID: wsID, ID: in.RunID})
@@ -320,7 +330,7 @@ func (s *Service) ReportRunEvent(ctx context.Context, sub authz.Subject, in RunE
 		if err := requireAgentOwnsRun(sub, run); err != nil {
 			return err
 		}
-		if !domain.Occupied(run.State) {
+		if !domain.WindingDown(run.State) {
 			return errConflict("run_not_occupied", "run 不在占用态，拒绝写入事件").
 				withDetails("run_id", run.ID, "state", run.State)
 		}
@@ -398,7 +408,7 @@ func (s *Service) ReportRunUsage(ctx context.Context, sub authz.Subject, in RunU
 		if err := requireAgentOwnsRun(sub, run); err != nil {
 			return err
 		}
-		if !domain.Occupied(run.State) {
+		if !domain.WindingDown(run.State) {
 			return errConflict("run_not_occupied", "run 不在占用态，拒绝上报用量")
 		}
 		if err := s.fence(ctx, tx, run, &in.Epoch); err != nil {
@@ -452,6 +462,11 @@ type RunAttachResult struct {
 	StoredMaxSeq   int64
 	LeaseEpoch     int64
 	LeaseExpiresAt time.Time
+	// Control 非空表示该 run 有待生效的取消/打断意图（MISON-41）：重连的 daemon
+	// 不必等补投，attach 应答就带回原始意图（与意图事件同一 request_id）。
+	Control *RunControlCommand
+	// ControlKind 是 Control 的类型（cancel | interrupt）。
+	ControlKind string
 }
 
 // AttachRun 校验 epoch 后返回 run 现状与已落库最大 daemon seq（只读）。
@@ -472,7 +487,26 @@ func (s *Service) AttachRun(ctx context.Context, sub authz.Subject, in RunAttach
 		if err := requireAgentOwnsRun(sub, run); err != nil {
 			return err
 		}
-		if !domain.Occupied(run.State) {
+		// 已收口的 run（服务端把它落定终态，daemon 却可能还以为在跑）：attach 不报错，
+		// 回一条取消指令把本地进程收掉——否则"取消已被租约过期兜底完成"的 run 会在
+		// daemon 上继续跑到自然结束（MISON-41）。
+		if domain.Terminal(run.State) || run.State == domain.RunReview || run.State == domain.RunFailed {
+			lease, _ := q.GetLease(ctx, run.ID)
+			maxSeq, merr := q.MaxDaemonRunEventSeq(ctx, run.ID)
+			if merr != nil {
+				return newError(httpStatusInternal, "max_daemon_seq", merr.Error())
+			}
+			cmd := RunControlCommand{
+				RunID: run.ID, Source: "system", Reason: "run_already_" + run.State, Epoch: lease.Epoch,
+			}
+			out = RunAttachResult{
+				RunState: run.State, StoredMaxSeq: maxSeq,
+				LeaseEpoch: lease.Epoch, LeaseExpiresAt: lease.ExpiresAt,
+				Control: &cmd, ControlKind: stopKindCancel,
+			}
+			return nil
+		}
+		if !domain.WindingDown(run.State) {
 			return errConflict("run_not_occupied", "run 不在占用态，无需 attach").
 				withDetails("state", run.State)
 		}
@@ -490,6 +524,11 @@ func (s *Service) AttachRun(ctx context.Context, sub authz.Subject, in RunAttach
 		out = RunAttachResult{
 			RunState: run.State, StoredMaxSeq: maxSeq,
 			LeaseEpoch: lease.Epoch, LeaseExpiresAt: lease.ExpiresAt,
+		}
+		// 取消中 / 已中断的 run：把待生效的控制意图随 attach 应答带回（MISON-41）。
+		if cmd, ok := s.controlForRun(ctx, run); ok {
+			out.Control = &cmd
+			out.ControlKind = stopControlType(run.State)
 		}
 		return nil
 	})
@@ -521,10 +560,18 @@ func (s *Service) RunDone(ctx context.Context, sub authz.Subject, in RunDoneInpu
 	}
 	// 断线重放/重连重发 run.done：run 已结束则幂等成功，不报错也不重复迁移。
 	// 终态成本核验由 TransitionRun 出口单点触发（见 run.go），重放路径不再补核。
-	if cur.State == domain.RunReview || cur.State == domain.RunMerged {
+	// cancelling/cancelled（取消先到）同样吸收：先到者为准，不产生第二个终态，
+	// 取消回执（run.cancelled）负责把它收成 cancelled（MISON-41）。
+	switch cur.State {
+	case domain.RunReview, domain.RunMerged, domain.RunCancelling, domain.RunCancelled:
 		return cur, nil
 	}
 	ev := in.Evidence
+	// 返修 F8：本场若有超限转录，收尾时核分块是否齐、正文与自报哈希是否一致，
+	// 缺口落成 chunk_incomplete 留痕（不阻断收尾，但必须查得到）。
+	if cerr := s.checkRunChunkIntegrity(ctx, wsID, in.RunID); cerr != nil {
+		s.logf("service: run %s 分块完整性核验未能执行: %v", in.RunID, cerr)
+	}
 	// MISON-37（联合验收发现的缺陷）：WS 的 run.done 是证据投递，不是核验来源自称。
 	// 原来缺省盖 VerifiedByDaemon 会让 ci_mode=ci 的 daemon done 永远撞上
 	// verifier 的 daemon_self_attested 拒绝（生产链路进不了 Review）。缺省留空即
@@ -563,12 +610,148 @@ func (s *Service) DaemonRunFailed(ctx context.Context, sub authz.Subject, in Run
 	if !domain.Occupied(cur.State) {
 		return cur, nil // 终态重放：幂等
 	}
+	if cur.State == domain.RunCancelling {
+		// 取消中：failed 没有从 cancelling 出发的边，回执由 run.cancelled 收口
+		// （cancel 先到者为准）；这里吸收而不是 nack，免得 daemon 把正常竞态当失败。
+		return cur, nil
+	}
 	// 终态成本核验由 TransitionRun 出口单点触发（见 run.go）；failed 也是本轮收尾，
 	// retryable 重试成功后终态核验会按新用量指纹重锚。
 	return s.TransitionRun(ctx, sub, in.RunID, TransitionInput{
 		To: domain.RunFailed, Reason: in.Reason, LeaseEpoch: &in.Epoch,
 		RuntimeID: derefStr(cur.RuntimeID), Retryable: in.Retryable,
 	})
+}
+
+// runEventChunkIncomplete 是分块留痕核验发现缺口时落的 server 事件 kind（返修 F8）。
+const runEventChunkIncomplete = "chunk_incomplete"
+
+// chunkIntegrityFinding 是一条缺口留痕：写清哪一场分块、缺哪几块、送到的正文与
+// 自报是否一致，让"这里被截了"不只依赖 daemon 自报，服务端也能自己算一遍。
+type chunkIntegrityFinding struct {
+	EventKind        string `json:"event_kind"`
+	FullSHA256       string `json:"full_sha256"`
+	Count            int    `json:"count"`
+	Received         int    `json:"received"`
+	MissingIndexes   []int  `json:"missing_indexes,omitempty"`
+	DuplicateIndexes []int  `json:"duplicate_indexes,omitempty"`
+	KeptBytes        int    `json:"kept_bytes"`
+	ActualKeptBytes  int    `json:"actual_kept_bytes"`
+	KeptSHA256       string `json:"kept_sha256"`
+	ActualKeptSHA256 string `json:"actual_kept_sha256"`
+	Reason           string `json:"reason"`
+}
+
+// checkRunChunkIntegrity 在 run 收尾时核验超限事件的分块：count 块是否齐、同一场的
+// 自报头是否互相一致、实际送到的正文拼起来是否等于声明的 kept_sha256。
+//
+// 逐块受理时只跑 ValidateChunk（形态合法），这挡不住"少送一块"或"自报的 kept_sha256
+// 与送到的内容不符"（MISON-41 返修 F8）。发现缺口只落留痕与日志、不改迁移结果——
+// run 该进 review 还进 review，但转录缺了哪一段必须查得到。
+func (s *Service) checkRunChunkIntegrity(ctx context.Context, wsID, runID string) error {
+	rows, err := s.q().ListRunEventChunkRows(ctx, runID)
+	if err != nil {
+		return newError(httpStatusInternal, "list_chunk_rows", err.Error())
+	}
+	if len(rows) == 0 {
+		return nil
+	}
+	type chunkGroup struct {
+		src      string
+		kind     string
+		meta     protocol.ChunkMeta
+		seen     map[int]int
+		text     []byte
+		headDiff bool
+		lastSeq  int64
+		full     bool
+	}
+	// 按 (src, seq) 连续性切组（返修 N3）：一条超限事件的块是同一事件泵连号送出的，
+	// 所以"同流 + 连号 + 同一场（kind/full_sha256）+ 还没数齐"才算同一场分块。只按
+	// kind+full_sha256 分组会把同一 run 里两次内容完全相同的超限输出并成一组，
+	// 于是每块都"重复"——台账其实是完整的，却被报 duplicate_indexes 误报。
+	var groups []*chunkGroup
+	var cur *chunkGroup
+	for _, row := range rows {
+		meta, ok := protocol.ChunkMetaOf(row.Payload)
+		if !ok {
+			continue
+		}
+		kind := meta.Kind
+		if kind == "" {
+			kind = row.Kind
+		}
+		if cur == nil || cur.full || cur.src != row.Src || cur.kind != kind ||
+			cur.meta.FullSHA256 != meta.FullSHA256 || row.Seq != cur.lastSeq+1 {
+			cur = &chunkGroup{src: row.Src, kind: kind, meta: meta, seen: map[int]int{}}
+			groups = append(groups, cur)
+		}
+		g := cur
+		g.lastSeq = row.Seq
+		if g.meta.Count != meta.Count || g.meta.KeptBytes != meta.KeptBytes || g.meta.KeptSHA256 != meta.KeptSHA256 {
+			g.headDiff = true
+		}
+		g.seen[meta.Index]++
+		var envelope struct {
+			Text string `json:"text"`
+		}
+		if json.Unmarshal(row.Payload, &envelope) == nil {
+			g.text = append(g.text, envelope.Text...)
+		}
+		if len(g.seen) >= g.meta.Count {
+			g.full = true
+		}
+	}
+	var findings []chunkIntegrityFinding
+	for _, g := range groups {
+		var missing, dup []int
+		for i := 0; i < g.meta.Count; i++ {
+			switch g.seen[i] {
+			case 0:
+				missing = append(missing, i)
+			case 1:
+			default:
+				dup = append(dup, i)
+			}
+		}
+		actual := protocol.ChunkSHAOf(g.text)
+		reason := ""
+		switch {
+		case len(missing) > 0:
+			reason = "missing_indexes"
+		case g.headDiff:
+			reason = "header_mismatch"
+		case len(dup) > 0:
+			reason = "duplicate_indexes"
+		case actual != g.meta.KeptSHA256:
+			reason = "kept_sha256_mismatch"
+		}
+		if reason == "" {
+			continue
+		}
+		findings = append(findings, chunkIntegrityFinding{
+			EventKind: g.kind, FullSHA256: g.meta.FullSHA256, Count: g.meta.Count,
+			Received: len(g.seen), MissingIndexes: missing, DuplicateIndexes: dup,
+			KeptBytes: g.meta.KeptBytes, ActualKeptBytes: len(g.text),
+			KeptSHA256: g.meta.KeptSHA256, ActualKeptSHA256: actual, Reason: reason,
+		})
+	}
+	if len(findings) == 0 {
+		return nil
+	}
+	for _, f := range findings {
+		s.logf("service: run %s 超限分块留痕不完整（%s）count=%d received=%d missing=%v kept=%d actual=%d",
+			runID, f.Reason, f.Count, f.Received, f.MissingIndexes, f.KeptBytes, f.ActualKeptBytes)
+	}
+	err = s.wsTx(ctx, wsID, func(tx pgx.Tx, q *sqlc.Queries) error {
+		for _, f := range findings {
+			if aerr := s.appendServerEventTx(ctx, q, runID, runEventChunkIncomplete, f); aerr != nil {
+				return aerr
+			}
+		}
+		return nil
+	})
+	return err
 }
 
 func optInt8(v int64) *int64 {

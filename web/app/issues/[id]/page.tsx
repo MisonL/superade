@@ -140,7 +140,15 @@ export default function IssueDetailPage() {
                   <span className="spacer" />
                   {r.head_sha && <span className="muted small">head <code>{r.head_sha.slice(0, 10)}</code></span>}
                   {r.evidence_verified_by && <span className="badge ok">证据 {r.evidence_verified_by}</span>}
-                  {(r.state === "working" || r.state === "claimed" || r.state === "preparing") && (
+                  {r.state === "working" && (
+                    <button
+                      className="small"
+                      onClick={async () => { await post(`/runs/${r.id}/interrupt`, { reason: "interrupted from web" }); load(); }}
+                    >
+                      打断
+                    </button>
+                  )}
+                  {(r.state === "working" || r.state === "claimed" || r.state === "preparing" || r.state === "interrupted") && (
                     <button
                       className="small danger"
                       onClick={async () => { await post(`/runs/${r.id}/cancel`, { reason: "cancelled from web" }); load(); }}

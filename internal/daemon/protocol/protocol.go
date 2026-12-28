@@ -22,8 +22,9 @@ import (
 // Version 是协议代次；两端 hello/welcome 时比对，不兼容即断连（fail fast，不静默降级）。
 const Version = "superade.daemon.v1"
 
-// MaxPayloadBytes 是单事件 payload 上限。更大的输出必须先落对象存储、事件里只放引用
-// （SPEC-P1-03 §2"单事件上限，大输出走对象存储引用"；对象存储接入属后续 issue）。
+// MaxPayloadBytes 是单条 WS 封套的上限（两端 SetReadLimit 取它的 2 倍留余量）。
+// 转录事件的实际落库上限是 MaxEventPayloadBytes；超限事件由 daemon 分块/截断后上报
+// （MISON-41，见本文件「大输出」一节），不存在"塞一条超限事件"的合法路径。
 const MaxPayloadBytes = 512 * 1024
 
 // 下行（server -> daemon）消息类型。
@@ -53,7 +54,9 @@ const (
 	TypeRunUsage        = "run.usage"
 	TypeRunDone         = "run.done"
 	TypeRunFailed       = "run.failed"
-	TypePRCreated       = "pr.created" // MISON-11 落地；本 issue 收到按 unknown 语义 nack
+	TypeRunCancelled    = "run.cancelled"   // run.cancel 的 ack：进程树已收，可落终态
+	TypeRunInterrupted  = "run.interrupted" // run.interrupt 的 ack：执行体已停，run 挂起
+	TypePRCreated       = "pr.created"      // MISON-11 落地；本 issue 收到按 unknown 语义 nack
 	TypeOrphanRecovered = "orphan.recovered"
 	TypeHeartbeat       = "heartbeat"
 	TypeRunAttach       = "run.attach"
@@ -118,6 +121,9 @@ type WelcomePayload struct {
 	LeaseTTLSeconds   int64  `json:"lease_ttl_seconds"`
 	RenewEverySeconds int64  `json:"renew_every_seconds"`
 	MaxPayloadBytes   int    `json:"max_payload_bytes"`
+	// MaxEventPayloadBytes 是单条 run.event 落库上限，daemon 据此决定分块粒度
+	// （MISON-41）。旧版服务端不发该字段时，daemon 用本包常量默认值。
+	MaxEventPayloadBytes int `json:"max_event_payload_bytes,omitempty"`
 }
 
 // ------------------------------------------------------------- 认领与准备
@@ -271,6 +277,10 @@ type RunAttachedData struct {
 	RunState       string    `json:"run_state"`
 	StoredMaxSeq   int64     `json:"stored_max_seq"` // 服务端已持久化的最大 daemon seq
 	LeaseExpiresAt time.Time `json:"lease_expires_at"`
+	LeaseEpoch     int64     `json:"lease_epoch,omitempty"`
+	// Control 非空表示服务端对该 run 有待生效的控制意图（cancelling/interrupted），
+	// 语义与对应的下行控制帧一致（MISON-41）。
+	Control *PendingControl `json:"control,omitempty"`
 }
 
 type HeartbeatMsg struct {
@@ -287,13 +297,66 @@ type RunSteerPayload struct {
 	Text      string `json:"text"`
 }
 
+// RunCancelPayload 是运行中取消的下行控制帧（MISON-41）。RequestID 由服务端生成，
+// daemon 在 run.cancelled 里原样回显——同一个取消意图重连补投时复用同一个 id，
+// ack 配对与去重都靠它；Source 是取消来源（user|agent|system），终态要写明。
+// LeaseEpoch 是意图成立时的租约代次，daemon 无本地记录（重启后）也能用它回执。
 type RunCancelPayload struct {
-	RunID  string `json:"run_id"`
-	Reason string `json:"reason,omitempty"`
+	RunID      string `json:"run_id"`
+	RequestID  string `json:"request_id,omitempty"`
+	Source     string `json:"source,omitempty"`
+	Reason     string `json:"reason,omitempty"`
+	LeaseEpoch int64  `json:"lease_epoch,omitempty"`
 }
 
+// RunInterruptPayload 是打断当前执行的软停控制帧：语义同包装链（SIGINT→SIGTERM→
+// SIGKILL），但落非终态 interrupted（保留 run 等后续处置），不写 cancelled。
 type RunInterruptPayload struct {
-	RunID string `json:"run_id"`
+	RunID      string `json:"run_id"`
+	RequestID  string `json:"request_id,omitempty"`
+	Source     string `json:"source,omitempty"`
+	Reason     string `json:"reason,omitempty"`
+	LeaseEpoch int64  `json:"lease_epoch,omitempty"`
+}
+
+// RunCancelledMsg 是 run.cancel 的 ack：进程树收口的结果。Escalation 记录最后生效
+// 的信号（sigint|sigterm|sigkill|already_gone|not_started|no_record），TreeGone 是
+// 有界轮询确认后的结论——没收干净就带 ResidualPIDs 如实上报，服务端落痕不装成功。
+type RunCancelledMsg struct {
+	RunID        string `json:"run_id"`
+	LeaseEpoch   int64  `json:"lease_epoch"`
+	Seq          int64  `json:"seq"`
+	RequestID    string `json:"request_id,omitempty"`
+	Source       string `json:"source,omitempty"`
+	Reason       string `json:"reason,omitempty"`
+	Escalation   string `json:"escalation"`
+	TreeGone     bool   `json:"tree_gone"`
+	ResidualPIDs int    `json:"residual_pids,omitempty"`
+}
+
+// RunInterruptedMsg 是 run.interrupt 的 ack：执行体已停、run 挂起在 interrupted。
+type RunInterruptedMsg struct {
+	RunID        string `json:"run_id"`
+	LeaseEpoch   int64  `json:"lease_epoch"`
+	Seq          int64  `json:"seq"`
+	RequestID    string `json:"request_id,omitempty"`
+	Source       string `json:"source,omitempty"`
+	Reason       string `json:"reason,omitempty"`
+	Escalation   string `json:"escalation"`
+	TreeGone     bool   `json:"tree_gone"`
+	ResidualPIDs int    `json:"residual_pids,omitempty"`
+	// SessionRef 回传 harness 会话引用（挂起后续跑用，能力 sessionReuse）。
+	SessionRef string `json:"session_ref,omitempty"`
+}
+
+// RunAttachedData 的 Control 字段：重连 attach 时若该 run 有待生效的控制意图
+// （cancelling / interrupted），服务端在这里带回原始意图，daemon 不必等补投。
+type PendingControl struct {
+	Type       string `json:"type"` // cancel | interrupt（与 attach 的 run_state 对应）
+	RequestID  string `json:"request_id,omitempty"`
+	Source     string `json:"source,omitempty"`
+	Reason     string `json:"reason,omitempty"`
+	LeaseEpoch int64  `json:"lease_epoch,omitempty"`
 }
 
 type LeaseLostPayload struct {
@@ -344,6 +407,7 @@ var InboundTypes = map[string]bool{
 	TypeHello: true, TypeClaimAccept: true, TypeClaimDeferred: true,
 	TypeRunPrepared: true, TypeLeaseRenew: true, TypeRunEvent: true,
 	TypeRunUsage: true, TypeRunDone: true, TypeRunFailed: true,
+	TypeRunCancelled: true, TypeRunInterrupted: true,
 	TypePRCreated: true, TypeOrphanRecovered: true, TypeHeartbeat: true,
 	TypeRunAttach: true,
 	// 对下行控制消息的 ack/nack（下行投递可靠性的另一端）。

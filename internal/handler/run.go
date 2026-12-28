@@ -198,6 +198,28 @@ func (h *Handler) cancelRun(w http.ResponseWriter, r *http.Request, _ context.Co
 	httpx.WriteJSON(w, http.StatusOK, h.runView(r.Context(), run))
 }
 
+// interruptRun 打断 run 的当前执行（非终态）：落 interrupted 并下发 run.interrupt。
+func (h *Handler) interruptRun(w http.ResponseWriter, r *http.Request, _ context.Context, p *identity.Principal) {
+	sub := p.Subject()
+	reason := ""
+	if r.ContentLength > 0 {
+		var req struct {
+			Reason string `json:"reason"`
+		}
+		if h.decode(w, r, &req) {
+			reason = req.Reason
+		} else {
+			return
+		}
+	}
+	run, err := h.domain.InterruptRun(r.Context(), sub, r.PathValue("id"), reason)
+	if err != nil {
+		h.mapDomainError(r.Context(), w, err)
+		return
+	}
+	httpx.WriteJSON(w, http.StatusOK, h.runView(r.Context(), run))
+}
+
 func (h *Handler) getRun(w http.ResponseWriter, r *http.Request, _ context.Context, p *identity.Principal) {
 	sub := p.Subject()
 	run, err := h.domain.GetRun(r.Context(), sub, r.PathValue("id"))

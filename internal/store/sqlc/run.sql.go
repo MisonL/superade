@@ -530,6 +530,30 @@ func (q *Queries) InsertDaemonRunEvent(ctx context.Context, arg InsertDaemonRunE
 	return i, err
 }
 
+const latestRunEventByKind = `-- name: LatestRunEventByKind :one
+SELECT run_id, seq, kind, payload, created_at, src FROM run_event WHERE run_id = $1 AND kind = $2 ORDER BY seq DESC LIMIT 1
+`
+
+type LatestRunEventByKindParams struct {
+	RunID string `json:"run_id"`
+	Kind  string `json:"kind"`
+}
+
+// 取某类事件的最新一条（重连补投时回读原始控制意图的 request_id / source / reason）。
+func (q *Queries) LatestRunEventByKind(ctx context.Context, arg LatestRunEventByKindParams) (RunEvent, error) {
+	row := q.db.QueryRow(ctx, latestRunEventByKind, arg.RunID, arg.Kind)
+	var i RunEvent
+	err := row.Scan(
+		&i.RunID,
+		&i.Seq,
+		&i.Kind,
+		&i.Payload,
+		&i.CreatedAt,
+		&i.Src,
+	)
+	return i, err
+}
+
 const listOfferableRuns = `-- name: ListOfferableRuns :many
 SELECT r.id, r.workspace_id, r.issue_id, r.agent_id, r.unit_id, r.state, r.attempt, r.head_sha, r.ci_mode, r.evidence_verified_by, r.evidence_head_sha, r.review_requested_at, r.idempotency_key, r.created_at, r.updated_at, r.runtime_id, r.trigger_comment_id, r.max_attempts, r.last_error_code, r.defer_reason, r.next_attempt_at, r.scheduled_at, r.evidence, r.started_at, r.ended_at FROM run r
 JOIN agent a ON a.workspace_id = r.workspace_id AND a.id = r.agent_id
@@ -581,6 +605,48 @@ func (q *Queries) ListOfferableRuns(ctx context.Context, arg ListOfferableRunsPa
 			&i.Evidence,
 			&i.StartedAt,
 			&i.EndedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listRunEventChunkRows = `-- name: ListRunEventChunkRows :many
+SELECT re.src, re.seq, re.kind, re.payload FROM run_event re
+WHERE re.run_id = $1 AND jsonb_typeof(re.payload -> 'chunk') = 'object'
+ORDER BY re.src, re.seq
+`
+
+type ListRunEventChunkRowsRow struct {
+	Src     string `json:"src"`
+	Seq     int64  `json:"seq"`
+	Kind    string `json:"kind"`
+	Payload []byte `json:"payload"`
+}
+
+// 分块留痕完整性核验（MISON-41 返修 F8）：run 收尾时把带 chunk 头的事件读回来，核
+// count 是否齐、送到的正文与自报 kept_sha256 是否一致。只取 jsonb 里确有 chunk 对象
+// 的行，不把整条转录搬进内存。带上 src：核验按 (src, seq) 的连续性切分同一场分块
+// （返修 N3），跨流的同名块不能并成一组。
+func (q *Queries) ListRunEventChunkRows(ctx context.Context, runID string) ([]ListRunEventChunkRowsRow, error) {
+	rows, err := q.db.Query(ctx, listRunEventChunkRows, runID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListRunEventChunkRowsRow{}
+	for rows.Next() {
+		var i ListRunEventChunkRowsRow
+		if err := rows.Scan(
+			&i.Src,
+			&i.Seq,
+			&i.Kind,
+			&i.Payload,
 		); err != nil {
 			return nil, err
 		}
@@ -750,6 +816,64 @@ type ListRunsByIssueParams struct {
 
 func (q *Queries) ListRunsByIssue(ctx context.Context, arg ListRunsByIssueParams) ([]Run, error) {
 	rows, err := q.db.Query(ctx, listRunsByIssue, arg.WorkspaceID, arg.IssueID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []Run{}
+	for rows.Next() {
+		var i Run
+		if err := rows.Scan(
+			&i.ID,
+			&i.WorkspaceID,
+			&i.IssueID,
+			&i.AgentID,
+			&i.UnitID,
+			&i.State,
+			&i.Attempt,
+			&i.HeadSha,
+			&i.CiMode,
+			&i.EvidenceVerifiedBy,
+			&i.EvidenceHeadSha,
+			&i.ReviewRequestedAt,
+			&i.IdempotencyKey,
+			&i.CreatedAt,
+			&i.UpdatedAt,
+			&i.RuntimeID,
+			&i.TriggerCommentID,
+			&i.MaxAttempts,
+			&i.LastErrorCode,
+			&i.DeferReason,
+			&i.NextAttemptAt,
+			&i.ScheduledAt,
+			&i.Evidence,
+			&i.StartedAt,
+			&i.EndedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listRunsWithPendingControl = `-- name: ListRunsWithPendingControl :many
+SELECT id, workspace_id, issue_id, agent_id, unit_id, state, attempt, head_sha, ci_mode, evidence_verified_by, evidence_head_sha, review_requested_at, idempotency_key, created_at, updated_at, runtime_id, trigger_comment_id, max_attempts, last_error_code, defer_reason, next_attempt_at, scheduled_at, evidence, started_at, ended_at FROM run
+WHERE workspace_id = $1 AND agent_id = $2 AND state IN ('cancelling', 'interrupted')
+ORDER BY updated_at
+`
+
+type ListRunsWithPendingControlParams struct {
+	WorkspaceID string `json:"workspace_id"`
+	AgentID     string `json:"agent_id"`
+}
+
+// 重连补投用（MISON-41）：该 agent 名下仍待执行控制意图的 run（取消中 / 已中断）。
+func (q *Queries) ListRunsWithPendingControl(ctx context.Context, arg ListRunsWithPendingControlParams) ([]Run, error) {
+	rows, err := q.db.Query(ctx, listRunsWithPendingControl, arg.WorkspaceID, arg.AgentID)
 	if err != nil {
 		return nil, err
 	}

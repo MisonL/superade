@@ -137,7 +137,9 @@ func (s *Service) RenewLease(ctx context.Context, sub authz.Subject, runID strin
 			}
 			return newError(httpStatusInternal, "get_run", err.Error())
 		}
-		if !domain.Occupied(run.State) {
+		if !domain.WindingDown(run.State) {
+			// 取消中的 run 也要能续租：daemon 收进程树期间租约不能先过期被回收
+			// （MISON-41）。
 			return errConflict("lease_not_needed", "run 不在占用态，无需续租").
 				withDetails("state", run.State)
 		}

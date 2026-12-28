@@ -44,6 +44,9 @@ type Service struct {
 	vcsTokens RepoTokenSource
 	// steer 是 WS 层注入的 steer 路由；nil 时保留 live_note 既有语义。
 	steer SteerRouter
+	// ctrl 是 WS 层注入的取消/打断控制帧路由（MISON-41）；nil 时只落库不投递
+	// （重连补投与租约过期兜底仍在）。
+	ctrl RunControlRouter
 	// secrets 是入站回调密钥的信封存取（MISON-12）；nil 时 verify/inbound 显式报缺装配。
 	secrets SecretBox
 	// webhookBaseURL 是入站回调的对外基址（SUPERADE_WEBHOOK_BASE_URL）；空 = 不自动配 hook。
@@ -75,6 +78,8 @@ type Options struct {
 	VCSTokens RepoTokenSource
 	// Steer 是 WS 层注入的 steer 路由（能力协商 + 在线投递）；nil 时不做能力协商。
 	Steer SteerRouter
+	// RunControl 是 WS 层注入的取消/打断控制帧路由（MISON-41）；nil 时只落库不投递。
+	RunControl RunControlRouter
 	// Secrets 为入站回调提供信封密钥存取（MISON-12）；nil 时回调/verify 报缺装配。
 	Secrets SecretBox
 	// WebhookBaseURL 是回调对外基址；空时 verify 只落库、不自动配托管侧 hook。
@@ -116,6 +121,7 @@ func New(pool *pgxpool.Pool, chain *audit.Appender, opts Options) (*Service, err
 		vcs:            opts.VCS,
 		vcsTokens:      opts.VCSTokens,
 		steer:          opts.Steer,
+		ctrl:           opts.RunControl,
 		secrets:        opts.Secrets,
 		webhookBaseURL: opts.WebhookBaseURL,
 		log:            opts.Log,

@@ -372,6 +372,13 @@ type TransitionInput struct {
 	// GateRejectAuthorized = 第二路评审阻断结论后的服务端自动返修派发
 	// （RecordGateVerdict 内部路径专用，请求体拿不到）。
 	GateRejectAuthorized bool
+	// CancelSource / CancelEscalation / CancelTreeGone 是取消/打断落库时的来源与
+	// 收口结果（MISON-41；只有服务端内部路径填，HTTP 请求体没有这些字段）。
+	// CancelSource 会写进 run.transition 审计载荷；CancelTreeGone 为 false 时
+	// 落 cancelled 会同时写 last_error_code=cancel_residual_process（残留要看得见）。
+	CancelSource     string
+	CancelEscalation string
+	CancelTreeGone   *bool
 }
 
 // TransitionRun 强制服务端状态机：不在 SPEC-P1-03 §3 边集上的迁移一律 409。
@@ -482,10 +489,20 @@ func (s *Service) applyRunTransition(
 	}
 
 	// 2) 占用态的 daemon 进度写必须过租约 fencing。
-	// CollabDriven 表示这是协作事件（如 inquire 让 run 进 blocked）而非 daemon 上报进度：
-	// 它不主张"我还在跑"，因此不要求 epoch，但只允许该 run 自己的 agent 或人类发起。
-	if domain.NeedsLease(from) && sub.ActorType == string(domain.ActorAgent) && !in.CollabDriven {
-		if err := s.fence(ctx, tx, run, in.LeaseEpoch); err != nil {
+	// CollabDriven 表示这是协作/控制面事件（如 inquire 让 run 进 blocked、服务端下达
+	// cancel/interrupt）而非 daemon 上报进度：它不主张"我还在跑"，所以跳过 epoch 围栏，
+	// 也就**不会顺带核归属**——谁有权发起由调用方自己收口（取消/打断的占用态由
+	// runcontrol.go 的 not_your_run 门核"agent 只能动自家名下的 run"，comment/move 路径
+	// 由各自的 issue 写权限检查兜住）。改这里的调用方要先确认这条。
+	if (domain.NeedsLease(from) || from == domain.RunCancelling) &&
+		sub.ActorType == string(domain.ActorAgent) && !in.CollabDriven {
+		if to == domain.RunCancelled {
+			// 取消 ack（cancelling → cancelled）：只比代次不比过期——租约到期后
+			// 进程才被收干净也是有效确认；epoch 不符照样拒（MISON-41）。
+			if err := fenceEpochOnly(ctx, q, run, in.LeaseEpoch); err != nil {
+				return transitionOutcome{}, err
+			}
+		} else if err := s.fence(ctx, tx, run, in.LeaseEpoch); err != nil {
 			return transitionOutcome{}, err
 		}
 	}
@@ -591,6 +608,11 @@ func (s *Service) applyRunTransition(
 	case to == domain.RunMerged || to == domain.RunCancelled:
 		now := s.now().UTC().Truncate(time.Microsecond)
 		params.EndedAt = &now
+		if to == domain.RunCancelled && in.CancelTreeGone != nil && !*in.CancelTreeGone {
+			// 取消执行了、进程树没确认收干净：终态照落，但残留必须落在行里可见
+			// （MISON-41：不静默吞掉没收掉的子进程）。
+			params.LastErrorCode = optStr("cancel_residual_process")
+		}
 	case to == domain.RunDeferred:
 		params.DeferReason = optStr(in.Reason)
 	}
@@ -631,6 +653,13 @@ func (s *Service) applyRunTransition(
 		if err := s.releaseLease(ctx, tx, run.ID, updated); err != nil {
 			return transitionOutcome{}, err
 		}
+	} else if to == domain.RunCancelled {
+		// cancelling → cancelled 的 ack 落终态：cancelling 不在 Occupied 集合里
+		// （上一条分支覆盖不到），但取消执行完必须把租约收掉，不给后来者留有效代次
+		// 可以续用的窗口（MISON-41）。
+		if err := s.releaseLease(ctx, tx, run.ID, updated); err != nil {
+			return transitionOutcome{}, err
+		}
 	}
 	// 6) 工作副本回收（MISON-11）：按目标态把 active unit 标 merged/abandoned/dirty。
 	// blocked 不回收（人答复后续跑复用同一副本）；同事务写 unit.recycle 审计。
@@ -649,15 +678,26 @@ func (s *Service) applyRunTransition(
 	}
 
 	lease, _ := q.GetLease(ctx, run.ID)
+	auditPayload := map[string]any{
+		"from":        from,
+		"to":          to,
+		"attempt":     updated.Attempt,
+		"lease_epoch": lease.Epoch,
+		"verified_by": derefStr(updated.EvidenceVerifiedBy),
+	}
+	// 取消/打断的落库带上来源与收口结果（MISON-41）：脊柱审计要能自证"谁取消的、
+	// 信号收到哪一级、进程树有没有收干净"，不必回读 run_event。
+	if in.CancelSource != "" {
+		auditPayload["cancel_source"] = in.CancelSource
+	}
+	if in.CancelEscalation != "" {
+		auditPayload["cancel_escalation"] = in.CancelEscalation
+	}
+	if in.CancelTreeGone != nil {
+		auditPayload["cancel_tree_gone"] = *in.CancelTreeGone
+	}
 	if _, err := s.appendAudit(ctx, tx, wsID, sub,
-		"run.transition", "run", updated.ID, updated.ID, in.Reason,
-		map[string]any{
-			"from":        from,
-			"to":          to,
-			"attempt":     updated.Attempt,
-			"lease_epoch": lease.Epoch,
-			"verified_by": derefStr(updated.EvidenceVerifiedBy),
-		}); err != nil {
+		"run.transition", "run", updated.ID, updated.ID, in.Reason, auditPayload); err != nil {
 		return transitionOutcome{}, err
 	}
 	// 7) MISON-17：进评审 / 阻塞 / 合并完成三类人要知情的落点，同事务投站内通知
@@ -718,51 +758,10 @@ func (s *Service) markBlocked(ctx context.Context, tx pgx.Tx, q *sqlc.Queries, w
 }
 
 // CancelRun 幂等取消：已在 cancelling/cancelled 时直接返回当前状态，不重复写审计。
+// 占用态落 cancelling 并把 run.cancel 下发给持有它的 daemon（MISON-41）；
+// 未被运行时占用的（queued/deferred/blocked）直接落 cancelled 终态。
 func (s *Service) CancelRun(ctx context.Context, sub authz.Subject, runID, reason string) (sqlc.Run, error) {
-	wsID, err := s.requireScope(sub)
-	if err != nil {
-		return sqlc.Run{}, err
-	}
-	if err := s.authorize(ctx, sub, "update", "run", runID); err != nil {
-		return sqlc.Run{}, err
-	}
-	var out sqlc.Run
-	err = s.wsTx(ctx, wsID, func(tx pgx.Tx, q *sqlc.Queries) error {
-		run, err := q.GetRunForUpdate(ctx, sqlc.GetRunForUpdateParams{WorkspaceID: wsID, ID: runID})
-		if err != nil {
-			if errors.Is(err, pgx.ErrNoRows) {
-				return errNotFound("run", runID)
-			}
-			return newError(httpStatusInternal, "get_run", err.Error())
-		}
-		if err := guardRun(ctx, q, wsID, sub, run); err != nil {
-			return err
-		}
-		switch run.State {
-		case domain.RunCancelled, domain.RunCancelling:
-			out = run // 幂等：取消是意图，不重复落库
-			return nil
-		case domain.RunMerged:
-			return errConflict("already_merged", "已合并的 run 不能取消")
-		}
-		to := cancelTarget(run.State)
-		if to == "" {
-			return illegalTransition(run.State, domain.RunCancelled, "illegal_transition", "该状态不能取消")
-		}
-		if !domain.CanTransition(run.State, to) {
-			return illegalTransition(run.State, to, "illegal_transition", "该状态不能直接取消")
-		}
-		res, err := s.applyRunTransition(ctx, tx, q, wsID, sub, run, TransitionInput{To: to, Reason: reason})
-		if err != nil {
-			return err
-		}
-		if res.rejected != nil { // 取消不该触发证据门：真出现就说明边集变了
-			return res.rejected
-		}
-		out = res.run
-		return nil
-	})
-	return out, err
+	return s.runStop(ctx, sub, runID, stopKindCancel, reason)
 }
 
 // ReviewInput 是评审决策入参（SPEC-P1-03 §1）。

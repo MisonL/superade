@@ -87,7 +87,7 @@ type qwenSession struct {
 type qwenProc struct {
 	cmd      *exec.Cmd
 	stopMu   sync.Mutex
-	stopKind string // "" | interrupted | stopped | idle_timeout
+	stopKind string // "" | interrupted | stopped | idle_timeout | wall_timeout | cancelled
 	done     chan struct{}
 }
 
@@ -142,6 +142,24 @@ func (s *qwenSession) Stop(context.Context) error {
 	p.markStop("stopped")
 	terminateGroup(p.cmd, defaultKillGrace)
 	return nil
+}
+
+// Reap 实现 Reaper（与 claude-code 同一口径，见 MISON-41）。
+func (s *qwenSession) Reap(_ context.Context, in ReapRequest) ReapResult {
+	kind := in.StopKind
+	if kind == "" {
+		kind = "cancelled"
+	}
+	p := WaitReapTarget(func() *qwenProc {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		return s.cur
+	}, in.Grace)
+	if p == nil {
+		return ReapResult{Escalation: EscalationNoProcess, TreeGone: true}
+	}
+	p.markStop(kind)
+	return reapGroup(p.cmd, p.done, in.Grace)
 }
 
 // qwenStreamLine 对应 `qwen -o stream-json` 的逐行事件（0.30.0 实测形态）。
@@ -231,6 +249,13 @@ func (s *qwenSession) execute(ctx context.Context, spec LaunchSpec) (RunResult, 
 		}
 		s.mu.Unlock()
 	}()
+
+	// 取消落在 Run 与 Reap 认领之间的窄缝时（ctx 已取消、没人来收），自己把进程收口
+	// （与 claude-code 同一口径，MISON-41）。
+	if ctx.Err() != nil {
+		p.markStop("cancelled")
+		go reapGroup(cmd, p.done, defaultKillGrace)
+	}
 
 	// stderr 限量收集，只用于失败诊断（不把原文刷进日志/事件流）。
 	var stderrBuf limitedBuffer
@@ -354,6 +379,12 @@ func (s *qwenSession) execute(ctx context.Context, spec LaunchSpec) (RunResult, 
 	if stopKind == "stopped" || stopKind == "interrupted" {
 		return res, &Failure{Stage: "runtime", Reason: stopKind, Retryable: true,
 			Message: "run 被 " + stopKind + " 终止"}
+	}
+	if stopKind == "cancelled" {
+		// 服务端下发的取消是终局意图：不再自动重派（retryable=false），
+		// 由 daemon 以 run.cancelled 回执收口（MISON-41）。
+		return res, &Failure{Stage: "runtime", Reason: "cancelled", Retryable: false,
+			Message: "run 被取消，进程树已收"}
 	}
 	if waitErr != nil || resultErr {
 		reason := "harness_exit_nonzero"

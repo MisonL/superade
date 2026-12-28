@@ -8,6 +8,94 @@
 
 ### Added
 
+- **run 取消/打断的服务端下发 + 大输出有界分段**（MISON-41，M3.1-C / 新增 ADR-020，SPEC-P1-03 §2/§3/§6/§7 与 SPEC-P1-02 §8 同步）：
+  - 服务端主动控制面（`internal/service/runcontrol.go` + 新增 `POST /api/v1/runs/{id}/interrupt`
+    与既有 `/cancel` + `superade run cancel|interrupt --reason`）：取消/打断意图先落库
+    （`run_event` 的 `cancel_requested` / `interrupt_requested` 带 `request_id`、来源、原因），
+    提交后经 daemon WS 下发 `run.cancel` / `run.interrupt` 控制帧（新接口
+    `service.RunControlRouter`，由 `internal/handler` 的 daemon hub 实现，接线同 MISON-37 的 steer）；
+    daemon 以 `run.cancelled` / `run.interrupted` 回执收口。占用态取消走
+    `working/preparing/claimed → cancelling → cancelled`，打断落非终态 `interrupted`
+    （ack **不**释放租约：`interrupted → working` 续跑与 `→ cancelling` 都要持有者带
+    同代次 epoch 走，没人续跑则按 TTL 收成 `orphaned`；ack 带回 `session_ref` 留痕）。
+  - 终态写明"谁取消的、怎么收的、收干净没有"（`internal/service/run.go` 的
+    `TransitionInput.CancelSource/CancelEscalation/CancelTreeGone`）：`cancelled` 那条
+    `run.transition` 审计带 `cancel_source`/`cancel_escalation`/`cancel_tree_gone`，
+    转录流另落 `cancel_acked`；SIGKILL 也没收干净时终态照落但行内写
+    `last_error_code=cancel_residual_process` 并记 `residual_pids`，不静默吞残留进程。
+  - 进程树收口（`internal/harness`）：新契约 `harness.Reaper`（`Reap(ReapRequest) ReapResult`），
+    unix 侧 `proc_unix.go` 按进程组 SIGINT→SIGTERM→SIGKILL 分级、每级宽限期可注入，
+    用有界轮询确认整组消失（不做单点 `kill(pid,0)` 取样——僵尸期它会仍然成功）；每一级要
+    "组长已退出 + 进程组清空"同时成立才收手，组长退了但组内还有成员（非交互 shell 的后台
+    子进程按 POSIX 继承 SIGINT=ignore，SIGINT 带不走）就升级到下一级，不带着残留收兵；
+    claude-code 与 qwen-code 适配器实现 Reap；非 unix（`proc_other.go`）没有进程组语义，
+    只终止直接子进程并标 `escalation=kill`（孙进程残留登记为后续项），不支持 Reap 的适配器
+    退回 Interrupt+Stop 并标 `stop_fallback`——都不谎报"按进程组收干净"。取消中的 run 允许续租
+    （`domain.WindingDown` = 占用态 ∪ cancelling），避免租约抢在 ack 前过期。
+  - 权限围栏（评审返修 F1）：占用态的取消/打断走控制面（`CollabDriven` 不要求 epoch），
+    agent actor 只能对自家名下、取消/打断走控制面的 run（占用态与 `orphaned`）下达
+    （越权 403 `not_your_run`），人类 actor 不受限，`queued/deferred/blocked` 维持
+    "可见即可取消"。
+  - 幂等与竞态：取消与 `run.done` 以先落库者为准（done 先到 → `review`，再取消 409；
+    取消先到 → `cancelling` 吸收迟到的 done，`internal/service/daemonio.go`，不产生第二个终态）；
+    重复取消/打断与 ack 重放幂等返回、不二次落审计；打断 ack 的重放锚点按 `request_id`
+    配对（`interrupted` 非终态，锚点兜重投；换新 `request_id` 才算新一轮确认，评审返修 F7）；
+    结论已定的 run（`review`/`failed`/`orphaned`/`cancelled`…）收到迟到的取消/打断 ack
+    按吸收处理（幂等返回、不再迁移、不写留痕），只有占用态且意图未成立才 409
+    `not_cancelling`/`not_interrupted`（评审返修 F3）。
+  - 掉线补投（`ListRunsWithPendingControl` + `Service.PendingRunControls` +
+    `run.attach` 应答的 `control` 字段）：daemon 断线期间的取消是持久意图，重连后按同一
+    `request_id` 补投直到回执，且只投给租约上记着的 runtime 持有者（非持有者连上不签收，
+    评审返修 F5）；`run.attach` 应答真正带回待生效意图（`data.control`，此前 service 算好
+    的 `Control` 没被 `internal/handler/daemonws.go` 映射出去，重连的 daemon 只能把 run
+    跑到自然结束，评审返修 F3）；本地已没有该 run 句柄时 daemon 照样收口（复用该场收口
+    结论，从没见过就如实记 `escalation=no_record` 且 `tree_gone=false`——daemon 没有启动期
+    孤儿回收、Setpgid 子进程不随它退出，服务端同样留 `cancel_residual_process`，评审返修 F2）。
+  - 大输出有界策略（MISON-10 遗留第 4 条；Phase 1 **不接对象存储**，决策见 ADR-020）：
+    单条 `run.event` 正文上限 256KiB，超限由 daemon 按 rune 边界切成最多 8 块
+    （`internal/daemon/protocol/chunk.go`，每块自占一个 seq 并随块携带
+    `index/count/total_bytes/kept_bytes/full_sha256/kept_sha256/truncated` 封套，
+    JSON 转义膨胀也在块内收敛；封套带形态版本 `{chunked:true,v:1,chunk:{…},text}`，
+    判读同时认 `chunked` 与 `v`，只有 `chunked` 键不算封套），装不下的尾段置
+    `truncated=true` 绝不静默丢；某块编不出来时按可送出的**连续前缀**重算留痕头再送，
+    不丢一块还沿用旧自报值；
+    `full_sha256` 是切块前全文哈希、`kept_sha256` 是实际上报正文的哈希，两者不等即
+    "这里被截了"的可核验证据；服务端受理侧核验封套自报值（`chunk_invalid`，含
+    超块数与 1GiB 总量上限拒绝），不采信 daemon 自证；`run.done` 收尾时服务端
+    （`checkRunChunkIntegrity`）再把该场分块自己拼一遍——缺块（`missing_indexes`）、
+    自报头不一致（`header_mismatch`）、重复块（`duplicate_indexes`）、正文与自报
+    `kept_sha256` 不符（`kept_sha256_mismatch`）都落 `chunk_incomplete` 服务端事件
+    （不阻断收尾，评审返修 F8）。`run.log_hash` 仍由适配器在**全量**输出上计算，
+    分块不改变证据链语义。
+  - 回放与界面（`internal/service/replay.go` + `web`）：新增 `cancel_requested` /
+    `cancel_ack` / `interrupt` / `interrupt_ack` / `truncated` 标记，超限分块节点带
+    字节数与两个哈希；回放结果新增 `output_truncated` 让"本场有输出被截"在 run 页
+    一眼可见，issue 页补「打断」按钮并把「取消」覆盖到 `interrupted`。
+  - 与 MISON-40 工作副本回收的接缝（评审 N1，合并 main 时定口径）：收口回执不一律当
+    "终态即收"——只有「取消 + `tree_gone=true`」才置 `terminal`（runLoop 退出即
+    `releaseWorkcopy`）；`tree_gone=false`（`no_record`/`timeout`/仍有残留）保留现场交 GC
+    保留窗口，打断（非终态挂起）即便 `tree_gone=true` 也保留（`stopReclaimsWorkcopy`）。
+  - 分块核验收口（评审 N3/N5）：`chunk_incomplete` 分组按 `(src, seq)` 连续性切——同一
+    run 里两次内容完全相同的超限输出不再被并成一组误报 `duplicate_indexes`；回放新增
+    `chunk_incomplete` 标记与摘要（缺口 reason、缺/重块序号、自报与实收字节/哈希），并把
+    有缺口的本场置 `output_truncated`（web 补 marker tone）。
+  - 已登记、本期未做的收口项见 ADR-020「边界」：N4 核验一次性把该场正文读进内存且无预算、
+    N6 只在 `run.done` 收尾核验、N7 迟到回执被吸收时不留事件、N9 封套 `v` 与
+    `protocol.Version` 的兼容口径；N8（`queued/deferred/blocked` 跨 agent 取消）登记在 MISON-47。
+  - 已知边界（登记 MISON-51，未在本条修复）：`cancelling` 的自动兜底仍走租约过期回收
+    （`RecoverExpiredLeases`），没有与租约无关的 ack 超时 sweep——"孤儿 run 被人工取消"
+    若那台 daemon 永不再回连，只能靠重连补投或人工 `POST /runs/{id}/transitions` 收口；
+    打断后没人续跑同样按 TTL 收成 `orphaned`（ack 不再释放租约，评审返修 F4），
+    打断后的**自动续跑**（`session_ref` 的服务端消费方）也是后续项。
+  - 测试：`internal/daemon/protocol/chunk_test.go`（分块有界性/封套核验/哈希口径）、
+    `internal/harness/reap_unix_test.go`（真进程树的 SIGINT→SIGTERM→SIGKILL 升级与
+    tree_gone 判定）、`internal/service/mison41_runcontrol_pg_test.go`（下发/回执/竞态/
+    重放幂等/残留留痕/租约保留与续跑/第二轮打断 ack/跨 agent 403/runtime 过滤/迟到 ack
+    吸收/服务端 `chunk_incomplete`，PG17）、`internal/handler/mison41_cancel_pg_test.go`
+    （真 daemon 客户端 + 假 harness 脚本端到端：取消真在跑且忽略 SIGINT 的进程树确实退出
+    并落 cancelled、掉线期间的取消重连后补投收口（`no_record` 不谎报收干净）、超限输出
+    分块截断且 `log_hash` 不变、打断走 SIGINT 软停并可续跑/再取消收口；另用原始 WS 客户端
+    验 attach 应答带回 `control`、非持有者 runtime 不收控制帧、跨 agent 取消/打断 403）。
 - **run 工作副本回收（daemon GC）**（MISON-40，M3.1-B / ADR-010 §1「隔离工作副本，结束回收（并入
   daemon GC）」）：补齐 P1 遗留的"结束回收"缺口，杜绝任务目录与 worktree 注册无限堆积。
   - 归属清单：daemon 建 run 工作副本时在同级写 `.superade-workcopy.json` 旁车清单

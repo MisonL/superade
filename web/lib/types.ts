@@ -116,7 +116,9 @@ export type ReplayMarker =
   | "steer" | "usage" | "claim" | "transition" | "cancel" | "fail" | "blocked"
   | "rework_queued" | "review_requested" | "merged" | "lease_lost" | "fenced_reject"
   | "override" | "cost_check" | "pr" | "review_approve" | "review_reject"
-  | "inquire" | "answered" | "rework" | "gate_review" | "gate_downgrade";
+  | "inquire" | "answered" | "rework" | "gate_review" | "gate_downgrade"
+  | "cancel_requested" | "cancel_ack" | "interrupt" | "interrupt_ack" | "truncated"
+  | "chunk_incomplete";
 
 export interface ReplayUsageSeg {
   model?: string; provider_id?: string;
@@ -124,6 +126,12 @@ export interface ReplayUsageSeg {
   cost_microusd: number; unknown_cost?: boolean;
 }
 export interface ReplayToolInfo { name?: string; is_error?: boolean }
+export interface ReplayChunkInfo {
+  index: number; count: number;
+  total_bytes: number; kept_bytes: number;
+  full_sha256: string; kept_sha256: string;
+  truncated: boolean;
+}
 export interface ReplayItem {
   at: string;
   src: "daemon" | "server" | "audit" | "review" | "context";
@@ -131,6 +139,7 @@ export interface ReplayItem {
   text?: string; payload?: unknown; reason_code?: string;
   usage?: ReplayUsageSeg; tool?: ReplayToolInfo;
   cumulative_cost_microusd?: number;
+  chunk?: ReplayChunkInfo; truncated?: boolean;
 }
 export interface ReplayAttempt {
   attempt: number; claimed_at?: string; ended_at?: string; events: number;
@@ -146,6 +155,7 @@ export interface ReplayResult {
   timeline: ReplayItem[]; attempts: ReplayAttempt[];
   failure?: ReplayFailure;
   truncated: boolean;
+  output_truncated?: boolean;
   context_revision: number; context_available: boolean;
   totals: {
     events: number; markers: number; in_tok: number; out_tok: number;

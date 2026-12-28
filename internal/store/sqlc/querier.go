@@ -249,6 +249,8 @@ type Querier interface {
 	InsertGateDelivery(ctx context.Context, arg InsertGateDeliveryParams) error
 	InsertPendingClaim(ctx context.Context, arg InsertPendingClaimParams) (PendingClaim, error)
 	IssueRequestReview(ctx context.Context, arg IssueRequestReviewParams) (Issue, error)
+	// 取某类事件的最新一条（重连补投时回读原始控制意图的 request_id / source / reason）。
+	LatestRunEventByKind(ctx context.Context, arg LatestRunEventByKindParams) (RunEvent, error)
 	// 出站长连接监督器轮询用：只取已验证（active）的配置行。
 	ListActiveIntegrationsByProvider(ctx context.Context, provider string) ([]Integration, error)
 	// mention-candidates（SPEC-P1-03 §5）：当前空间可见 agent 的候选集，模糊过滤在 service 层做。
@@ -344,6 +346,11 @@ type Querier interface {
 	// 事件脊柱里挂在该 run 上的节点（迁移/阻塞/租约回收/围栏拒绝/人工旁路等），
 	// 供回放打标记。seq 升序即链序；(workspace_id, run_id, seq) 部分索引（0011）覆盖。
 	ListRunAuditEvents(ctx context.Context, arg ListRunAuditEventsParams) ([]Event, error)
+	// 分块留痕完整性核验（MISON-41 返修 F8）：run 收尾时把带 chunk 头的事件读回来，核
+	// count 是否齐、送到的正文与自报 kept_sha256 是否一致。只取 jsonb 里确有 chunk 对象
+	// 的行，不把整条转录搬进内存。带上 src：核验按 (src, seq) 的连续性切分同一场分块
+	// （返修 N3），跨流的同名块不能并成一组。
+	ListRunEventChunkRows(ctx context.Context, runID string) ([]ListRunEventChunkRowsRow, error)
 	// 带 workspace 过滤：run_event 本身不带 workspace_id，靠 join run 守住租户边界。
 	// daemon 与 server 各有一条 seq 链（见 0004），转录按落库时间合并。
 	ListRunEvents(ctx context.Context, arg ListRunEventsParams) ([]RunEvent, error)
@@ -359,6 +366,8 @@ type Querier interface {
 	ListRuns(ctx context.Context, arg ListRunsParams) ([]Run, error)
 	ListRunsByIssue(ctx context.Context, arg ListRunsByIssueParams) ([]Run, error)
 	ListRunsByIssueForUpdate(ctx context.Context, arg ListRunsByIssueForUpdateParams) ([]Run, error)
+	// 重连补投用（MISON-41）：该 agent 名下仍待执行控制意图的 run（取消中 / 已中断）。
+	ListRunsWithPendingControl(ctx context.Context, arg ListRunsWithPendingControlParams) ([]Run, error)
 	ListRuntimes(ctx context.Context, workspaceID string) ([]ListRuntimesRow, error)
 	ListSkills(ctx context.Context, workspaceID string) ([]ListSkillsRow, error)
 	ListTriggerOutcomesByComment(ctx context.Context, arg ListTriggerOutcomesByCommentParams) ([]TriggerOutcome, error)

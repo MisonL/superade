@@ -67,6 +67,8 @@ func (h *Handler) RegisterDomain(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/v1/runs/{id}/lease/renew", guard(authz.VerbWrite, "run", h.renewLease))
 	mux.HandleFunc("POST /api/v1/runs/{id}/review", guard(authz.VerbReview, "run", h.reviewRun))
 	mux.HandleFunc("POST /api/v1/runs/{id}/cancel", guard(authz.VerbUpdate, "run", h.cancelRun))
+	// MISON-41：服务端主动下发取消/打断（run.cancel / run.interrupt 控制帧）。
+	mux.HandleFunc("POST /api/v1/runs/{id}/interrupt", guard(authz.VerbUpdate, "run", h.interruptRun))
 	// MISON-11（M4-E）：run↔代码↔PR 生命周期、证据核验与合并门。
 	mux.HandleFunc("POST /api/v1/runs/{id}/pr", guard(authz.VerbWrite, "run", h.registerPR))
 	mux.HandleFunc("GET /api/v1/runs/{id}/prs", guard(authz.VerbRead, "run", h.listRunPRs))

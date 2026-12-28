@@ -89,7 +89,7 @@ type claudeSession struct {
 type claudeProc struct {
 	cmd      *exec.Cmd
 	stopMu   sync.Mutex
-	stopKind string // "" | interrupted | stopped | idle_timeout
+	stopKind string // "" | interrupted | stopped | idle_timeout | wall_timeout | cancelled
 	done     chan struct{}
 }
 
@@ -144,6 +144,26 @@ func (s *claudeSession) Stop(ctx context.Context) error {
 	p.markStop("stopped")
 	terminateGroup(p.cmd, defaultKillGrace)
 	return nil
+}
+
+// Reap 实现 Reaper：取消/打断时按进程组 SIGINT→SIGTERM→SIGKILL 收口并回报终局，
+// 让服务端拿到"怎么收的、收干净没有"的事实（MISON-41）。
+func (s *claudeSession) Reap(_ context.Context, in ReapRequest) ReapResult {
+	kind := in.StopKind
+	if kind == "" {
+		kind = "cancelled"
+	}
+	// 子进程可能还在 Start 的窄缝里：等它一下再收，不当作"没进程可收"。
+	p := WaitReapTarget(func() *claudeProc {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		return s.cur
+	}, in.Grace)
+	if p == nil {
+		return ReapResult{Escalation: EscalationNoProcess, TreeGone: true}
+	}
+	p.markStop(kind)
+	return reapGroup(p.cmd, p.done, in.Grace)
 }
 
 // Close 回收进程与管道；幂等。
@@ -267,6 +287,13 @@ func (s *claudeSession) execute(ctx context.Context, spec LaunchSpec) (RunResult
 		s.mu.Unlock()
 	}()
 
+	// 取消落在 Run 与 Reap 认领之间的窄缝时（ctx 已取消、没人来收），自己把进程收口：
+	// 已取消的 run 不该让 harness 在后台跑完（MISON-41）。
+	if ctx.Err() != nil {
+		p.markStop("cancelled")
+		go reapGroup(cmd, p.done, defaultKillGrace)
+	}
+
 	// stderr 限量收集，只用于失败诊断（不把原文刷进日志/事件流）。
 	var stderrBuf limitedBuffer
 	go func() {
@@ -385,6 +412,12 @@ func (s *claudeSession) execute(ctx context.Context, spec LaunchSpec) (RunResult
 	if stopKind == "stopped" || stopKind == "interrupted" {
 		return res, &Failure{Stage: "runtime", Reason: stopKind, Retryable: true,
 			Message: "run 被 " + stopKind + " 终止"}
+	}
+	if stopKind == "cancelled" {
+		// 服务端下发的取消是终局意图：不再自动重派（retryable=false），
+		// 由 daemon 以 run.cancelled 回执收口（MISON-41）。
+		return res, &Failure{Stage: "runtime", Reason: "cancelled", Retryable: false,
+			Message: "run 被取消，进程树已收"}
 	}
 	if waitErr != nil || resultErr {
 		reason := "harness_exit_nonzero"
