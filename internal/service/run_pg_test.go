@@ -425,7 +425,20 @@ func TestCancelIsIdempotent(t *testing.T) {
 	}
 
 	w, _ := h.enqueue(h.user, iss.ID, "agent-2")
-	epoch := h.toWorking(w.ID)
+	// MISON-47：占用态必须由归属 agent 推进——原来借 agent-1 的 toWorking 认领
+	// agent-2 的 run，正是本单收口掉的越权面，这里改回 owner 驱动。
+	claimedW, err := h.svc.ClaimRun(context.Background(), h.agent2, w.ID, "rt-1", 0)
+	if err != nil {
+		t.Fatalf("claim as owner: %v", err)
+	}
+	epochVal := claimedW.Lease.Epoch
+	epoch := &epochVal
+	for _, to := range []string{domain.RunPreparing, domain.RunWorking} {
+		if _, err := h.svc.TransitionRun(context.Background(), h.agent2, w.ID,
+			TransitionInput{To: to, LeaseEpoch: epoch}); err != nil {
+			t.Fatalf("owner -> %s: %v", to, err)
+		}
+	}
 	c, err := h.svc.CancelRun(context.Background(), h.user, w.ID, "取消")
 	if err != nil {
 		t.Fatalf("cancel working: %v", err)

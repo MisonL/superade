@@ -28,7 +28,10 @@ func (h *Handler) registerSkills(mux *http.ServeMux) {
 	mux.HandleFunc("PATCH /api/v1/skills/{id}", guard(authz.VerbUpdate, "skill", h.patchSkill))
 	mux.HandleFunc("DELETE /api/v1/skills/{id}", guard(authz.VerbDelete, "skill", h.deleteSkill))
 	mux.HandleFunc("GET /api/v1/agents/{id}/skills", guard(authz.VerbRead, "agent_skill_binding", h.getAgentSkills))
-	mux.HandleFunc("PUT /api/v1/agents/{id}/skills", guard(authz.VerbUpdate, "agent_skill_binding", h.putAgentSkills))
+	// MISON-46：绑定写面走 skill.bind_manage（user-only + owner/admin）。整组替换语义下
+	// PUT 一次就同时完成"改绑"和"擦掉原有绑定"，所以没有另开 DELETE 路由；空数组即全解绑，
+	// 与改绑同口令。读面保持成员可读（Web 展示与诊断要用，视图不含正文）。
+	mux.HandleFunc("PUT /api/v1/agents/{id}/skills", guard(authz.VerbSkillBind, "agent_skill_binding", h.putAgentSkills))
 }
 
 type skillResp struct {

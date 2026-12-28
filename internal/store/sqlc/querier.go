@@ -50,6 +50,9 @@ type Querier interface {
 	CountFeishuOutboundByState(ctx context.Context) ([]CountFeishuOutboundByStateRow, error)
 	CountOwners(ctx context.Context, workspaceID string) (int64, error)
 	CountProjectRepos(ctx context.Context, arg CountProjectReposParams) (int64, error)
+	// 已绑定技能的正文是各绑定 agent 每次 run 的提示词输入（MISON-46）：PATCH 前数一遍
+	// 是否有人读它，决定是否走"仅真人创建者/管理员可改"的收紧。
+	CountSkillBindings(ctx context.Context, arg CountSkillBindingsParams) (int64, error)
 	// 整组替换前的存在性校验：只数未软删的行，缺号即显式 400（不静默丢绑定）。
 	CountSkillsByID(ctx context.Context, arg CountSkillsByIDParams) ([]string, error)
 	// steer 额度：每 run 每来源<=5、全 agent<=20（SPEC-P1-03 §7）。authorType 传 NULL 表示统计全部来源。
@@ -521,6 +524,10 @@ type Querier interface {
 	// revision = $4 不成立即 0 行：调用方据此回 409 revision_conflict（并发写不静默覆盖）。
 	UpdateIssueContextCAS(ctx context.Context, arg UpdateIssueContextCASParams) (IssueContext, error)
 	UpdateIssueStatus(ctx context.Context, arg UpdateIssueStatusParams) (Issue, error)
+	// MISON-47（评审返修 F3）：user/system 经迁移改绑 run 的 runtime 时，同步租约行的
+	// 持有者——fence 的 runtime 维度比 lease 行、改绑判定比 run 行，两行保持同源，
+	// 免得 daemon 按原 runtime 上报被围栏误杀、要等 TTL 收成 orphaned 才恢复。
+	UpdateLeaseRuntime(ctx context.Context, arg UpdateLeaseRuntimeParams) error
 	UpdateMembershipRole(ctx context.Context, arg UpdateMembershipRoleParams) (Membership, error)
 	// narg = 传 NULL 表示该列不动（enabled 用指针区分"未提供"与显式 false）。
 	UpdateModelProvider(ctx context.Context, arg UpdateModelProviderParams) (ModelProvider, error)

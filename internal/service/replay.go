@@ -616,10 +616,16 @@ func (s *Service) transcriptItem(ctx context.Context, q *sqlc.Queries, wsID stri
 	case "live_note":
 		it.Marker = MarkerSteer
 		var ln struct {
-			CommentID string `json:"comment_id"`
+			CommentID  string `json:"comment_id"`
+			AuthorType string `json:"author_type"`
+			AuthorID   string `json:"author_id"`
 		}
 		_ = json.Unmarshal(re.Payload, &ln)
 		text := "运行中注入（steer）"
+		// MISON-46：留痕要能看出是谁注入的（载荷里本来就记着作者，时间线上也点出来）。
+		if ln.AuthorType != "" || ln.AuthorID != "" {
+			text += fmt.Sprintf(" · 来源 %s:%s", ln.AuthorType, ln.AuthorID)
+		}
 		if ln.CommentID != "" {
 			// 正文在评论表；删过的评论只留引用。读不到不阻断回放（引用缺失可见）。
 			if cm, cerr := q.GetComment(ctx, sqlc.GetCommentParams{WorkspaceID: wsID, ID: ln.CommentID}); cerr == nil {

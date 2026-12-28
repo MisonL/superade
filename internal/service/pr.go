@@ -90,6 +90,10 @@ func (s *Service) RegisterPR(ctx context.Context, sub authz.Subject, runID strin
 		if err := guardRun(ctx, q, wsID, sub, run); err != nil {
 			return err
 		}
+		// MISON-47（评审返修 F1）：PR 登记是 run 外部记录的写入口——第三方 agent 不得
+		// 为他人 run 凭空造记录。归属判定收口在 registerPRCoreTx（REST 与 daemon
+		// pr.created 两条入口共用同一道门，判定与 claim/renew/迁移/取消同源；
+		// user/system 不受限，webhook/CI 回流走 system actor）。
 		out, replayed, err = s.registerPRCoreTx(ctx, tx, q, wsID, sub, run, in, prSourceOrDefault(in.Source))
 		return err
 	})
@@ -112,6 +116,10 @@ func (s *Service) registerPRCoreTx(ctx context.Context, tx pgx.Tx, q *sqlc.Queri
 ) (sqlc.PrRef, bool, error) {
 	if strings.TrimSpace(in.URL) == "" || strings.TrimSpace(in.HeadSHA) == "" {
 		return sqlc.PrRef{}, false, errInvalid("pr_fields_required", "pr 登记需要 url 与 head_sha")
+	}
+	// MISON-47（评审返修 F1）：归属门随登记核心走，两条建档通道（REST/daemon）同判。
+	if err := requireAgentOwnsRun(sub, run); err != nil {
+		return sqlc.PrRef{}, false, err
 	}
 	repo, repoID, err := s.resolvePRRepo(ctx, q, wsID, run, in)
 	if err != nil {

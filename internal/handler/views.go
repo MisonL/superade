@@ -168,7 +168,10 @@ type runView struct {
 	UpdatedAt          *string         `json:"updated_at,omitempty"`
 }
 
-func toRun(r sqlc.Run, lease sqlc.Lease) runView {
+// toRun 转 run 视图。showLease 报告租约信息（epoch/到期）是否随视图外发：
+// MISON-47 之后 run 视图对非归属 agent 隐藏 lease_*——epoch 是占用态写入的围栏凭据，
+// 列表/详情曾是"接管他人 run"的输入来源。人类 actor 照旧可见（运维与看板需要）。
+func toRun(r sqlc.Run, lease sqlc.Lease, showLease bool) runView {
 	v := runView{
 		ID: r.ID, WorkspaceID: r.WorkspaceID, IssueID: r.IssueID, AgentID: r.AgentID,
 		RuntimeID: nz(r.RuntimeID), UnitID: nz(r.UnitID), TriggerCommentID: nz(r.TriggerCommentID),
@@ -176,13 +179,16 @@ func toRun(r sqlc.Run, lease sqlc.Lease) runView {
 		HeadSHA: nz(r.HeadSha), Evidence: json.RawMessage(r.Evidence),
 		EvidenceVerifiedBy: nz(r.EvidenceVerifiedBy), EvidenceHeadSHA: nz(r.EvidenceHeadSha),
 		LastErrorCode: nz(r.LastErrorCode), DeferReason: nz(r.DeferReason),
-		LeaseEpoch: lease.Epoch, ReviewRequestedAt: tsp(r.ReviewRequestedAt),
-		AllowedNext: nextStates(r.State),
-		StartedAt:   tsp(r.StartedAt), EndedAt: tsp(r.EndedAt),
+		ReviewRequestedAt: tsp(r.ReviewRequestedAt),
+		AllowedNext:       nextStates(r.State),
+		StartedAt:         tsp(r.StartedAt), EndedAt: tsp(r.EndedAt),
 		CreatedAt: ts(r.CreatedAt), UpdatedAt: ts(r.UpdatedAt),
 	}
-	if !lease.ExpiresAt.IsZero() {
-		v.LeaseExpiresAt = ts(lease.ExpiresAt)
+	if showLease {
+		v.LeaseEpoch = lease.Epoch
+		if !lease.ExpiresAt.IsZero() {
+			v.LeaseExpiresAt = ts(lease.ExpiresAt)
+		}
 	}
 	return v
 }

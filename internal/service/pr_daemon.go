@@ -116,7 +116,8 @@ func (s *Service) DaemonPRCreated(ctx context.Context, sub authz.Subject, in Dae
 			return errConflict("run_not_occupied", "run 不在占用态，拒绝上报 PR").
 				withDetails("run_id", run.ID, "state", run.State)
 		}
-		if err := s.fence(ctx, tx, run, &in.Epoch); err != nil {
+		// 围栏口径与 WS 数据面其余上行同源（MISON-47）：epoch + 持有者身份，帧不带 runtime_id 传空。
+		if err := s.fence(ctx, tx, sub, run, &in.Epoch, ""); err != nil {
 			return err
 		}
 		reportPayload, _ := json.Marshal(map[string]any{

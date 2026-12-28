@@ -48,6 +48,12 @@ func (s *Service) ClaimRun(ctx context.Context, sub authz.Subject, runID, runtim
 		if err := guardRun(ctx, q, wsID, sub, run); err != nil {
 			return err
 		}
+		// MISON-47：REST 认领与 WS 认领（DaemonClaim）共用同一道归属门——
+		// agent 只能认领自己名下的 run。可见 ≠ 可认领：guardRun 只判项目可见性，
+		// 没有这条时任何 agent 都能从公开项目的 run 列表接管别人的执行。
+		if err := requireAgentOwnsRun(sub, run); err != nil {
+			return err
+		}
 		if err := domain.Guard(domain.GuardInput{
 			From: run.State, To: domain.RunClaimed, ActorType: domain.ActorType(sub.ActorType),
 			Attempt: int(run.Attempt), MaxAttempts: int(run.MaxAttempts),
