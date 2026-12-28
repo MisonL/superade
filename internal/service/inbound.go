@@ -591,15 +591,19 @@ func (s *Service) VerifyRepo(ctx context.Context, sub authz.Subject, repoID stri
 		out["token_note"] = "vcs 客户端不支持凭据校验，跳过（未验证）"
 	}
 	// MISON-45：受信转正。repo 行只有经管理员核验才配作为 CI 证据回读与验收门分级
-	// 的可信源；PR 登记时 agent 自建的行默认未受信。转正条件两条缺一不可：
+	// 的可信源；PR 登记时 agent 自建的行默认未受信。转正条件三条缺一不可：
 	//   - token 校验通过（上面 Ping 成功；不支持 Pinger 的客户端不算验过）；
+	//   - 该行已绑定托管凭据（`auth_secret_id` 只由部署/管理员写入——代码里没有任何
+	//     能写它的入口，agent 自建行恒为 NULL）。缺这条，管理员对匿名可达的公共仓库
+	//     一次 Ping 成功就会把 agent 挑好的 host 转正成证据源；
 	//   - 调用者过 gate.trust_config 授权（仅 workspace owner/admin 的真人，与
 	//     MISON-39 信任根同口径）。agent 或未提级的人调 verify 只完成 webhook 配置，
 	//     evidence_trusted 不变——否则实现方可以自己给自己签发证据源。
 	// verify 动词本身的 agent 可达收口在 MISON-48；这里不依赖它。
 	trusted := repo.EvidenceTrusted
 	trustPromoted := false
-	if tokenVerified && !trusted {
+	hasCreds := repo.AuthSecretID != nil && strings.TrimSpace(*repo.AuthSecretID) != ""
+	if tokenVerified && !trusted && hasCreds {
 		if aerr := s.authorize(ctx, sub, authz.VerbGateTrust, "repo", repo.ID); aerr == nil {
 			updated, uerr := q.SetRepoEvidenceTrusted(ctx, sqlc.SetRepoEvidenceTrustedParams{
 				WorkspaceID: wsID, ID: repo.ID, EvidenceTrusted: true,
@@ -612,8 +616,15 @@ func (s *Service) VerifyRepo(ctx context.Context, sub authz.Subject, repoID stri
 		}
 	}
 	out["evidence_trusted"] = trusted
+	out["trust_promoted"] = trustPromoted
+	out["repo_has_credentials"] = hasCreds
 	if !trusted && tokenVerified {
-		out["trust_note"] = "token 已验证，但转正受信需 workspace owner/admin 的用户身份（MISON-45）"
+		if !hasCreds {
+			out["trust_note"] = "token 可达，但该 repo 未绑定托管凭据（auth_secret_id 由部署侧写入）；" +
+				"先绑定凭据再 verify 才能转正为受信证据源（MISON-45）"
+		} else {
+			out["trust_note"] = "token 已验证，但转正受信需 workspace owner/admin 的用户身份（MISON-45）"
+		}
 	}
 	secretID, plaintext, err := s.ensureWebhookSecret(ctx, wsID, repo.ID)
 	if err != nil {

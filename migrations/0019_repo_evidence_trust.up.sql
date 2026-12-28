@@ -15,13 +15,19 @@
 --     现有 MISON-39 用例与既有部署零改动继续全绿；
 --   - agent 在 PR 登记时自建的行落 FALSE：服务层显式传值
 --     （internal/service/pr.go resolvePRRepo），不靠触发器或猜测；
---   - 转正路径：管理员（workspace owner/admin 的真人）经 POST /repos/{id}/verify
---     且 token 校验通过时，服务层写 TRUE（internal/service/inbound.go VerifyRepo）。
+--   - 转正路径：管理员（workspace owner/admin 的真人）经 POST /repos/{id}/verify，
+--     token 校验通过 **且该行已绑定托管凭据（auth_secret_id 非空）** 时，服务层写
+--     TRUE（internal/service/inbound.go VerifyRepo）。凭据只由部署侧写入——代码里没有
+--     任何写 auth_secret_id 的入口，所以 agent 自建行的转正必须管理员先配凭据，
+--     堵住"对匿名可达的公共仓库 Ping 成功即把 agent 挑的 host 转正"。
 --     该授权动作与 gate.trust_config 同口径；verify 动词本身的 agent 可达收口在
 --     MISON-48，这里不依赖它：agent/member 调 verify 只会配 webhook，不会授信任。
 --   - 未受信 repo：证据回读一律拒绝 verified_by=ci（reason_code=repo_untrusted）、
 --     分级一律 unknown（fail closed，且不再向该 host 取变更清单）、agent 自合并拒绝。
 --     人工终审（人直接合并、human_override）不受影响——人是最高判定。
--- 更严的部署可在升级后执行 UPDATE repo SET evidence_trusted = false 再逐库 verify，
--- 把「默认受信」收窄成「显式受信」；v0.2.0 之前的联调数据按需处理。
+-- 更严的部署可把「默认受信」收窄成「显式受信」（别跑无 WHERE 的全表 UPDATE：先数、
+-- 再按 workspace 分批，例 `SELECT count(*) FROM repo WHERE workspace_id = $1;` 后
+-- `UPDATE repo SET evidence_trusted = false WHERE workspace_id = $1 AND id = ANY($2);`），
+-- 然后逐库 verify。存量行里 `auth_secret_id IS NULL` 的那批优先复查——它们多半就是
+-- 漏洞窗口期 agent 自建的行。v0.2.0 之前的联调数据按需处理。
 ALTER TABLE repo ADD COLUMN evidence_trusted BOOLEAN NOT NULL DEFAULT TRUE;

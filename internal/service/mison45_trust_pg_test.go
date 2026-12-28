@@ -7,10 +7,11 @@ package service
 //     问它要变更清单）、证据拒绝（repo_untrusted，拿不到 verified_by=ci）；即便把
 //     run 造出「CI 已核验 + 分级 standard」的现场，agent 自合并仍在合并门被拦
 //     （409 repo_untrusted），人终审不受影响（人是最高判定）；
-//  2. 管理员 verify（token 校验通过）转正后：登记重放重算分级（unknown -> standard）、
-//     证据走通、常规路径自合并按 MISON-39 原语义放行；
+//  2. 管理员 verify（token 校验通过 + 已绑定托管凭据）转正后：登记重放重算分级
+//     （unknown -> standard）、证据走通、常规路径自合并按 MISON-39 原语义放行；
 //  3. 转正只认管理员动作：agent 与非 owner/admin 的人调 verify 不授信；token 校验
-//     不过也不授信（422）。
+//     不过也不授信（422）；repo 未绑定托管凭据（auth_secret_id 为空）同样不授信——
+//     否则管理员对匿名可达的假 host 一次 Ping 成功就签发出了证据源。
 // 受信 repo 的常规/关键路径行为不变由 mison39_gate_pg_test.go 全量兜底（夹具已预置
 // 受信默认 repo，见 pr_pg_test.go seedTrustedDefaultRepo）。
 
@@ -86,6 +87,17 @@ func m45SeedEvilHost(t *testing.T, p *prHarness, tv *trustVCS) {
 	tv.files[7] = m39StandardFiles
 	p.seedMR(7, prTestHead, "opened")
 	p.seedPipeline(prTestHead, "success")
+}
+
+// m45AttachCreds 模拟部署侧动作：给 repo 行绑定托管凭据。代码里没有任何能写
+// auth_secret_id 的入口（MISON-45 转正的第二条件就靠这一点），所以测试只能直接改库。
+func m45AttachCreds(t *testing.T, p *prHarness, repoID string) {
+	t.Helper()
+	tag, err := p.pool.Exec(context.Background(),
+		`UPDATE repo SET auth_secret_id = $1 WHERE id = $2`, "sec-m45-provisioned", repoID)
+	if err != nil || tag.RowsAffected() != 1 {
+		t.Fatalf("绑定凭据失败: rows=%v err=%v", tag, err)
+	}
 }
 
 // ---------------------------------------------------------------- 绕过链负向
@@ -193,12 +205,16 @@ func TestMison45AdminVerifyPromotesRepoToEvidenceSource(t *testing.T) {
 	}
 	repoID := pr.RepoID
 
+	// 转正要两样管理员动作：先由部署侧绑定托管凭据，再由 owner/admin 的真人 verify
+	// （token 校验通过）。缺凭据那一半在 TestMison45VerifyTrustRequiresCredentials 里单独钉。
+	m45AttachCreds(t, p, repoID)
+
 	// 管理员 verify（token 校验通过）→ 转正。
 	out, err := p.svc.VerifyRepo(ctx, p.admin, repoID)
 	if err != nil {
 		t.Fatalf("admin verify: %v", err)
 	}
-	if out["token_verified"] != true || out["evidence_trusted"] != true {
+	if out["token_verified"] != true || out["evidence_trusted"] != true || out["trust_promoted"] != true {
 		t.Fatalf("verify 响应 = %v", out)
 	}
 	repo, err := p.q.GetRepo(ctx, sqlc.GetRepoParams{WorkspaceID: p.ws, ID: repoID})
@@ -273,7 +289,19 @@ func TestMison45VerifyTrustGrantIsAdminOnly(t *testing.T) {
 	}
 	tv.pingErr = nil
 
-	// 管理员 + token 校验通过：转正。
+	// 管理员 + token 校验通过，但该 repo 还没绑定托管凭据：不转正。缺这一半，管理员对
+	// 匿名可达的公共仓库一次 Ping 成功，就把 agent 挑好的 host 变成了证据源。
+	if out, err = p.svc.VerifyRepo(ctx, p.admin, repoID); err != nil || out["evidence_trusted"] != false {
+		t.Fatalf("无凭据的 admin verify = %v err=%v, want 不转正", out, err)
+	}
+	note, _ := out["trust_note"].(string)
+	if out["repo_has_credentials"] != false || !strings.Contains(note, "凭据") {
+		t.Fatalf("无凭据必须留可见说明: %v", out)
+	}
+
+	// 部署侧绑定凭据后，管理员 verify 才转正（auth_secret_id 没有任何代码写入口，
+	// 只能改库模拟部署动作）。
+	m45AttachCreds(t, p, repoID)
 	if out, err = p.svc.VerifyRepo(ctx, p.admin, repoID); err != nil || out["evidence_trusted"] != true {
 		t.Fatalf("admin verify = %v err=%v", out, err)
 	}

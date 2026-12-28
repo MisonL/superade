@@ -104,7 +104,7 @@ func (h *harness) seedTrustedDefaultRepo() {
 	h.t.Helper()
 	if _, err := h.q.CreateRepo(context.Background(), sqlc.CreateRepoParams{
 		ID: "repo-trusted-gp", WorkspaceID: h.ws, HostKind: "gitlab", ExternalID: "g/p",
-		CloneUrl: "https://gitlab.example.com/g/p", DefaultBranch: "main",
+		CloneUrl: "https://gitlab.example.com/g/p", DefaultBranch: "main", EvidenceTrusted: true,
 	}); err != nil {
 		h.t.Fatalf("seed trusted repo: %v", err)
 	}
@@ -425,10 +425,15 @@ func TestCIVerifiedReviewAndMerge(t *testing.T) {
 		t.Fatalf("get repo: %v", err)
 	}
 	// MISON-45：夹具预置了管理员受信行（gitlab, g/p），登记应按 (host_kind,
-	// external_id) 复用它，而不是再自建一条未受信行。URL→仓库标识/clone_url 的推导
-	// 口径由 mison45_trust_pg_test.go（自建负向）与 TestGiteeHostKindInference 继续钉。
+	// external_id) 复用它，而不是再自建一条未受信行；且**沿用管理员配的 clone_url**
+	// ——登记输入的 agent URL 不得改写已预置行的 host（证据回读与分级都读这一列）。
+	// URL→仓库标识/clone_url 的自建推导口径由 mison45_trust_pg_test.go（自建负向）与
+	// TestGiteeHostKindInference 继续钉。
 	if repo.ID != "repo-trusted-gp" || repo.HostKind != "gitlab" || repo.ExternalID != "g/p" || !repo.EvidenceTrusted {
 		t.Fatalf("未按 (host_kind, external_id) 复用管理员预置的受信仓库: %+v", repo)
+	}
+	if repo.CloneUrl != "https://gitlab.example.com/g/p" {
+		t.Fatalf("登记改写了管理员预置的 clone_url: %s", repo.CloneUrl)
 	}
 
 	p.seedPipeline(prTestHead, "success")
@@ -1114,6 +1119,7 @@ func TestPRSecretRepoTokenFlowsToVCS(t *testing.T) {
 	if _, err := h.q.CreateRepo(ctx, sqlc.CreateRepoParams{
 		ID: "repo-1", WorkspaceID: h.ws, HostKind: "gitlab", ExternalID: "g/p",
 		CloneUrl: "https://gitlab.example.com/g/p.git", DefaultBranch: "main", AuthSecretID: &secID,
+		EvidenceTrusted: true,
 	}); err != nil {
 		t.Fatalf("repo: %v", err)
 	}

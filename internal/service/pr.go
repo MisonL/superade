@@ -290,11 +290,11 @@ func (s *Service) resolvePRRepo(ctx context.Context, q *sqlc.Queries, wsID strin
 	// MISON-45：agent 在 PR 登记时自建的 repo 行不是受信证据源——host 由 agent
 	// 自带 URL 决定、无凭据、未经管理员核验，只能落 evidence_trusted=false：
 	// 证据回读拒给 verified_by=ci、分级一律 unknown（fail closed）、agent 自合并拒绝。
-	// 管理员经 POST /repos/{id}/verify（token 校验通过）后转正（inbound.go VerifyRepo）。
-	untrusted := false
+	// 管理员经 POST /repos/{id}/verify（token 校验通过 + 已绑定托管凭据）后转正
+	// （inbound.go VerifyRepo）。
 	created, err := q.CreateRepo(ctx, sqlc.CreateRepoParams{
 		ID: ids.New(), WorkspaceID: wsID, HostKind: kind, ExternalID: externalID,
-		CloneUrl: cloneURL, DefaultBranch: "main", EvidenceTrusted: &untrusted,
+		CloneUrl: cloneURL, DefaultBranch: "main", EvidenceTrusted: false,
 	})
 	if err != nil {
 		if isUniqueViolation(err) {

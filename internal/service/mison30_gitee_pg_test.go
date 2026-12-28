@@ -145,6 +145,7 @@ func newGiteeService(t *testing.T) (*prHarness2, *fakeGiteeServer) {
 	if _, err := h.q.CreateRepo(ctx, sqlc.CreateRepoParams{
 		ID: "repo-g30", WorkspaceID: h.ws, HostKind: "gitee", ExternalID: "acme/app",
 		CloneUrl: api.srv.URL + "/acme/app.git", DefaultBranch: "main", AuthSecretID: &secID,
+		EvidenceTrusted: true,
 	}); err != nil {
 		t.Fatalf("repo: %v", err)
 	}

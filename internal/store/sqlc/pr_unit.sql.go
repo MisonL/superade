@@ -96,7 +96,7 @@ func (q *Queries) CreatePRRef(ctx context.Context, arg CreatePRRefParams) (PrRef
 
 const createRepo = `-- name: CreateRepo :one
 INSERT INTO repo (id, workspace_id, host_kind, external_id, clone_url, default_branch, auth_secret_id, evidence_trusted)
-VALUES ($1, $2, $3, $4, $5, $6, $7, COALESCE($8::boolean, TRUE))
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8::boolean)
 RETURNING id, workspace_id, host_kind, external_id, clone_url, default_branch, auth_secret_id, created_at, evidence_trusted
 `
 
@@ -108,12 +108,14 @@ type CreateRepoParams struct {
 	CloneUrl        string  `json:"clone_url"`
 	DefaultBranch   string  `json:"default_branch"`
 	AuthSecretID    *string `json:"auth_secret_id"`
-	EvidenceTrusted *bool   `json:"evidence_trusted"`
+	EvidenceTrusted bool    `json:"evidence_trusted"`
 }
 
-// evidence_trusted（MISON-45）：CI 证据回读与验收门分级的受信标记。sqlc.narg 缺省
-// （NULL）走列默认 TRUE——管理员预置/既有数据保持受信；agent 在 PR 登记时自建的行
-// 由服务层显式落 false，不得作为 verified_by=ci 与 standard 分级的依据。
+// evidence_trusted（MISON-45）：CI 证据回读与验收门分级的受信标记，**必传**——不走
+// narg 缺省，否则将来任何新调用点漏传就会默认建出一条"走正门"的受信行（评审 P3-4）。
+// 管理员预置/部署侧建库传 true；agent 在 PR 登记时自建的行由服务层显式传 false，
+// 不得作为 verified_by=ci 与 standard 分级的依据。列默认 TRUE 只兜 raw SQL 写入
+// （升级前的既有数据），见 migrations/0019。
 func (q *Queries) CreateRepo(ctx context.Context, arg CreateRepoParams) (Repo, error) {
 	row := q.db.QueryRow(ctx, createRepo,
 		arg.ID,
@@ -726,8 +728,9 @@ type SetRepoEvidenceTrustedParams struct {
 	EvidenceTrusted bool   `json:"evidence_trusted"`
 }
 
-// MISON-45：管理员（gate.trust_config 口径）经 POST /repos/{id}/verify 且 token
-// 校验通过时把 repo 转正为受信证据源；只改这一列，不动其它字段。
+// MISON-45：管理员（gate.trust_config 口径）经 POST /repos/{id}/verify、token 校验通过
+// 且该行已绑定托管凭据（auth_secret_id 非空）时，把 repo 转正为受信证据源；
+// 只改这一列，不动其它字段。
 func (q *Queries) SetRepoEvidenceTrusted(ctx context.Context, arg SetRepoEvidenceTrustedParams) (Repo, error) {
 	row := q.db.QueryRow(ctx, setRepoEvidenceTrusted, arg.WorkspaceID, arg.ID, arg.EvidenceTrusted)
 	var i Repo

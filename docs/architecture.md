@@ -256,13 +256,19 @@ crypto/中间件）、数据库迁移 DDL（migrations/）、run 状态机与验
   - 未受信 repo：证据回读直接拒（`repo_untrusted`，拿不到 `verified_by=ci`）、分级不调
     该 host 直接落 `unknown`（fail closed）、合并门对 agent 再复核一次（409
     `repo_untrusted`，即便快照被旁路写成 standard 也拦）；人终审不受该标记限制。
-  - 转正只认管理员动作：`POST /repos/{id}/verify` 且 token 校验通过、调用者过
-    `gate.trust_config`（user 且 workspace owner/admin）才写 TRUE；agent 或普通成员调
-    verify 只完成 webhook 配置、不授信（verify 动词本身的 agent 可达收口在 MISON-48，
-    本条不依赖它成立）。
+  - 转正只认管理员动作，且三件缺一不可：`POST /repos/{id}/verify` token 校验通过、该
+    行已绑定托管凭据（`auth_secret_id` 非空——代码里没有任何写它的入口，只能由部署侧
+    配置，所以自建行必须管理员先配凭据；否则对匿名可达的公共仓库一次 Ping 成功就把
+    agent 挑好的 host 签发出了证据源）、调用者过 `gate.trust_config`（user 且 workspace
+    owner/admin）才写 TRUE；agent 或普通成员调 verify 只完成 webhook 配置、不授信
+    （verify 动词本身的 agent 可达收口在 MISON-48，本条不依赖它成立）。P1a 生产只装配
+    GitLab/Gitee 适配器，`codeup/coding/generic_http` 的自建行 verify 必 422、因此恒
+    未受信——方向 fail closed，与「首批托管 GitLab+Gitee」一致。
   - 幂等重放接住转正：unknown 是临时态，管理员 verify 后同 head 重登即重算分级（复用
-    MISON-39 的重放重算机制），无须重推提交；更严的部署可在升级后
-    `UPDATE repo SET evidence_trusted = false` 再逐库 verify，把「默认受信」收成「显式受信」。
+    MISON-39 的重放重算机制），无须重推提交。更严的部署可把「默认受信」收成「显式受信」：
+    别跑无 WHERE 的全表 UPDATE，先 `SELECT count(*) FROM repo WHERE workspace_id = $1`
+    数清影响行数，再按 workspace/分批把 `evidence_trusted` 落 false，然后逐库 verify；
+    存量行里 `auth_secret_id IS NULL` 的那批优先复查（多半就是漏洞窗口期自建的行）。
 - 人类终审口（review/done/human-override）不经这套门：人仍是最高判定，人工评审打回仍是
   user-only；验收门的自动返修派发走上面 `GateRejectAuthorized` 的服务端专用口。
 
