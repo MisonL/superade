@@ -11,7 +11,8 @@ import "strings"
 //     （判定与留痕编排在 service/acceptance.go，这里只放纯规则）。
 // 命中判定按「路径小写后包含目录模式」实现：模式刻意保守、宁误严不漏放——
 // 误判 critical 的代价是多一道评审（或一次降级留痕），漏判的代价是高风险面裸奔。
-// 唯一的成树豁免是前端代码目录（web/、desktop/），见 frontendExcludedPrefixes。
+// 唯一的成树豁免是前端代码目录（web/、desktop/），见 frontendExcludedPrefixes；
+// 豁免只让路给关键词类别，关键依赖清单（go.mod/go.sum）不因它在前端树下而免检。
 
 // 验收门分级。unknown = 服务端拿不到 PR 变更清单（VCS 不可达/不支持 diff），
 // 合并门对 unknown 按 critical 口径处理（fail closed），不静默放行。
@@ -47,6 +48,11 @@ type GateRule struct {
 // 命中 `/auth/`，纯前端 PR 被整批抬成 critical、白占 Verifier 额度——门一旦沦为
 // 没人看的噪音，真正的关键路径也守不住。排除按仓库根前缀匹配（小写路径），
 // 不是包含匹配：internal/ 等服务端树内的同名路径照旧「宁误严」命中。
+// 豁免按类别有界（MISON-50 与 MISON-52 的接缝）：只让路给关键词类别。
+// CategoryCriticalDependency 按文件名匹配、表达的是供应链事实——desktop/ 是
+// Go 原生客户端树，将来落一个 desktop/go.mod，它的依赖跳变与根 go.mod 同样是
+// 无人复核的认证面/持久化面变更，不能被树前缀吞掉。今天 web/、desktop/ 树下
+// 没有 go.mod/go.sum，本条是把口径钉死而非修现状。
 var frontendExcludedPrefixes = []string{"web/", "desktop/"}
 
 func isExcludedFrontendPath(lower string) bool {
@@ -132,8 +138,8 @@ func GateCategories(paths []string) []string {
 	for _, rule := range CriticalPathCatalog {
 		for _, p := range paths {
 			lower := strings.ToLower(p)
-			if isExcludedFrontendPath(lower) {
-				continue // 前端代码树不参与分级判定，见 frontendExcludedPrefixes
+			if rule.Category != CategoryCriticalDependency && isExcludedFrontendPath(lower) {
+				continue // 前端代码树不参与关键词分级，见 frontendExcludedPrefixes
 			}
 			matched := false
 			for _, pat := range rule.Patterns {

@@ -45,7 +45,10 @@ func TestGateCategoriesCatalog(t *testing.T) {
 		// acceptance.go 目录注释。
 		{"关键依赖清单变更", []string{"go.mod", "go.sum"}, []string{CategoryCriticalDependency}},
 		{"单独 go.sum 也命中", []string{"go.sum"}, []string{CategoryCriticalDependency}},
-		{"npm 清单不在本口径内（后续评估，见 MISON-52）", []string{"web/package-lock.json"}, nil},
+		// 用例路径用根目录 package-lock.json：web/package-lock.json 在 MISON-50 的
+		// 前端树豁免合入后同样判 nil，但成因会从「无模式命中」漂成「命中 web/ 豁免」，
+		// 本用例要钉的是前者（MISON-52 Verifier P3-4 登记）。
+		{"npm 清单不在本口径内（后续评估，见 MISON-52）", []string{"package-lock.json"}, nil},
 		// MISON-50 P3-2：前端代码树是巧合命名不是信任根落点，逐类补反向用例。
 		{"P3-2 反向·authz_tenancy", []string{"web/pages/auth/login.tsx", "web/app/settings/identity/page.tsx"}, nil},
 		{"P3-2 反向·migration_ddl", []string{"web/app/data/schema.sql"}, nil},
@@ -61,6 +64,10 @@ func TestGateCategoriesCatalog(t *testing.T) {
 			[]string{"internal/gateway/proxy.go"}, []string{CategoryStateMachineGate}},
 		{"P3-2 发版载体不在前端树下仍命中",
 			[]string{".github/workflows/release.yml", "docs/release-process.md"}, []string{CategoryRelease}},
+		// MISON-50 P3-2 × MISON-52 接缝：豁免只让路给关键词类别，依赖清单按文件名
+		// 在任何树下都算 critical（desktop/ 是 Go 原生客户端，见 acceptance.go）。
+		{"P3-2 关键依赖清单不让位前端树豁免",
+			[]string{"desktop/go.mod", "web/go.sum"}, []string{CategoryCriticalDependency}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

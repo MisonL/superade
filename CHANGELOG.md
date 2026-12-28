@@ -484,6 +484,12 @@
     额度。新增按仓库根前缀的 `web/`、`desktop/` 豁免（`frontendExcludedPrefixes`）：豁免只
     作用于这两棵前端树自身，混合 PR 里的服务端关键文件照旧命中，`internal/` 下同名路径
     照旧「宁误严」。逐类补「前端同名路径不得命中」反向用例。
+  - 前端树豁免按类别有界（与 MISON-52 的接缝，delta 送审期登记的三条随二次 rebase 收口）：
+    豁免只作用于关键词类别，关键依赖清单（go.mod/go.sum）在任何树下都算 critical——
+    desktop/ 是 Go 原生客户端树，将来落一个 `desktop/go.mod` 不能被树前缀静默漏放
+    （今天无此类文件，先把口径钉死）。`docs/architecture.md` 的类别列举同步补第六类；
+    #48 的「npm 清单」用例改用根路径，使其 nil 成因钉在「无模式命中」而非漂成「命中
+    web/ 豁免」。
   - 合并门 mergeable 分支不再吞内部错（`internal/service/acceptance.go`）：`verr != nil ||
     cur != r.VerifierAgentID` 一把吞，把 get_issue / get_project 的非 ErrNoRows 故障并入
     「换绑撤销」报 409 `gate_verifier_rebounded`，将本该 500 重试的库故障带偏成排障方向。
