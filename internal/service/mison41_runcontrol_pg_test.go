@@ -558,13 +558,20 @@ func TestCrossAgentStopOnOccupiedRunForbidden(t *testing.T) {
 	if out, err := svc.CancelRun(ctx, h.agent1, runB.ID, "自己收"); err != nil || out.State != domain.RunCancelling {
 		t.Fatalf("持有者 agent 取消自己的 run 应成功: state=%s err=%v", out.State, err)
 	}
-	// 非占用态维持原口径（没有执行体可收，可见即可取消），不受这条围栏影响。
+	// MISON-47（N8 收口）：queued 这类无执行体的状态也不放开——cancelTarget 直接落
+	// 终态，跳过归属门等于别的 agent 能凭空终结他人名下的 run。人类 actor 仍可。
 	issC := h.issueWith(h.user, proj.ID, "none")
 	runC, _ := h.enqueue(h.user, issC.ID, "agent-1")
-	if out, err := svc.CancelRun(ctx, h.agent2, runC.ID, " queued 取消"); err != nil {
-		t.Fatalf("queued run 跨 agent 取消应照旧允许: %v", err)
-	} else if out.State != domain.RunCancelled {
-		t.Fatalf("queued 取消应直接终态，实际 %s", out.State)
+	if _, err := svc.CancelRun(ctx, h.agent2, runC.ID, "queued 取消"); err == nil {
+		t.Fatal("跨 agent 取消他人 queued run 应被拒（MISON-47）")
+	} else if se := mustSvcErr(t, err); se.Status != 403 || se.Code != "not_your_run" {
+		t.Fatalf("跨 agent 取消 queued 应 403 not_your_run，实际 %d/%s", se.Status, se.Code)
+	}
+	if got, _ := svc.GetRun(ctx, h.user, runC.ID); got.State != domain.RunQueued {
+		t.Fatalf("越权取消不该改状态，实际 %s", got.State)
+	}
+	if out, err := svc.CancelRun(ctx, h.user, runC.ID, "真人取消 queued"); err != nil || out.State != domain.RunCancelled {
+		t.Fatalf("用户取消他人 queued run 应照旧成功: state=%s err=%v", out.State, err)
 	}
 	// orphaned 的取消落 cancelling（cancelTarget），也走控制面：跨 agent 同样 403。
 	issD := h.issueWith(h.user, proj.ID, "none")

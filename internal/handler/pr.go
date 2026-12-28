@@ -100,7 +100,7 @@ func (h *Handler) mergePR(w http.ResponseWriter, r *http.Request, _ context.Cont
 	}
 	httpx.WriteJSON(w, http.StatusOK, map[string]any{
 		"pr":  toPR(pr),
-		"run": h.runView(r.Context(), run),
+		"run": h.runView(r.Context(), sub, run),
 	})
 }
 

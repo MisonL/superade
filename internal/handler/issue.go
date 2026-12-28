@@ -167,7 +167,7 @@ func (h *Handler) createComment(w http.ResponseWriter, r *http.Request, _ contex
 	}
 	httpx.WriteJSON(w, http.StatusCreated, commentResultView{
 		Comment:  toComment(res.Comment),
-		Runs:     runsToViews(r.Context(), h, res.Runs),
+		Runs:     runsToViews(r.Context(), h, sub, res.Runs),
 		Outcomes: outcomesToViews(res.Outcomes),
 	})
 }

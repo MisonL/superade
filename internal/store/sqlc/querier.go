@@ -488,6 +488,10 @@ type Querier interface {
 	// revision = $4 不成立即 0 行：调用方据此回 409 revision_conflict（并发写不静默覆盖）。
 	UpdateIssueContextCAS(ctx context.Context, arg UpdateIssueContextCASParams) (IssueContext, error)
 	UpdateIssueStatus(ctx context.Context, arg UpdateIssueStatusParams) (Issue, error)
+	// MISON-47（评审返修 F3）：user/system 经迁移改绑 run 的 runtime 时，同步租约行的
+	// 持有者——fence 的 runtime 维度比 lease 行、改绑判定比 run 行，两行保持同源，
+	// 免得 daemon 按原 runtime 上报被围栏误杀、要等 TTL 收成 orphaned 才恢复。
+	UpdateLeaseRuntime(ctx context.Context, arg UpdateLeaseRuntimeParams) error
 	UpdateMembershipRole(ctx context.Context, arg UpdateMembershipRoleParams) (Membership, error)
 	// narg = 传 NULL 表示该列不动（enabled 用指针区分"未提供"与显式 false）。
 	UpdateModelProvider(ctx context.Context, arg UpdateModelProviderParams) (ModelProvider, error)
