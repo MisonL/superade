@@ -44,9 +44,11 @@ func (q *Queries) CountUnitsByRun(ctx context.Context, arg CountUnitsByRunParams
 }
 
 const createPRRef = `-- name: CreatePRRef :one
-INSERT INTO pr_ref (id, workspace_id, repo_id, run_id, number, url, head_sha, base_sha, review_state, merged)
-VALUES ($1, $2, $3, $7, $4, $5, $6, $8, 'open', false)
-RETURNING id, workspace_id, repo_id, number, url, head_sha, base_sha, review_state, merged, created_at, run_id, merged_at, merged_by, head_sha_verified, gate_class, gate_categories, gate_classified_at
+INSERT INTO pr_ref (id, workspace_id, repo_id, run_id, number, url, head_sha, base_sha,
+                    review_state, merged, source)
+VALUES ($1, $2, $3, $7, $4, $5, $6, $8, 'open', false,
+        COALESCE($9::text, 'rest'))
+RETURNING id, workspace_id, repo_id, number, url, head_sha, base_sha, review_state, merged, created_at, run_id, merged_at, merged_by, head_sha_verified, gate_class, gate_categories, gate_classified_at, source, ci_state, merge_status, gate_request_due, synced_at
 `
 
 type CreatePRRefParams struct {
@@ -58,8 +60,11 @@ type CreatePRRefParams struct {
 	HeadSha     string  `json:"head_sha"`
 	RunID       *string `json:"run_id"`
 	BaseSha     *string `json:"base_sha"`
+	Source      *string `json:"source"`
 }
 
+// source：rest = agent 自登记（MISON-11）；daemon = daemon WS pr.created 上报（MISON-43）。
+// 来历是生命周期记录的一部分，落列而不是只落审计——issue 视图与回放要稳定可查。
 func (q *Queries) CreatePRRef(ctx context.Context, arg CreatePRRefParams) (PrRef, error) {
 	row := q.db.QueryRow(ctx, createPRRef,
 		arg.ID,
@@ -70,6 +75,7 @@ func (q *Queries) CreatePRRef(ctx context.Context, arg CreatePRRefParams) (PrRef
 		arg.HeadSha,
 		arg.RunID,
 		arg.BaseSha,
+		arg.Source,
 	)
 	var i PrRef
 	err := row.Scan(
@@ -90,26 +96,37 @@ func (q *Queries) CreatePRRef(ctx context.Context, arg CreatePRRefParams) (PrRef
 		&i.GateClass,
 		&i.GateCategories,
 		&i.GateClassifiedAt,
+		&i.Source,
+		&i.CiState,
+		&i.MergeStatus,
+		&i.GateRequestDue,
+		&i.SyncedAt,
 	)
 	return i, err
 }
 
 const createRepo = `-- name: CreateRepo :one
-INSERT INTO repo (id, workspace_id, host_kind, external_id, clone_url, default_branch, auth_secret_id)
-VALUES ($1, $2, $3, $4, $5, $6, $7)
-RETURNING id, workspace_id, host_kind, external_id, clone_url, default_branch, auth_secret_id, created_at
+INSERT INTO repo (id, workspace_id, host_kind, external_id, clone_url, default_branch, auth_secret_id, evidence_trusted)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8::boolean)
+RETURNING id, workspace_id, host_kind, external_id, clone_url, default_branch, auth_secret_id, created_at, evidence_trusted
 `
 
 type CreateRepoParams struct {
-	ID            string  `json:"id"`
-	WorkspaceID   string  `json:"workspace_id"`
-	HostKind      string  `json:"host_kind"`
-	ExternalID    string  `json:"external_id"`
-	CloneUrl      string  `json:"clone_url"`
-	DefaultBranch string  `json:"default_branch"`
-	AuthSecretID  *string `json:"auth_secret_id"`
+	ID              string  `json:"id"`
+	WorkspaceID     string  `json:"workspace_id"`
+	HostKind        string  `json:"host_kind"`
+	ExternalID      string  `json:"external_id"`
+	CloneUrl        string  `json:"clone_url"`
+	DefaultBranch   string  `json:"default_branch"`
+	AuthSecretID    *string `json:"auth_secret_id"`
+	EvidenceTrusted bool    `json:"evidence_trusted"`
 }
 
+// evidence_trusted（MISON-45）：CI 证据回读与验收门分级的受信标记，**必传**——不走
+// narg 缺省，否则将来任何新调用点漏传就会默认建出一条"走正门"的受信行（评审 P3-4）。
+// 管理员预置/部署侧建库传 true；agent 在 PR 登记时自建的行由服务层显式传 false，
+// 不得作为 verified_by=ci 与 standard 分级的依据。列默认 TRUE 只兜 raw SQL 写入
+// （升级前的既有数据），见 migrations/0020。
 func (q *Queries) CreateRepo(ctx context.Context, arg CreateRepoParams) (Repo, error) {
 	row := q.db.QueryRow(ctx, createRepo,
 		arg.ID,
@@ -119,6 +136,7 @@ func (q *Queries) CreateRepo(ctx context.Context, arg CreateRepoParams) (Repo, e
 		arg.CloneUrl,
 		arg.DefaultBranch,
 		arg.AuthSecretID,
+		arg.EvidenceTrusted,
 	)
 	var i Repo
 	err := row.Scan(
@@ -130,6 +148,7 @@ func (q *Queries) CreateRepo(ctx context.Context, arg CreateRepoParams) (Repo, e
 		&i.DefaultBranch,
 		&i.AuthSecretID,
 		&i.CreatedAt,
+		&i.EvidenceTrusted,
 	)
 	return i, err
 }
@@ -228,7 +247,7 @@ func (q *Queries) GetActiveUnitByRun(ctx context.Context, arg GetActiveUnitByRun
 }
 
 const getFirstProjectRepo = `-- name: GetFirstProjectRepo :one
-SELECT r.id, r.workspace_id, r.host_kind, r.external_id, r.clone_url, r.default_branch, r.auth_secret_id, r.created_at FROM project_repo pr
+SELECT r.id, r.workspace_id, r.host_kind, r.external_id, r.clone_url, r.default_branch, r.auth_secret_id, r.created_at, r.evidence_trusted FROM project_repo pr
 JOIN repo r ON r.id = pr.repo_id AND r.workspace_id = pr.workspace_id
 WHERE pr.workspace_id = $1 AND pr.project_id = $2
 ORDER BY r.created_at
@@ -252,12 +271,13 @@ func (q *Queries) GetFirstProjectRepo(ctx context.Context, arg GetFirstProjectRe
 		&i.DefaultBranch,
 		&i.AuthSecretID,
 		&i.CreatedAt,
+		&i.EvidenceTrusted,
 	)
 	return i, err
 }
 
 const getLatestOpenPRRefByRun = `-- name: GetLatestOpenPRRefByRun :one
-SELECT id, workspace_id, repo_id, number, url, head_sha, base_sha, review_state, merged, created_at, run_id, merged_at, merged_by, head_sha_verified, gate_class, gate_categories, gate_classified_at FROM pr_ref
+SELECT id, workspace_id, repo_id, number, url, head_sha, base_sha, review_state, merged, created_at, run_id, merged_at, merged_by, head_sha_verified, gate_class, gate_categories, gate_classified_at, source, ci_state, merge_status, gate_request_due, synced_at FROM pr_ref
 WHERE workspace_id = $1 AND run_id = $2 AND merged = false
 ORDER BY created_at DESC
 LIMIT 1
@@ -290,12 +310,17 @@ func (q *Queries) GetLatestOpenPRRefByRun(ctx context.Context, arg GetLatestOpen
 		&i.GateClass,
 		&i.GateCategories,
 		&i.GateClassifiedAt,
+		&i.Source,
+		&i.CiState,
+		&i.MergeStatus,
+		&i.GateRequestDue,
+		&i.SyncedAt,
 	)
 	return i, err
 }
 
 const getPRRef = `-- name: GetPRRef :one
-SELECT id, workspace_id, repo_id, number, url, head_sha, base_sha, review_state, merged, created_at, run_id, merged_at, merged_by, head_sha_verified, gate_class, gate_categories, gate_classified_at FROM pr_ref WHERE workspace_id = $1 AND id = $2
+SELECT id, workspace_id, repo_id, number, url, head_sha, base_sha, review_state, merged, created_at, run_id, merged_at, merged_by, head_sha_verified, gate_class, gate_categories, gate_classified_at, source, ci_state, merge_status, gate_request_due, synced_at FROM pr_ref WHERE workspace_id = $1 AND id = $2
 `
 
 type GetPRRefParams struct {
@@ -324,12 +349,17 @@ func (q *Queries) GetPRRef(ctx context.Context, arg GetPRRefParams) (PrRef, erro
 		&i.GateClass,
 		&i.GateCategories,
 		&i.GateClassifiedAt,
+		&i.Source,
+		&i.CiState,
+		&i.MergeStatus,
+		&i.GateRequestDue,
+		&i.SyncedAt,
 	)
 	return i, err
 }
 
 const getPRRefByRepoNumber = `-- name: GetPRRefByRepoNumber :one
-SELECT id, workspace_id, repo_id, number, url, head_sha, base_sha, review_state, merged, created_at, run_id, merged_at, merged_by, head_sha_verified, gate_class, gate_categories, gate_classified_at FROM pr_ref WHERE workspace_id = $1 AND repo_id = $2 AND number = $3
+SELECT id, workspace_id, repo_id, number, url, head_sha, base_sha, review_state, merged, created_at, run_id, merged_at, merged_by, head_sha_verified, gate_class, gate_categories, gate_classified_at, source, ci_state, merge_status, gate_request_due, synced_at FROM pr_ref WHERE workspace_id = $1 AND repo_id = $2 AND number = $3
 `
 
 type GetPRRefByRepoNumberParams struct {
@@ -359,12 +389,17 @@ func (q *Queries) GetPRRefByRepoNumber(ctx context.Context, arg GetPRRefByRepoNu
 		&i.GateClass,
 		&i.GateCategories,
 		&i.GateClassifiedAt,
+		&i.Source,
+		&i.CiState,
+		&i.MergeStatus,
+		&i.GateRequestDue,
+		&i.SyncedAt,
 	)
 	return i, err
 }
 
 const getPRRefForUpdate = `-- name: GetPRRefForUpdate :one
-SELECT id, workspace_id, repo_id, number, url, head_sha, base_sha, review_state, merged, created_at, run_id, merged_at, merged_by, head_sha_verified, gate_class, gate_categories, gate_classified_at FROM pr_ref WHERE workspace_id = $1 AND id = $2 FOR UPDATE
+SELECT id, workspace_id, repo_id, number, url, head_sha, base_sha, review_state, merged, created_at, run_id, merged_at, merged_by, head_sha_verified, gate_class, gate_categories, gate_classified_at, source, ci_state, merge_status, gate_request_due, synced_at FROM pr_ref WHERE workspace_id = $1 AND id = $2 FOR UPDATE
 `
 
 type GetPRRefForUpdateParams struct {
@@ -393,13 +428,18 @@ func (q *Queries) GetPRRefForUpdate(ctx context.Context, arg GetPRRefForUpdatePa
 		&i.GateClass,
 		&i.GateCategories,
 		&i.GateClassifiedAt,
+		&i.Source,
+		&i.CiState,
+		&i.MergeStatus,
+		&i.GateRequestDue,
+		&i.SyncedAt,
 	)
 	return i, err
 }
 
 const getRepo = `-- name: GetRepo :one
 
-SELECT id, workspace_id, host_kind, external_id, clone_url, default_branch, auth_secret_id, created_at FROM repo WHERE workspace_id = $1 AND id = $2
+SELECT id, workspace_id, host_kind, external_id, clone_url, default_branch, auth_secret_id, created_at, evidence_trusted FROM repo WHERE workspace_id = $1 AND id = $2
 `
 
 type GetRepoParams struct {
@@ -420,12 +460,13 @@ func (q *Queries) GetRepo(ctx context.Context, arg GetRepoParams) (Repo, error) 
 		&i.DefaultBranch,
 		&i.AuthSecretID,
 		&i.CreatedAt,
+		&i.EvidenceTrusted,
 	)
 	return i, err
 }
 
 const getRepoByExternal = `-- name: GetRepoByExternal :one
-SELECT id, workspace_id, host_kind, external_id, clone_url, default_branch, auth_secret_id, created_at FROM repo WHERE workspace_id = $1 AND host_kind = $2 AND external_id = $3
+SELECT id, workspace_id, host_kind, external_id, clone_url, default_branch, auth_secret_id, created_at, evidence_trusted FROM repo WHERE workspace_id = $1 AND host_kind = $2 AND external_id = $3
 `
 
 type GetRepoByExternalParams struct {
@@ -446,6 +487,7 @@ func (q *Queries) GetRepoByExternal(ctx context.Context, arg GetRepoByExternalPa
 		&i.DefaultBranch,
 		&i.AuthSecretID,
 		&i.CreatedAt,
+		&i.EvidenceTrusted,
 	)
 	return i, err
 }
@@ -480,8 +522,119 @@ func (q *Queries) GetWorkspaceUnit(ctx context.Context, arg GetWorkspaceUnitPara
 	return i, err
 }
 
+const listGateDuePRRefsByRun = `-- name: ListGateDuePRRefsByRun :many
+SELECT id, workspace_id, repo_id, number, url, head_sha, base_sha, review_state, merged, created_at, run_id, merged_at, merged_by, head_sha_verified, gate_class, gate_categories, gate_classified_at, source, ci_state, merge_status, gate_request_due, synced_at FROM pr_ref
+WHERE workspace_id = $1 AND run_id = $2 AND gate_request_due = true
+ORDER BY created_at DESC
+`
+
+type ListGateDuePRRefsByRunParams struct {
+	WorkspaceID string  `json:"workspace_id"`
+	RunID       *string `json:"run_id"`
+}
+
+func (q *Queries) ListGateDuePRRefsByRun(ctx context.Context, arg ListGateDuePRRefsByRunParams) ([]PrRef, error) {
+	rows, err := q.db.Query(ctx, listGateDuePRRefsByRun, arg.WorkspaceID, arg.RunID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []PrRef{}
+	for rows.Next() {
+		var i PrRef
+		if err := rows.Scan(
+			&i.ID,
+			&i.WorkspaceID,
+			&i.RepoID,
+			&i.Number,
+			&i.Url,
+			&i.HeadSha,
+			&i.BaseSha,
+			&i.ReviewState,
+			&i.Merged,
+			&i.CreatedAt,
+			&i.RunID,
+			&i.MergedAt,
+			&i.MergedBy,
+			&i.HeadShaVerified,
+			&i.GateClass,
+			&i.GateCategories,
+			&i.GateClassifiedAt,
+			&i.Source,
+			&i.CiState,
+			&i.MergeStatus,
+			&i.GateRequestDue,
+			&i.SyncedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listOpenPRRefsByRepo = `-- name: ListOpenPRRefsByRepo :many
+SELECT id, workspace_id, repo_id, number, url, head_sha, base_sha, review_state, merged, created_at, run_id, merged_at, merged_by, head_sha_verified, gate_class, gate_categories, gate_classified_at, source, ci_state, merge_status, gate_request_due, synced_at FROM pr_ref
+WHERE workspace_id = $1 AND repo_id = $2 AND merged = false
+ORDER BY created_at DESC
+LIMIT $3
+`
+
+type ListOpenPRRefsByRepoParams struct {
+	WorkspaceID string `json:"workspace_id"`
+	RepoID      string `json:"repo_id"`
+	Limit       int32  `json:"limit"`
+}
+
+// 读回循环的取数面：仓库内未合并 PR（有上限，防单仓 PR 风暴拖住一轮泵）。
+func (q *Queries) ListOpenPRRefsByRepo(ctx context.Context, arg ListOpenPRRefsByRepoParams) ([]PrRef, error) {
+	rows, err := q.db.Query(ctx, listOpenPRRefsByRepo, arg.WorkspaceID, arg.RepoID, arg.Limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []PrRef{}
+	for rows.Next() {
+		var i PrRef
+		if err := rows.Scan(
+			&i.ID,
+			&i.WorkspaceID,
+			&i.RepoID,
+			&i.Number,
+			&i.Url,
+			&i.HeadSha,
+			&i.BaseSha,
+			&i.ReviewState,
+			&i.Merged,
+			&i.CreatedAt,
+			&i.RunID,
+			&i.MergedAt,
+			&i.MergedBy,
+			&i.HeadShaVerified,
+			&i.GateClass,
+			&i.GateCategories,
+			&i.GateClassifiedAt,
+			&i.Source,
+			&i.CiState,
+			&i.MergeStatus,
+			&i.GateRequestDue,
+			&i.SyncedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listPRRefsByRun = `-- name: ListPRRefsByRun :many
-SELECT id, workspace_id, repo_id, number, url, head_sha, base_sha, review_state, merged, created_at, run_id, merged_at, merged_by, head_sha_verified, gate_class, gate_categories, gate_classified_at FROM pr_ref WHERE workspace_id = $1 AND run_id = $2 ORDER BY created_at DESC
+SELECT id, workspace_id, repo_id, number, url, head_sha, base_sha, review_state, merged, created_at, run_id, merged_at, merged_by, head_sha_verified, gate_class, gate_categories, gate_classified_at, source, ci_state, merge_status, gate_request_due, synced_at FROM pr_ref WHERE workspace_id = $1 AND run_id = $2 ORDER BY created_at DESC
 `
 
 type ListPRRefsByRunParams struct {
@@ -516,6 +669,11 @@ func (q *Queries) ListPRRefsByRun(ctx context.Context, arg ListPRRefsByRunParams
 			&i.GateClass,
 			&i.GateCategories,
 			&i.GateClassifiedAt,
+			&i.Source,
+			&i.CiState,
+			&i.MergeStatus,
+			&i.GateRequestDue,
+			&i.SyncedAt,
 		); err != nil {
 			return nil, err
 		}
@@ -528,7 +686,7 @@ func (q *Queries) ListPRRefsByRun(ctx context.Context, arg ListPRRefsByRunParams
 }
 
 const listRepos = `-- name: ListRepos :many
-SELECT id, workspace_id, host_kind, external_id, clone_url, default_branch, auth_secret_id, created_at FROM repo WHERE workspace_id = $1 ORDER BY created_at LIMIT $2 OFFSET $3
+SELECT id, workspace_id, host_kind, external_id, clone_url, default_branch, auth_secret_id, created_at, evidence_trusted FROM repo WHERE workspace_id = $1 ORDER BY created_at LIMIT $2 OFFSET $3
 `
 
 type ListReposParams struct {
@@ -555,6 +713,7 @@ func (q *Queries) ListRepos(ctx context.Context, arg ListReposParams) ([]Repo, e
 			&i.DefaultBranch,
 			&i.AuthSecretID,
 			&i.CreatedAt,
+			&i.EvidenceTrusted,
 		); err != nil {
 			return nil, err
 		}
@@ -621,9 +780,11 @@ func (q *Queries) ListWorkspaceUnits(ctx context.Context, arg ListWorkspaceUnits
 
 const markPRRefHeadVerified = `-- name: MarkPRRefHeadVerified :one
 UPDATE pr_ref
-SET head_sha_verified = true
+SET head_sha_verified = true,
+    ci_state = 'success',
+    synced_at = now()
 WHERE workspace_id = $1 AND id = $2
-RETURNING id, workspace_id, repo_id, number, url, head_sha, base_sha, review_state, merged, created_at, run_id, merged_at, merged_by, head_sha_verified, gate_class, gate_categories, gate_classified_at
+RETURNING id, workspace_id, repo_id, number, url, head_sha, base_sha, review_state, merged, created_at, run_id, merged_at, merged_by, head_sha_verified, gate_class, gate_categories, gate_classified_at, source, ci_state, merge_status, gate_request_due, synced_at
 `
 
 type MarkPRRefHeadVerifiedParams struct {
@@ -631,6 +792,8 @@ type MarkPRRefHeadVerifiedParams struct {
 	ID          string `json:"id"`
 }
 
+// 证据核验通过（该 head 的 CI 为 success）时同写 ci_state（MISON-43：
+// run.done 链上的 CI 结论也要在 PR 行可见，不止 run.evidence）。
 func (q *Queries) MarkPRRefHeadVerified(ctx context.Context, arg MarkPRRefHeadVerifiedParams) (PrRef, error) {
 	row := q.db.QueryRow(ctx, markPRRefHeadVerified, arg.WorkspaceID, arg.ID)
 	var i PrRef
@@ -652,6 +815,11 @@ func (q *Queries) MarkPRRefHeadVerified(ctx context.Context, arg MarkPRRefHeadVe
 		&i.GateClass,
 		&i.GateCategories,
 		&i.GateClassifiedAt,
+		&i.Source,
+		&i.CiState,
+		&i.MergeStatus,
+		&i.GateRequestDue,
+		&i.SyncedAt,
 	)
 	return i, err
 }
@@ -664,7 +832,7 @@ SET merged = true,
     merged_by = $4,
     head_sha_verified = true
 WHERE workspace_id = $1 AND id = $2
-RETURNING id, workspace_id, repo_id, number, url, head_sha, base_sha, review_state, merged, created_at, run_id, merged_at, merged_by, head_sha_verified, gate_class, gate_categories, gate_classified_at
+RETURNING id, workspace_id, repo_id, number, url, head_sha, base_sha, review_state, merged, created_at, run_id, merged_at, merged_by, head_sha_verified, gate_class, gate_categories, gate_classified_at, source, ci_state, merge_status, gate_request_due, synced_at
 `
 
 type MarkPRRefMergedParams struct {
@@ -700,6 +868,188 @@ func (q *Queries) MarkPRRefMerged(ctx context.Context, arg MarkPRRefMergedParams
 		&i.GateClass,
 		&i.GateCategories,
 		&i.GateClassifiedAt,
+		&i.Source,
+		&i.CiState,
+		&i.MergeStatus,
+		&i.GateRequestDue,
+		&i.SyncedAt,
+	)
+	return i, err
+}
+
+const markPRRefMergedOnHost = `-- name: MarkPRRefMergedOnHost :one
+UPDATE pr_ref
+SET merged = true,
+    review_state = 'merged',
+    merged_at = COALESCE($1::timestamptz, now()),
+    merged_by = $2
+WHERE workspace_id = $3 AND id = $4
+RETURNING id, workspace_id, repo_id, number, url, head_sha, base_sha, review_state, merged, created_at, run_id, merged_at, merged_by, head_sha_verified, gate_class, gate_categories, gate_classified_at, source, ci_state, merge_status, gate_request_due, synced_at
+`
+
+type MarkPRRefMergedOnHostParams struct {
+	MergedAt    *time.Time `json:"merged_at"`
+	MergedBy    *string    `json:"merged_by"`
+	WorkspaceID string     `json:"workspace_id"`
+	ID          string     `json:"id"`
+}
+
+// 托管侧人工合并回流（平台合并门外的事实）：merged/review_state/merged_at 落库；
+// merged_by 仅在托管账号能映射到平台用户时填，映射不到留 NULL（不冒充）。
+// 与 MarkPRRefMerged 分开：平台合并门会同时核证据并推 run 终态，这里只记 PR 事实。
+func (q *Queries) MarkPRRefMergedOnHost(ctx context.Context, arg MarkPRRefMergedOnHostParams) (PrRef, error) {
+	row := q.db.QueryRow(ctx, markPRRefMergedOnHost,
+		arg.MergedAt,
+		arg.MergedBy,
+		arg.WorkspaceID,
+		arg.ID,
+	)
+	var i PrRef
+	err := row.Scan(
+		&i.ID,
+		&i.WorkspaceID,
+		&i.RepoID,
+		&i.Number,
+		&i.Url,
+		&i.HeadSha,
+		&i.BaseSha,
+		&i.ReviewState,
+		&i.Merged,
+		&i.CreatedAt,
+		&i.RunID,
+		&i.MergedAt,
+		&i.MergedBy,
+		&i.HeadShaVerified,
+		&i.GateClass,
+		&i.GateCategories,
+		&i.GateClassifiedAt,
+		&i.Source,
+		&i.CiState,
+		&i.MergeStatus,
+		&i.GateRequestDue,
+		&i.SyncedAt,
+	)
+	return i, err
+}
+
+const setPRRefClosed = `-- name: SetPRRefClosed :one
+UPDATE pr_ref
+SET review_state = 'closed'
+WHERE workspace_id = $1 AND id = $2
+RETURNING id, workspace_id, repo_id, number, url, head_sha, base_sha, review_state, merged, created_at, run_id, merged_at, merged_by, head_sha_verified, gate_class, gate_categories, gate_classified_at, source, ci_state, merge_status, gate_request_due, synced_at
+`
+
+type SetPRRefClosedParams struct {
+	WorkspaceID string `json:"workspace_id"`
+	ID          string `json:"id"`
+}
+
+// 托管侧关闭 PR 回流：run 不进终态（打回仍是人的动作），这里只记 PR 事实。
+func (q *Queries) SetPRRefClosed(ctx context.Context, arg SetPRRefClosedParams) (PrRef, error) {
+	row := q.db.QueryRow(ctx, setPRRefClosed, arg.WorkspaceID, arg.ID)
+	var i PrRef
+	err := row.Scan(
+		&i.ID,
+		&i.WorkspaceID,
+		&i.RepoID,
+		&i.Number,
+		&i.Url,
+		&i.HeadSha,
+		&i.BaseSha,
+		&i.ReviewState,
+		&i.Merged,
+		&i.CreatedAt,
+		&i.RunID,
+		&i.MergedAt,
+		&i.MergedBy,
+		&i.HeadShaVerified,
+		&i.GateClass,
+		&i.GateCategories,
+		&i.GateClassifiedAt,
+		&i.Source,
+		&i.CiState,
+		&i.MergeStatus,
+		&i.GateRequestDue,
+		&i.SyncedAt,
+	)
+	return i, err
+}
+
+const setPRRefGateDue = `-- name: SetPRRefGateDue :exec
+
+UPDATE pr_ref SET gate_request_due = $3
+WHERE workspace_id = $1 AND id = $2
+`
+
+type SetPRRefGateDueParams struct {
+	WorkspaceID    string `json:"workspace_id"`
+	ID             string `json:"id"`
+	GateRequestDue bool   `json:"gate_request_due"`
+}
+
+// ---------------------------------------------------------------- MISON-43 pr.created 与状态回流
+// 关键路径（critical|unknown）PR 登记时 run 还未进 review：置延迟触发标记，
+// run 进 review 的事务里补发第二路评审请求（MISON-39 的请求绑定"带证据的产出"）。
+func (q *Queries) SetPRRefGateDue(ctx context.Context, arg SetPRRefGateDueParams) error {
+	_, err := q.db.Exec(ctx, setPRRefGateDue, arg.WorkspaceID, arg.ID, arg.GateRequestDue)
+	return err
+}
+
+const setPRRefSyncSnapshot = `-- name: SetPRRefSyncSnapshot :exec
+UPDATE pr_ref
+SET ci_state    = COALESCE($1::text, ci_state),
+    merge_status = COALESCE($2::text, merge_status),
+    synced_at   = now()
+WHERE workspace_id = $3 AND id = $4
+`
+
+type SetPRRefSyncSnapshotParams struct {
+	CiState     *string `json:"ci_state"`
+	MergeStatus *string `json:"merge_status"`
+	WorkspaceID string  `json:"workspace_id"`
+	ID          string  `json:"id"`
+}
+
+// 状态回流的可信源快照：ci_state/merge_status/synced_at 只会由服务端 VCS 读回写入。
+// 参数可空即"本次读回该项无结论"，与"未变"区分：调用方只在值变化时带上。
+func (q *Queries) SetPRRefSyncSnapshot(ctx context.Context, arg SetPRRefSyncSnapshotParams) error {
+	_, err := q.db.Exec(ctx, setPRRefSyncSnapshot,
+		arg.CiState,
+		arg.MergeStatus,
+		arg.WorkspaceID,
+		arg.ID,
+	)
+	return err
+}
+
+const setRepoEvidenceTrusted = `-- name: SetRepoEvidenceTrusted :one
+UPDATE repo SET evidence_trusted = $3
+WHERE workspace_id = $1 AND id = $2
+RETURNING id, workspace_id, host_kind, external_id, clone_url, default_branch, auth_secret_id, created_at, evidence_trusted
+`
+
+type SetRepoEvidenceTrustedParams struct {
+	WorkspaceID     string `json:"workspace_id"`
+	ID              string `json:"id"`
+	EvidenceTrusted bool   `json:"evidence_trusted"`
+}
+
+// MISON-45：管理员（gate.trust_config 口径）经 POST /repos/{id}/verify、token 校验通过
+// 且该行已绑定托管凭据（auth_secret_id 非空）时，把 repo 转正为受信证据源；
+// 只改这一列，不动其它字段。
+func (q *Queries) SetRepoEvidenceTrusted(ctx context.Context, arg SetRepoEvidenceTrustedParams) (Repo, error) {
+	row := q.db.QueryRow(ctx, setRepoEvidenceTrusted, arg.WorkspaceID, arg.ID, arg.EvidenceTrusted)
+	var i Repo
+	err := row.Scan(
+		&i.ID,
+		&i.WorkspaceID,
+		&i.HostKind,
+		&i.ExternalID,
+		&i.CloneUrl,
+		&i.DefaultBranch,
+		&i.AuthSecretID,
+		&i.CreatedAt,
+		&i.EvidenceTrusted,
 	)
 	return i, err
 }
@@ -802,9 +1152,10 @@ UPDATE pr_ref
 SET url = $3,
     head_sha = $4,
     base_sha = $5,
-    head_sha_verified = false
+    head_sha_verified = false,
+    ci_state = NULL
 WHERE workspace_id = $1 AND id = $2
-RETURNING id, workspace_id, repo_id, number, url, head_sha, base_sha, review_state, merged, created_at, run_id, merged_at, merged_by, head_sha_verified, gate_class, gate_categories, gate_classified_at
+RETURNING id, workspace_id, repo_id, number, url, head_sha, base_sha, review_state, merged, created_at, run_id, merged_at, merged_by, head_sha_verified, gate_class, gate_categories, gate_classified_at, source, ci_state, merge_status, gate_request_due, synced_at
 `
 
 type UpdatePRRefHeadParams struct {
@@ -815,7 +1166,8 @@ type UpdatePRRefHeadParams struct {
 	BaseSha     *string `json:"base_sha"`
 }
 
-// PR 更新推送：head/base/url 变更新，旧的 head_sha_verified 作废。
+// PR 更新推送：head/base/url 变更新，旧的 head_sha_verified 作废；
+// ci_state 属于旧 head，一并清空（MISON-43：新 head 的结论必须由下一次读回给出）。
 func (q *Queries) UpdatePRRefHead(ctx context.Context, arg UpdatePRRefHeadParams) (PrRef, error) {
 	row := q.db.QueryRow(ctx, updatePRRefHead,
 		arg.WorkspaceID,
@@ -843,6 +1195,11 @@ func (q *Queries) UpdatePRRefHead(ctx context.Context, arg UpdatePRRefHeadParams
 		&i.GateClass,
 		&i.GateCategories,
 		&i.GateClassifiedAt,
+		&i.Source,
+		&i.CiState,
+		&i.MergeStatus,
+		&i.GateRequestDue,
+		&i.SyncedAt,
 	)
 	return i, err
 }

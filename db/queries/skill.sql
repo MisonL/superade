@@ -67,3 +67,9 @@ DELETE FROM agent_skill_binding WHERE workspace_id = $1 AND agent_id = $2;
 -- 整组替换第二步：空数组即"只删不增"（全解绑）。
 INSERT INTO agent_skill_binding (workspace_id, agent_id, skill_id)
 SELECT $1, $2, unnest(sqlc.arg('skill_ids')::text[]);
+
+-- name: CountSkillBindings :one
+-- 已绑定技能的正文是各绑定 agent 每次 run 的提示词输入（MISON-46）：PATCH 前数一遍
+-- 是否有人读它，决定是否走"仅真人创建者/管理员可改"的收紧。
+SELECT count(*) FROM agent_skill_binding
+WHERE workspace_id = $1 AND skill_id = $2;

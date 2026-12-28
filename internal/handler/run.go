@@ -7,6 +7,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/superade/superade/internal/authz"
 	"github.com/superade/superade/internal/domain"
 	"github.com/superade/superade/internal/httpx"
 	"github.com/superade/superade/internal/identity"
@@ -53,7 +54,7 @@ func (h *Handler) createRun(w http.ResponseWriter, r *http.Request, _ context.Co
 	if res.Replayed {
 		status = http.StatusOK
 	}
-	httpx.WriteJSON(w, status, h.runView(r.Context(), res.Run))
+	httpx.WriteJSON(w, status, h.runView(r.Context(), sub, res.Run))
 }
 
 type transitionReq struct {
@@ -101,7 +102,7 @@ func (h *Handler) transitionRun(w http.ResponseWriter, r *http.Request, _ contex
 		h.mapDomainError(r.Context(), w, err)
 		return
 	}
-	httpx.WriteJSON(w, http.StatusOK, h.runView(r.Context(), run))
+	httpx.WriteJSON(w, http.StatusOK, h.runView(r.Context(), sub, run))
 }
 
 type claimReq struct {
@@ -120,7 +121,7 @@ func (h *Handler) claimRun(w http.ResponseWriter, r *http.Request, _ context.Con
 		h.mapDomainError(r.Context(), w, err)
 		return
 	}
-	v := h.runView(r.Context(), res.Run)
+	v := h.runView(r.Context(), sub, res.Run)
 	v.LeaseEpoch = res.Lease.Epoch
 	v.LeaseExpiresAt = ts(res.Lease.ExpiresAt)
 	httpx.WriteJSON(w, http.StatusOK, v)
@@ -173,7 +174,7 @@ func (h *Handler) reviewRun(w http.ResponseWriter, r *http.Request, _ context.Co
 		h.mapDomainError(r.Context(), w, err)
 		return
 	}
-	httpx.WriteJSON(w, http.StatusOK, h.runView(r.Context(), run))
+	httpx.WriteJSON(w, http.StatusOK, h.runView(r.Context(), sub, run))
 }
 
 func (h *Handler) cancelRun(w http.ResponseWriter, r *http.Request, _ context.Context, p *identity.Principal) {
@@ -195,7 +196,7 @@ func (h *Handler) cancelRun(w http.ResponseWriter, r *http.Request, _ context.Co
 		h.mapDomainError(r.Context(), w, err)
 		return
 	}
-	httpx.WriteJSON(w, http.StatusOK, h.runView(r.Context(), run))
+	httpx.WriteJSON(w, http.StatusOK, h.runView(r.Context(), sub, run))
 }
 
 // interruptRun 打断 run 的当前执行（非终态）：落 interrupted 并下发 run.interrupt。
@@ -217,7 +218,7 @@ func (h *Handler) interruptRun(w http.ResponseWriter, r *http.Request, _ context
 		h.mapDomainError(r.Context(), w, err)
 		return
 	}
-	httpx.WriteJSON(w, http.StatusOK, h.runView(r.Context(), run))
+	httpx.WriteJSON(w, http.StatusOK, h.runView(r.Context(), sub, run))
 }
 
 func (h *Handler) getRun(w http.ResponseWriter, r *http.Request, _ context.Context, p *identity.Principal) {
@@ -227,7 +228,7 @@ func (h *Handler) getRun(w http.ResponseWriter, r *http.Request, _ context.Conte
 		h.mapDomainError(r.Context(), w, err)
 		return
 	}
-	httpx.WriteJSON(w, http.StatusOK, h.runView(r.Context(), run))
+	httpx.WriteJSON(w, http.StatusOK, h.runView(r.Context(), sub, run))
 }
 
 func (h *Handler) listRuns(w http.ResponseWriter, r *http.Request, _ context.Context, p *identity.Principal) {
@@ -242,7 +243,7 @@ func (h *Handler) listRuns(w http.ResponseWriter, r *http.Request, _ context.Con
 		h.mapDomainError(r.Context(), w, err)
 		return
 	}
-	httpx.WriteJSON(w, http.StatusOK, map[string]any{"items": runsToViews(r.Context(), h, rows)})
+	httpx.WriteJSON(w, http.StatusOK, map[string]any{"items": runsToViews(r.Context(), h, sub, rows)})
 }
 
 func (h *Handler) listIssueRuns(w http.ResponseWriter, r *http.Request, _ context.Context, p *identity.Principal) {
@@ -255,7 +256,7 @@ func (h *Handler) listIssueRuns(w http.ResponseWriter, r *http.Request, _ contex
 		h.mapDomainError(r.Context(), w, err)
 		return
 	}
-	httpx.WriteJSON(w, http.StatusOK, map[string]any{"items": runsToViews(r.Context(), h, rows)})
+	httpx.WriteJSON(w, http.StatusOK, map[string]any{"items": runsToViews(r.Context(), h, sub, rows)})
 }
 
 func (h *Handler) recoverExpired(w http.ResponseWriter, r *http.Request, _ context.Context, p *identity.Principal) {
@@ -306,18 +307,22 @@ func (h *Handler) listReviewDecisions(w http.ResponseWriter, r *http.Request, _ 
 
 // runView 补齐租约信息与合法后继状态，让调用方（含 UI 的 trigger-preview）
 // 不用自己复刻状态机就能知道"下一步能做什么"。
-func (h *Handler) runView(ctx context.Context, run sqlc.Run) runView {
+// MISON-47：租约信息只对 run 的归属 agent 外发——非归属 agent 读他人 run
+// （公开项目可读是 MISON-14 的既定语义）时不再拿到 lease_epoch/lease_expires_at，
+// 列表/详情曾是跨 agent 接管与无限续租他人租约的输入来源。人类 actor 照旧可见。
+func (h *Handler) runView(ctx context.Context, sub authz.Subject, run sqlc.Run) runView {
 	lease, err := h.domain.LeaseOf(ctx, run.ID)
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		lease = sqlc.Lease{}
 	}
-	return toRun(run, lease)
+	showLease := sub.ActorType != string(domain.ActorAgent) || run.AgentID == sub.ActorID
+	return toRun(run, lease, showLease)
 }
 
-func runsToViews(ctx context.Context, h *Handler, rows []sqlc.Run) []runView {
+func runsToViews(ctx context.Context, h *Handler, sub authz.Subject, rows []sqlc.Run) []runView {
 	items := make([]runView, 0, len(rows))
 	for _, x := range rows {
-		items = append(items, h.runView(ctx, x))
+		items = append(items, h.runView(ctx, sub, x))
 	}
 	return items
 }

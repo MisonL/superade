@@ -63,7 +63,14 @@ func (s *Service) acquireLeaseWithTTL(ctx context.Context, tx pgx.Tx, ws string,
 }
 
 // fence 校验 daemon 上报时携带的 epoch 是否仍是当前有效代次。
-func (s *Service) fence(ctx context.Context, tx pgx.Tx, run sqlc.Run, epoch *int64) error {
+// MISON-47：围栏按持有者身份核，不只比 epoch 数值——agent 维度核归属
+// （requireAgentOwnsRun，与 WS 数据面同一判定），runtime 维度核调用方声称的
+// runtime 与租约上记的持有者一致（WS 路径的声称值是连接绑定，REST 路径来自
+// 请求体，只在一致时放行；epoch 单独泄漏不再等于取得写入权）。
+func (s *Service) fence(ctx context.Context, tx pgx.Tx, sub authz.Subject, run sqlc.Run, epoch *int64, claimedRuntime string) error {
+	if err := requireAgentOwnsRun(sub, run); err != nil {
+		return err
+	}
 	q := sqlc.New(tx)
 	lease, err := q.GetLease(ctx, run.ID)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -72,6 +79,10 @@ func (s *Service) fence(ctx context.Context, tx pgx.Tx, run sqlc.Run, epoch *int
 	}
 	if err != nil {
 		return newError(httpStatusInternal, "get_lease", err.Error())
+	}
+	if claimedRuntime != "" && lease.RuntimeID != nil && *lease.RuntimeID != claimedRuntime {
+		return errConflict("fenced", "写入发起的 runtime 与租约持有者不符，拒绝").
+			withDetails("run_id", run.ID, "claimed_runtime", claimedRuntime, "lease_runtime", *lease.RuntimeID)
 	}
 	if !lease.ExpiresAt.After(s.now()) {
 		return errConflict("lease_expired", "租约已过期，run 会被回收重派").
@@ -112,6 +123,10 @@ type RenewLeaseInput struct {
 }
 
 // RenewLease 续租：CAS(run_id, epoch, runtime_id, 未过期)。0 行即代次失效。
+// MISON-47：补上与 WS 侧同一道归属门（agent 只能续自己名下 run 的租约），并补
+// guardRun（与其余 run 入口同口径的可见性）。runtime_id 不再接受调用方自带的新值：
+// 缺省按租约上记的当前持有者回执 CAS，显式携带时必须与持有者一致——续租永远是
+// "为现任持有者延长"，调用方无法借续租把租约改绑或替他人无限续住（过期回收要能触发）。
 func (s *Service) RenewLease(ctx context.Context, sub authz.Subject, runID string, in RenewLeaseInput) (sqlc.Lease, error) {
 	wsID, err := s.requireScope(sub)
 	if err != nil {
@@ -137,15 +152,25 @@ func (s *Service) RenewLease(ctx context.Context, sub authz.Subject, runID strin
 			}
 			return newError(httpStatusInternal, "get_run", err.Error())
 		}
+		if err := guardRun(ctx, q, wsID, sub, run); err != nil {
+			return err
+		}
+		if err := requireAgentOwnsRun(sub, run); err != nil {
+			return err
+		}
 		if !domain.WindingDown(run.State) {
 			// 取消中的 run 也要能续租：daemon 收进程树期间租约不能先过期被回收
 			// （MISON-41）。
 			return errConflict("lease_not_needed", "run 不在占用态，无需续租").
 				withDetails("state", run.State)
 		}
-		var rt *string
+		cur, err := q.GetLease(ctx, runID)
+		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return newError(httpStatusInternal, "get_lease", err.Error())
+		}
+		rt := cur.RuntimeID // 无租约行时为零值（nil）：CAS 0 行 → fenced，与旧行为一致
 		if in.RuntimeID != "" {
-			rt = optStr(in.RuntimeID)
+			rt = optStr(in.RuntimeID) // 显式回执：与持有者不一致时 CAS 0 行 → fenced
 		}
 		lease, err := q.RenewLease(ctx, sqlc.RenewLeaseParams{
 			RunID: runID, Epoch: in.Epoch, RuntimeID: rt,

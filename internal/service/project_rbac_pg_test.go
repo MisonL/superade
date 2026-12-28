@@ -36,6 +36,7 @@ func (h *harness) seedRepo(id string) sqlc.Repo {
 	r, err := h.q.CreateRepo(context.Background(), sqlc.CreateRepoParams{
 		ID: id, WorkspaceID: h.ws, HostKind: "gitlab", ExternalID: "grp/" + id,
 		CloneUrl: "https://gitlab.example.com/grp/" + id + ".git", DefaultBranch: "main",
+		EvidenceTrusted: true,
 	})
 	if err != nil {
 		h.t.Fatalf("create repo %s: %v", id, err)

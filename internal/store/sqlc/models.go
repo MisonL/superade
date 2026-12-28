@@ -376,6 +376,24 @@ type PrRef struct {
 	GateClass        *string    `json:"gate_class"`
 	GateCategories   []byte     `json:"gate_categories"`
 	GateClassifiedAt *time.Time `json:"gate_classified_at"`
+	Source           string     `json:"source"`
+	CiState          *string    `json:"ci_state"`
+	MergeStatus      *string    `json:"merge_status"`
+	GateRequestDue   bool       `json:"gate_request_due"`
+	SyncedAt         *time.Time `json:"synced_at"`
+}
+
+type PrSyncJob struct {
+	ID          string     `json:"id"`
+	WorkspaceID string     `json:"workspace_id"`
+	RepoID      string     `json:"repo_id"`
+	State       string     `json:"state"`
+	Attempts    int32      `json:"attempts"`
+	AvailableAt time.Time  `json:"available_at"`
+	LastError   *string    `json:"last_error"`
+	DoneAt      *time.Time `json:"done_at"`
+	CreatedAt   time.Time  `json:"created_at"`
+	UpdatedAt   time.Time  `json:"updated_at"`
 }
 
 type Project struct {
@@ -406,14 +424,15 @@ type ProjectRepo struct {
 }
 
 type Repo struct {
-	ID            string    `json:"id"`
-	WorkspaceID   string    `json:"workspace_id"`
-	HostKind      string    `json:"host_kind"`
-	ExternalID    string    `json:"external_id"`
-	CloneUrl      string    `json:"clone_url"`
-	DefaultBranch string    `json:"default_branch"`
-	AuthSecretID  *string   `json:"auth_secret_id"`
-	CreatedAt     time.Time `json:"created_at"`
+	ID              string    `json:"id"`
+	WorkspaceID     string    `json:"workspace_id"`
+	HostKind        string    `json:"host_kind"`
+	ExternalID      string    `json:"external_id"`
+	CloneUrl        string    `json:"clone_url"`
+	DefaultBranch   string    `json:"default_branch"`
+	AuthSecretID    *string   `json:"auth_secret_id"`
+	CreatedAt       time.Time `json:"created_at"`
+	EvidenceTrusted bool      `json:"evidence_trusted"`
 }
 
 type RepoWebhook struct {

@@ -71,6 +71,9 @@ const (
 	MarkerInterruptAck    = "interrupt_ack"    // daemon 已停执行体（run 挂起）
 	MarkerTruncated       = "truncated"        // 该条转录超限，已截断留痕
 	MarkerChunkIncomplete = "chunk_incomplete" // 服务端收尾核验发现分块台账有缺口（返修 N5）
+	// MISON-43：daemon 上报 PR / 状态回流读回 / 关键路径评审请求补发被业务拒绝。
+	MarkerPRReported   = "pr_reported"   // daemon pr.created 落进转录流（含 PR 身份）
+	MarkerGateDeferred = "gate_deferred" // 自动评审请求未发成（原因码可见，合并门仍 fail closed）
 )
 
 // ReplayUsage 是一条用量上报的逐段值。
@@ -616,10 +619,16 @@ func (s *Service) transcriptItem(ctx context.Context, q *sqlc.Queries, wsID stri
 	case "live_note":
 		it.Marker = MarkerSteer
 		var ln struct {
-			CommentID string `json:"comment_id"`
+			CommentID  string `json:"comment_id"`
+			AuthorType string `json:"author_type"`
+			AuthorID   string `json:"author_id"`
 		}
 		_ = json.Unmarshal(re.Payload, &ln)
 		text := "运行中注入（steer）"
+		// MISON-46：留痕要能看出是谁注入的（载荷里本来就记着作者，时间线上也点出来）。
+		if ln.AuthorType != "" || ln.AuthorID != "" {
+			text += fmt.Sprintf(" · 来源 %s:%s", ln.AuthorType, ln.AuthorID)
+		}
 		if ln.CommentID != "" {
 			// 正文在评论表；删过的评论只留引用。读不到不阻断回放（引用缺失可见）。
 			if cm, cerr := q.GetComment(ctx, sqlc.GetCommentParams{WorkspaceID: wsID, ID: ln.CommentID}); cerr == nil {
@@ -631,6 +640,38 @@ func (s *Service) transcriptItem(ctx context.Context, q *sqlc.Queries, wsID stri
 		it.Text = text
 	case "result":
 		it.Text = resultDigest(re.Payload)
+	case prReportKind:
+		// MISON-43：daemon 上报的 PR 身份节点——回放里直接读哪条 PR 经 daemon 通道
+		// 进了生命周期（url/number/head），不必翻审计链。
+		var rr struct {
+			URL      string `json:"url"`
+			Number   int64  `json:"number"`
+			HeadSHA  string `json:"head_sha"`
+			Provider string `json:"provider"`
+		}
+		_ = json.Unmarshal(re.Payload, &rr)
+		it.Marker = MarkerPRReported
+		it.Text = fmt.Sprintf("daemon 上报 PR !%d（%s，head %s，来源 %s）",
+			rr.Number, rr.URL, shortSHA(rr.HeadSHA), rr.Provider)
+	case "pr_sync":
+		var ps struct {
+			Changes   []string `json:"changes"`
+			PRNumber  int64    `json:"pr_number"`
+			HostState string   `json:"host_state"`
+			Trigger   string   `json:"trigger"`
+		}
+		_ = json.Unmarshal(re.Payload, &ps)
+		it.Marker = MarkerPR
+		it.Text = fmt.Sprintf("PR !%d 状态读回：%s（host=%s，触发 %s）",
+			ps.PRNumber, strings.Join(ps.Changes, ","), ps.HostState, ps.Trigger)
+	case runEventGateDeferred:
+		var gd struct {
+			PRNumber int64  `json:"pr_number"`
+			Code     string `json:"code"`
+		}
+		_ = json.Unmarshal(re.Payload, &gd)
+		it.Marker = MarkerGateDeferred
+		it.Text = fmt.Sprintf("关键路径评审请求自动发起被拒（PR !%d：%s）——补发标记保留，合并门前必须解决", gd.PRNumber, gd.Code)
 	default:
 		tool, text := extractToolText(re.Payload)
 		it.Tool = tool

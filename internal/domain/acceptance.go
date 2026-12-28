@@ -54,6 +54,14 @@ var CriticalPathCatalog = []GateRule{
 		"/middleware.go",
 		"/service/config.go", "/service/workspace.go", "/service/issue_context.go",
 		"/handler/preview.go", "/handler/resources.go", "/handler/routes.go", "/handler/daemonws.go",
+		// MISON-46：评审者输入面的实现点。绑定写面（skills.go + register_skills.go 的
+		// skill.bind_manage 挂载）、steer 主体判定与注入归属（comment.go / preview.go /
+		// domain/trigger.go / daemonio_steer.go）与 gate.trust_config 同属信任根：只改这些
+		// 文件的 PR 若被判 standard，「第二路读什么」就又回到实现方手里。preview.go 也点名：
+		// trigger-preview 与写路径必须同口径，单方面改预览同样能造出"看着能注入、实际被拦"
+		// 或反过来的绕过账面。
+		"/service/skills.go", "/handler/register_skills.go", "/service/preview.go",
+		"/service/comment.go", "/domain/trigger.go", "/service/daemonio_steer.go",
 	}},
 	{Category: CategoryMigrationDDL, Patterns: []string{
 		"migrations/", "/migration/", ".sql",

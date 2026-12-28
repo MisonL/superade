@@ -1,0 +1,33 @@
+-- MISON-45（关键路径证据与分级的受信源）：repo.evidence_trusted —— CI 证据回读与
+-- 验收门分级的受信标记。expand-only：一个带默认值的 NOT NULL 新列，旧行旧代码不受
+-- 影响；down 完整回滚。
+--
+-- 要堵的洞（MISON-39 复核发现）：POST /runs/{id}/pr 在项目没有 repo 绑定时会按
+-- agent 自带的 URL 自动建一条 repo 行（resolvePRRepo），host 不受任何白名单约束、
+-- 不带凭据、从未被管理员核验。此前 CI 证据回读（run.go verifyWithVCS）与分级快照
+-- （acceptance.go classifyPRGateAtRegister）都无条件把这条行指向的 host 当可信源，
+-- 于是实现 agent 拿自己的 token 就能在假 host 上凑出「pipeline=success +
+-- 非关键变更清单」的完整假记录，绕过 ADR-019 的整段验收门。与 MISON-35 入站验签、
+-- ADR-014「不信任内部网络」同一条原则：受信任的是管理员的配置动作，不是记录存在本身。
+--
+-- 口径：
+--   - 默认 TRUE：管理员预置的行（部署导入、既有数据）即受信，行为不变——
+--     现有 MISON-39 用例与既有部署零改动继续全绿；
+--   - agent 在 PR 登记时自建的行落 FALSE：服务层显式传值
+--     （internal/service/pr.go resolvePRRepo），不靠触发器或猜测；
+--   - 转正路径：管理员（workspace owner/admin 的真人）经 POST /repos/{id}/verify，
+--     token 校验通过 **且该行已绑定托管凭据（auth_secret_id 非空）** 时，服务层写
+--     TRUE（internal/service/inbound.go VerifyRepo）。凭据只由部署侧写入——代码里没有
+--     任何写 auth_secret_id 的入口，所以 agent 自建行的转正必须管理员先配凭据，
+--     堵住"对匿名可达的公共仓库 Ping 成功即把 agent 挑的 host 转正"。
+--     该授权动作与 gate.trust_config 同口径；verify 动词本身的 agent 可达收口在
+--     MISON-48，这里不依赖它：agent/member 调 verify 只会配 webhook，不会授信任。
+--   - 未受信 repo：证据回读一律拒绝 verified_by=ci（reason_code=repo_untrusted）、
+--     分级一律 unknown（fail closed，且不再向该 host 取变更清单）、agent 自合并拒绝。
+--     人工终审（人直接合并、human_override）不受影响——人是最高判定。
+-- 更严的部署可把「默认受信」收窄成「显式受信」（别跑无 WHERE 的全表 UPDATE：先数、
+-- 再按 workspace 分批，例 `SELECT count(*) FROM repo WHERE workspace_id = $1;` 后
+-- `UPDATE repo SET evidence_trusted = false WHERE workspace_id = $1 AND id = ANY($2);`），
+-- 然后逐库 verify。存量行里 `auth_secret_id IS NULL` 的那批优先复查——它们多半就是
+-- 漏洞窗口期 agent 自建的行。v0.2.0 之前的联调数据按需处理。
+ALTER TABLE repo ADD COLUMN evidence_trusted BOOLEAN NOT NULL DEFAULT TRUE;

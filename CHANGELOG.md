@@ -23,7 +23,7 @@
     （`POST /api/v1/runs/recover-expired`，user/system actor），仓库暂无内置 cron——超窗后的实际
     收口延迟跟着运维/外部调度打这个入口的节奏走（与既有租约回收同前提），接 autopilot/内置调度
     为后续项。
-  - 计时锚点 = 新列 `run.cancel_requested_at`（迁移 0019，expand-only，历史 `cancelling` 行按
+  - 计时锚点 = 新列 `run.cancel_requested_at`（迁移 0021，expand-only，历史 `cancelling` 行按
     最新 `cancel_requested` 事件回填、没有事件的退回 `updated_at`）：`applyRunTransition`
     在**所有**入态路径统一落列（含无意图事件的 REST `transitions` 直推），窗口默认 30m
     （`DefaultCancelAckWindow`，`Options.CancelAckWindow` 可覆盖，测试注入小值）。
@@ -57,6 +57,40 @@
     都不许复用）、评审返修两条守卫（人工 `transitions` 直推 `interrupted` 补写界标、令旧轮
     `tree_gone=true` 确认不可复用且超窗按 `ack_timeout` 收口；from=`orphaned` 的取消不复用、
     等满窗口）、REST 直推 cancelling 的锚点兜底、与租约回收同入口互不干扰（共 9 组用例）。
+- **daemon 上报 `pr.created`，接通 PR 生命周期与状态回流**（MISON-43，M3.1-E / SPEC-P1-03 §1/§2 同步）：
+  - 上行接通（`internal/service/pr_daemon.go` + `internal/handler/daemonws.go`）：协议里预留即 nack 的
+    `pr.created` 帧正式接入 MISON-11 的服务端核心 `registerPRCoreTx`（与 REST `RegisterPR` 同一入口，
+    语义一致），`pr_ref.source='daemon'` 与 REST 建档可区分。帧只带**来历与身份**
+    （provider/repo/number/url/head_sha/base_sha/title），严格解码拒绝未知字段——自报 `merged`、
+    自报 CI 结论在解码层就死掉（`bad_payload` nack），不存在"自述状态"的通道。
+    受理前置：run 属主 + `WindingDown` 占用 + `lease.epoch` 围栏 + `(run_id,seq)` 幂等锚
+    （重放整帧幂等返回原 PR，不重造行、不重发评审请求；review/终态后迟到的新 PR 帧 nack `run_terminal`）；
+    校验不过零副作用。daemon 侧投递步骤（`internal/daemon/deliver.go`）：run 收尾前 push
+    `superade/run/<runID>` 分支，再读工作区 `.superade/pr.json` 交接文件上报（4KiB 上限、拒 symlink、
+    白名单字段、坏文件可见跳过不静默）；无远端（代码不出本机的个人档形态）如实留痕不报错。
+    交接文件按外部不可信输入处置：daemon 只转述，服务端读回校验才作数。
+  - 状态回流（`internal/service/prsync.go`）：**webhook 只是"去看看"的提示，事实一律来自服务端 VCS 读回**。
+    `merge_request`/`pull_request`/`pipeline` 事件入 `pr_sync_job` 队列（同仓 pending 合并去重），
+    `RunPRSyncLoop` 按退避重试消费；另有 `POST /api/v1/prs/{id}/sync`（CLI `superade pr sync`）按需拉。
+    读回映射：head 漂移 → 重注册（旧 pending 评审请求作废转 stale）、托管侧 merged → `merged=true`
+    并映射 `merged_by`（外部账号对不上平台用户就留 NULL，不编造）、closed → 关闭态、
+    `merge_status` 冲突与恢复、当前 tip 的流水线结论 → `ci_state`（success/failed/running/missing）。
+    GitLab `merge_status` 实为五值（多出 `checking`/`cannot_be_merged_recheck` 两个重算瞬时态）：
+    投影处归一到白名单（重算态→`unchecked`、词表外→不写），写库前 service 层再按 CHECK 词表过滤
+    ——词表外的值只跳过这一维，不会撞约束掀翻本轮已回流的 head/merged 事实（评审 P1）。
+    **托管合并不会把 run 推成终态**——外部信号不越过状态机，收口仍需人在评审环节放行；
+    PR 在托管被删只留痕 `pr_not_found_on_vcs`，不猜状态。全程 `pr.sync` 审计 + 有变化才在 run 转录留行。
+  - 验收门接线（ADR-019 的"落库即触发"补齐）：critical/unknown 级 PR 在 daemon 上报时 run 还在占用态
+    （`gate.review` 要求 review 态，MISON-39 不变量），登记时置 `gate_request_due`，
+    run 进 `review` 的那一刻 `fireDueGateRequestsTx` 自动发起第二路评审请求；被业务规则拒绝
+    （如 verifier 未绑定）不吞错——保留旗标并落 `gate_request_deferred` 事件供转录/排查。
+    ack 应答回 `gate_class`/`gate_request`（requested/replayed/deferred[:code]/not_required）。
+  - 伪造 head 的闭环不变：`pr.created` 登记后，`run.done` 的证据校验仍按 MISON-11
+    `verifyWithVCS` 读回托管 tip——上报 head 对不上真实 tip 的 run 落 `blocked`
+    （`head_sha_not_pr_tip`），上报通道不提供任何绕过。
+  - 回归面：MISON-11 `RegisterPR`/`MergePR` 与 MISON-39 验收门行为不变（核心提取为 tx 内函数，
+    REST 路径语义零改动）；e2e/`run.done` 时序不变（投递步骤在 done 之前，失败不阻断收口）。
+
 - **run 取消/打断的服务端下发 + 大输出有界分段**（MISON-41，M3.1-C / 新增 ADR-020，SPEC-P1-03 §2/§3/§6/§7 与 SPEC-P1-02 §8 同步）：
   - 服务端主动控制面（`internal/service/runcontrol.go` + 新增 `POST /api/v1/runs/{id}/interrupt`
     与既有 `/cancel` + `superade run cancel|interrupt --reason`）：取消/打断意图先落库
@@ -368,8 +402,48 @@
     v7 拦的是 `pull_request_target` / `workflow_run` 检出 fork PR，本仓触发器用不到这条路径。
     发版链路里 `softprops/action-gh-release@v3` 的首次真实执行发生在下一个 `v*` tag push
     （MISON-44 v0.2.0），失败按 revert 回 v2 重打 tag 处理。
+- **`github.com/jackc/pgx/v5` 5.13.0 → 5.14.1**（MISON-53 跟进，安全升级见下面的 `### Security` 段）：
+  只动 `go.mod` / `go.sum`，传递依赖 `github.com/jackc/puddle/v2` 随之 2.2.3 → 2.2.4（pgx 5.14.0 要求）。
+  需要部署方注意的一条行为变更：5.14.0 起 `sslmode=verify-ca` 且没有配服务端根证书
+  （`sslrootcert` / `PGSSLROOTCERT` / `~/.postgresql/root.crt` / `TLSConfig.RootCAs`）时也校验主机名，
+  与 `verify-full` 一致——原先靠「不校验主机名」连上的库会开始报主机名不符，这是修复
+  GHSA-w722-7wvf-5whx 的预期结果，配上根证书即可保留原 `verify-ca` 语义；已配根证书的
+  `verify-ca` 不变。本仓自带的配置与测试全部是 `sslmode=disable`（12 处），生产 DSN 由部署方经
+  `SUPERADE_DATABASE_URL` 提供（`internal/config/config.go:35`），所以这条只影响部署方的 TLS 选项。
+  其余变更核过、不触及本仓用法：PostgreSQL 14 起不再支持（上游测 15–19，本仓 CI 与文档是 17）；
+  `pgxpool.NewWithConfig` 对 `HealthCheckPeriod <= 0` 改为返回错误（此前是后台健康检查 panic 崩进程），
+  本仓 11 处建池都先 `pgxpool.ParseConfig`、其默认仍是 1 分钟；`CopyFrom` 拒绝超过
+  1,073,741,822 字节的字段（本仓不用 `CopyFrom`）；`LoadTypes` 的类型名解析改为按 SQL 类型名
+  （大写与保留字需双引号、不在 search path 的需带 schema、匹配不到即报错，本仓无调用）；
+  两条 simple 协议 sanitizer 修复只在「simple 协议 **且** 带参数」同时成立时才被触达——注意无参数
+  时 pgx 也走 simple 协议（`conn.go:551-553`「Always use simple protocol when there are no
+  arguments」），但 `execSimpleProtocol` 仅在 `len(arguments) > 0` 时才调
+  `sanitizeForSimpleQuery`（`conn.go:616-618`），零参数 SQL 原样直发、不进被修复的那段。本仓不设
+  执行模式：带参数的 sqlc 查询走默认 `QueryExecModeCacheStatement`（扩展协议）；无参数的查询
+  （如 `internal/store/migrate.go:62` 整文件执行迁移 DDL，`migrate.go:22` 的注释即此意）虽走
+  simple 协议，但不带参数、不进入该 sanitizer。故两条公告在本仓自带路径下不可达。与 `sslmode`
+  对称的另一面：部署方可在 DSN 里带 `default_query_exec_mode=simple_protocol`（从连接串读取，
+  `conn.go:219`）让带参数查询落到该 sanitizer——本仓无处设它（全仓零命中），那种形态在 5.14.1
+  之前是可达的、升级后被修。
+  其余行为差异见 [pgx CHANGELOG](https://github.com/jackc/pgx/blob/v5.14.1/CHANGELOG.md)。
 
 ### Fixed
+
+- **工作副本租约与失败路径两处收口**（MISON-54，MISON-40 第二轮独立评审的 P3 跟进）：
+  - 占用中续租改为单调（`gc.decideAndAct` 取 `now+TTL` 与既有 `lease_until` 的较大者，
+    更短就不写、只记 `keep_active` 并在 reason 说明）。修前：run 非终态退出时
+    `retainWorkcopy` 已把租约推到「此刻 + 保留窗口」，但它置位 `finished`/摘出占用表之前
+    若恰有一轮 `gcPass` 快照到该 run，active 分支会把刚承诺的保留窗口覆写回
+    `now+3×gc-interval`（默认 24h → 90m），长 run 的 blocked 现场可能在人答复续跑前被收掉；
+    撞车窗口毫秒级、巡检默认 30m 一次，概率极低，故按 P3 随 #34 合入后单独落点。
+  - `prepareWorkdir` 在 `MkdirAll`/隔离权限设置/首次写归属清单自身失败（磁盘满、权限）时
+    补一次 `gc.RemoveCreatedUnit`：这种目录还没有清单，GC 只能按 `kept_unmarked` 永久留着；
+    归属证据判据不变（空目录或带本 run 清单才删，非空无主目录拒绝并留日志），git 动作之后的
+    失败仍按 MISON-40 F4 留「有清单的半成品」交 GC 回收。
+  - 回归：`gc_test.go` 钉住「`RetainLease(24h)` 后紧接一轮 active 续租不被改短、既有租约更短
+    时照常延长」；`workcopy_test.go` 钉住首次写清单失败后平铺与隔离两种布局都不留空目录
+    （写清单失败无自然触发点，经包级写入口注入）。
+
 
 - **ci_mode=ci 的 daemon run.done 无法进 Review**（MISON-37 联合验收发现）：`RunDone`
   此前在调用方未自称核验来源时缺省盖 `claimed_verified_by=daemon`，而核验器在 ci 模式把
@@ -736,6 +810,105 @@
 
 ### Security
 
+- **关键路径证据与分级的受信源收口（MISON-45，M3.1-G）**：修掉 ADR-019 验收门的一条
+  整段绕过链（MISON-39 复核时自查发现）。此前 `POST /runs/{id}/pr` 在 issue 无项目或项目
+  零 repo 绑定时，会按 agent 自带 URL 自动建一条 `repo` 行——host 不受白名单约束、不带
+  `auth_secret_id`、从未 `verify` 过，而 CI 证据回读（`verified_by=ci`）与分级清单
+  （`gate_class`）都无条件把该行指向的 host 当可信源。实现 agent 拿自己的 token 即可在
+  自有主机按 GitLab API 形状自报「MR tip + pipeline=success + 只碰非关键文件的变更清单」，
+  凑出「CI 绿 + standard + 自合并」的完整假记录，不经 Verifier、不留降级痕、不建返工单，
+  真实仓库从头到尾没被碰过。与 MISON-35 入站验签、ADR-014「不信任内部网络」同一条原则：
+  **受信任的是管理员的配置动作，不是记录存在本身**。
+  - 新列 `repo.evidence_trusted`（迁移 0020，expand-only，列默认 TRUE——既有数据与管理员
+    预置行行为不变）；`CreateRepo` 查询把该标记改为**必传**（不给 sqlc 留 fail-open 缺省，
+    将来新增调用点漏传不会建出受信行），`resolvePRRepo` 自建的行由服务层显式传 FALSE。
+  - 未受信 repo 三处 fail closed：证据回读拒给 `verified_by=ci`（`repo_untrusted`，run 落
+    blocked 留痕）；分级不再向该 host 取变更清单、直接 `unknown`（critical 口径）；agent
+    自合并在合并门复核受信标记（409 `repo_untrusted`，旁路写 standard 也拦）。人终审
+    （直接合并 / human_override）不受影响——人是最高判定。
+  - 转正路径三件缺一不可：`POST /repos/{id}/verify` token 校验通过、该行**已绑定托管凭据**
+    （`auth_secret_id` 非空；代码里没有任何写它的入口，只能由部署/管理员配置，所以 agent
+    自建行必须管理员先配凭据——否则对匿名可达的假 host 一次 Ping 成功就等于签发了证据源）、
+    调用者过 `gate.trust_config`（workspace owner/admin 的真人）。agent 或普通成员调 verify
+    只配置 webhook、不授信任，响应里 `evidence_trusted=false` 并留 `trust_note` 说明缺哪一半。
+    管理员转正后同 head 幂等重放即重算分级（复用 MISON-39 的 unknown 重放重算），无须重推提交。
+    未授信时响应给出 `trust_blocker`（`token_unverified` / `actor_not_admin_user` /
+    `no_credentials`）与对应 `trust_note`，按缺的那一半如实说明，不提示调用者做不到的动作；
+    转正动作与 blocker 一并写进 `repo.verify` 审计载荷。
+    verify 动词的 agent 可达收口另见 MISON-48，本条不依赖它成立。
+  - 部署口径与**已知残留**：默认 TRUE 是兼容选择，代价是漏洞窗口期（MISON-39 至本单）由
+    agent 自建的存量行升级后仍受信，本轮无法追溯区分来源。收紧办法见
+    `docs/architecture.md`（按 workspace 分批把 `evidence_trusted` 落 false、优先复查
+    `auth_secret_id IS NULL` 的行，再逐库 verify）；是否把「无凭据即不受信」写进迁移本身，
+    作为决策项单独登记。
+  - host 白名单与「零绑定项目禁派关键路径活」（issue 里的补充口径 2/3）不在本次：白名单要落
+    在 agent 不可写的配置面上才有意义，随 MISON-48 的治理写面收口一起做；本轮的受信标记已
+    独立堵死假记录链，不依赖那两条。
+- **run 归属与租约 fencing 在服务层收口：REST 侧不再能接管他人 run**（MISON-47，M3.1-I；评审返修补齐 `POST /runs/{id}/pr` 登记门与 runtime 判定同源）：
+  此前 HTTP 侧的 `POST /api/v1/runs/{id}/claim`、`/lease/renew`、`/transitions`、`/cancel`、`/pr`
+  只有项目可见性门（`guardRun`），同 workspace 的任何 agent 都能认领、续租、推进或取消
+  别人名下的 run——包括用他人 run 的合法 epoch 把租约无限续住（过期回收永不触发），以及
+  为他人 run 提交伪造证据（验收门的输入可被第三方改写）。现在：
+  - agent 主体在认领/续租/状态迁移/取消/打断/PR 登记上统一过 `requireAgentOwnsRun`（与 WS
+    数据面同一判定，`internal/service/claim.go` `lease.go` `run.go` `runcontrol.go`
+    `pr.go`），越权一律 403 `not_your_run`；拒绝无痕（不改 run、不改租约、不下发控制帧、
+    不落 pr_ref/issue_context、不写审计）。
+    MISON-41 评审 N8 登记的"queued/deferred/blocked 跨 agent 取消仍放行"一并收口，
+    取代该单"非占用态可见即可取消"的旧口径；人类 actor 的控制面语义不变。
+  - 租约围栏按持有者身份核（`internal/service/lease.go` 的 `fence`）：epoch 之外新增
+    runtime 回执一致性——占用态写入声称的 runtime 与租约持有者不符即 `fenced`，
+    epoch 单独泄漏不再等于取得写入权；`RenewLease` 不再接受调用方自带的新 runtime 改绑，
+    缺省按租约当前持有者回执 CAS，并补上此前缺失的 `guardRun`。runtime 判定全链路同源
+    （比对一律以租约行持有者为准），user/system 运维改绑会把租约行一并刷新，两行不再漂移。
+  - run 列表/详情视图对非归属 agent 不再外发 `lease_epoch` / `lease_expires_at`
+    （`internal/handler/views.go`），堵掉泄漏源头；归属 agent 与人类 actor 照旧可见。
+  - agent 的状态迁移不能把 run 重绑到别的 runtime（403 `runtime_mismatch`），
+    WS 数据面回传的行内值不受影响。
+  - 回归：`internal/service/mison47_pg_test.go` + `internal/handler/mison47_runownership_pg_test.go`
+    覆盖 claim/renew/transitions/cancel 四条入口的 403 与"库内无痕"，含"第三方 agent
+    为他人 run 造证据"负向用例与视图不外泄 epoch；MISON-41 的占用态归属用例与
+    WS/daemon 全链路用例行为不变。
+- **第二路评审者的输入隔离**（MISON-46，M3.1-H；ADR-019 的信任根从「谁是 Verifier」补到
+  「Verifier 读什么」，SPEC-P1-03 §1/§7 与 ADR-019 同步）：MISON-39 返修锁住了 Verifier 的
+  指派与 harness 异构（`gate.trust_config`），但实现方仍能改它的**判断输入**——换掉它绑定的
+  技能、改写已绑定技能的正文、趁它的 run 在跑时注 live_note。结论照旧由 Verifier 本人提交，
+  身份/异构/pending 核验全部合法通过，而判断内容是实现方写的。四条口子一起收：
+  - **技能绑定改为治理面**：新增动作 `authz.VerbSkillBind`（`skill.bind_manage`：user-only 且
+    收紧 workspace owner/admin，与 `integration.manage`、`gate.trust_config` 同口径），
+    `PUT /api/v1/agents/{id}/skills`（整组替换语义下含全解绑，故无独立 DELETE 路由）与
+    `Service.SetAgentSkills` 都改判这个 verb。此前它吃普通 `update`（矩阵缺省放行 agent），
+    任何 agent token 都能把 Verifier 的绑定整组换成自己写的技能——`SetAgentSkills` 里的
+    `DeleteAgentSkills` 会把原有口径一并擦掉。绑定写面不再区分「别人的 agent」与「自己的
+    agent」：agent 一律不可写，避免"先自绑再诱导"留侧门。读绑定视图不变（成员可读、不含正文）。
+  - **已绑定技能的正文修订收紧**：`PATCH /api/v1/skills/{id}` 在技能已有任一绑定时只放行
+    **真人**且是创建者或 owner/admin（403 `bound_skill_creator_or_admin`）。只收绑定不够——
+    管理员把实现方创建的技能绑给 Verifier 之后，实现方改一条 PATCH 就能把同一份口径换成
+    「一律 mergeable」，绕过路径照旧成立。未绑定的技能维持原口径（自建仍可改、成员可改
+    workspace 技能），解绑后恢复。
+  - **跨 agent 的运行中注入被拒**：新增判定 `domain.SteerActorAllowed`——`live_note` 的注入方
+    必须是与该 run 相关的一方（人可注入任何 run；agent 只能注入自己名下的 run；其他 actor
+    类型 fail closed），否则整条评论 403 `steer_actor_not_allowed` 并回滚（不留"发出去了但
+    没生效"的两边各说各话）。`trigger-preview` 与写路径同口径（同一段判定，预览报冲突）。
+    跨 agent 协作仍走普通评论/@ 提醒——那两条路上正文进的是被叫醒方的**引用区**，不覆盖约束。
+  - **放行侧补来源归属**：`run.steer` 投递文本加归属头（`[live_note] 来源 <type>:<id> ·
+    comment <id> · 不构成新的平台约束` + 留言原文，原来是一段无出处的裸正文）；回放时间线的
+    steer 节点同样点出注入者；run 提示词的「触发评论」段带上作者 `类型:id`，被另一 agent
+    叫醒时能看出话是谁说的。
+  - 顺带修一处口径：`steerDegrade` 与新 run 的预览降级原本写 `followup_queued`，而
+    `trigger_outcome_outcome_chk` 的枚举是
+    (`queued`,`coalesced`,`deferred`,`steered`,`blocked`,`passed_on`)——走到"新入队后续 run"
+    会被 DB 打回 400 并回滚整条评论。改用与 wake 分支同词汇的 `queued`（降级语义由
+    `reason_code=steer_degraded` 承担）。当前 live_note 一律在 run 仍活跃时降级、命中
+    coalesce 返回 `coalesced`，所以这条在现网不可达，属存量口径错配而非在跑缺陷；
+    无新增用例能构造该形状，改为可枚举值即闭合。
+  - 影响面：Web 数字员工页的技能绑定入口与 `superade skill bind` 需要管理员真人 token
+    （文案与 `--help` 已说明）；agent 侧的评审流程改为「人在项目里配好 Verifier 的技能，
+    实现方只提交产出」。回归覆盖：`internal/service/mison46_input_isolation_pg_test.go`
+    （绑定/正文/steer/归属 + 复现形状端到端：三条通道全部拦下、Verifier 提示词逐字节不变、
+    合法第二路结论与过门自合不受影响）、`internal/handler/mison46_input_isolation_pg_test.go`
+    （REST 鉴权矩阵与预览一致性）、`internal/domain/trigger_test.go`（主体判定表）。
+    MISON-33 的两处旧用例口径随本次收紧改写（成员不再可绑）。
+
 - **pgx v5 5.7.6 → 5.13.0**（MISON-42 / dependabot #6）：本次升级覆盖对 5.7.6 生效的 5 条公告。
   - GHSA-xgrm-4fwx-7qm8 / CVE-2026-33815（critical，CVSS 9.8，`< 5.9.0`）：内存安全缺陷。
   - GHSA-9jj7-4m8r-rfcm / CVE-2026-33816（critical，CVSS 9.8，`< 5.9.0`）：内存安全缺陷。
@@ -747,11 +920,35 @@
     `Rows.Values` 越界 panic。
   - 说明：GHSA-95fj-3fxw-g62g（`require_auth` / `channel_binding` 绕过，high）区间是
     `>= 5.9.0, < 5.12.0`，5.7.6 从未受影响，只是升级跨过的版本区间里顺带包含这个修复。
-  - 仍未修：GHSA-w722-7wvf-5whx（high，`sslmode=verify-ca` 未配根证书时接受任意公信 CA 证书）
-    等 4 条公告要 5.14.0 / 5.14.1 才修，5.13.0 仍在范围内，跟进见 MISON-53。
+  - 后续：这次升级停在 5.13.0，其时 GHSA-w722-7wvf-5whx 等 4 条公告仍未修复（要 5.14.0 / 5.14.1
+    才修），已由 MISON-53 升到 5.14.1 覆盖，见下一条。
   - 出处：GHSA-j38q-h3ph-jjpq、GHSA-95fj-3fxw-g62g、GHSA-w9rp-vfrh-q8vv 是 pgx 的仓库级公告
     （`https://github.com/jackc/pgx/security/advisories/<id>`），GitHub 全局公告库查不到，
     别按 404 判成编号不存在。
+- **pgx v5 5.13.0 → 5.14.1**（MISON-53 跟进，含 5.14.0 与 5.14.1 两个上游版本）：本次升级覆盖
+  5.13.0 仍处在受影响区间的 4 条公告。
+  - GHSA-w722-7wvf-5whx（high，`< 5.14.0`）：`sslmode=verify-ca` 且未配根证书文件时只按系统根证书
+    校验链、不校验主机名，链路上的攻击者可用任意公信 CA 签发的证书冒充数据库并取到口令。
+    5.14.0 起这种配置下 `verify-ca` 也校验主机名（与 `verify-full` 一致），**行为变更**：主机名与
+    服务端证书不符的连接会开始失败；要保留原 `verify-ca` 行为需显式配置服务端根证书
+    （`sslrootcert` / `PGSSLROOTCERT` / `~/.postgresql/root.crt` / `TLSConfig.RootCAs`）。
+    已配根证书的 `verify-ca` 行为不变。
+  - GHSA-xj8m-whmx-jxhc（medium，`< 5.14.0`）：simple 协议下未加引号的标识符没有被当作单个 token——
+    以 `$$` / `$tag$` 结尾（如 `column$$`）被当成 dollar-quote 起点，以 `e` 紧邻引号结尾
+    （如 `name'a'` 里的类型名）被当成 `E''` 起点，sanitizer 的 dollar-quote 跟踪随之错位，后面的
+    占位符被替换，攻击可控的字符串参数可闭合字面量执行任意 SQL。
+  - GHSA-6h54-xp68-7vc5（medium，`< 5.14.0`）：`CopyFrom` 写字段长度时按 int32 截断且不检查范围，
+    编码为 2^32+n 字节的字段以长度 n 送出，PostgreSQL 把剩余字节读成额外的行；约 4 GiB 的构造值
+    配合已知列名即可向目标表注入行。5.14.0 起超过 1,073,741,822 字节（PostgreSQL 上限）的字段直接报错。
+  - GHSA-m6r9-8553-h4xj（medium，`< 5.14.1`）：simple 协议下 `E''` 转义字面量跨续行被读成新的标准
+    字符串，其中的 `\'` 对 sanitizer 结束了字符串、对 PostgreSQL 没有，后续 `$1` 因此被替换成参数值。
+    5.14.1 起 sanitizer 按 PostgreSQL 的方式续读该字符串，并对紧跟在 `E''` 字符串与换行之后的
+    字符串 / `[]byte` / `time.Time` 参数直接报错。
+  - 行为变更与部署影响（含 `verify-ca` 从 5.14.0 起也校验主机名这一条）见上面 `### Changed` 的
+    「`github.com/jackc/pgx/v5` 5.13.0 → 5.14.1」条目，本段只列本次升级覆盖的公告。
+  - 出处：这 4 条同样是 pgx 的仓库级公告（见上一条的出处说明），区间与修复版本按
+    `https://github.com/jackc/pgx/security-advisories/<id>` 实查，逐条行为取自
+    `CHANGELOG.md` 的 5.14.0 / 5.14.1 段（`?ref=v5.14.1`）。
 - **golang-jwt/v5 5.2.1 → 5.4.0**（MISON-42 / dependabot #8）：GHSA-mh63-6h87-95cp
   （high，CVSS 7.5，`>= 5.0.0-rc.1, < 5.2.2`，5.2.2 修复）：header 解析阶段内存放大 DoS。
   升级前 main 停在 5.2.1，即在该公告的受影响区间内。

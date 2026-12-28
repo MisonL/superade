@@ -204,6 +204,17 @@ crypto/中间件）、数据库迁移 DDL（migrations/）、run 状态机与验
   harness 的建 agent、项目 Verifier 重绑三处。这两个字段若复用普通 `update`（矩阵缺省放行
   agent/system），实现方就能把自己的 harness 改成与 Verifier 不同、或把 Verifier 重绑到自己
   可控的 agent，等于自己签发「异构第二路」结论。项目的改名/可见性等普通字段不受该收紧影响。
+- **评审者的输入面同样只由人配置**（MISON-46）：锁住「谁是 Verifier」还不够，还得锁住
+  「它读什么」——否则结论仍由 Verifier 本人提交、身份/异构/pending 核验全绿，判断的内容却是
+  实现方写的。三处收口：① 技能绑定按 `authz.VerbSkillBind`（`skill.bind_manage`：user-only +
+  workspace owner/admin），`PUT /api/v1/agents/{id}/skills` 是整组替换（含全解绑），旧口径吃
+  普通 `update` 时任何 agent 都能把 Verifier 的绑定换成自己写的技能；② 技能一旦有绑定，正文
+  PATCH 只放行真人创建者或 owner/admin（`bound_skill_creator_or_admin`）——只收绑定会留下
+  「管理员绑好后再改写」的同效路径；③ `live_note` 的注入方必须是与该 run 相关的一方
+  （`domain.SteerActorAllowed`：人不限、agent 只能注自己名下的 run，其余 fail closed），跨 agent
+  注入整条 403 并回滚，`trigger-preview` 同口径。放行的注入一律带来源：`run.steer` 文本头部
+  标 `来源 <type>:<id> · comment <id>`、回放 steer 节点标注入者、run 提示词的触发评论段标作者。
+  读面不受影响（绑定视图与技能正文成员仍可读，Web/诊断要用）。
 - **换绑即撤销**：人把 `project.verifier_agent_id` 换掉（或清空）后，旧 Verifier 名下的授权
   必须同步失效，否则撤销只是账面——三处都按项目**现行**配置复核：幂等重放只认
   「同 head + 同现行 Verifier」，不符则旧 pending 置 `stale` 并开新行重新计时；
@@ -234,6 +245,33 @@ crypto/中间件）、数据库迁移 DDL（migrations/）、run 状态机与验
   （`internal/service/replay.go`）。托管侧 PR 评论走 `gate_pr_delivery` outbox：与降级状态
   同事务入队，只在合并事务提交成功后由投递循环（`MergePR` 即时补投 + `RunGateDeliveryLoop`
   周期兜底）送出，失败退避重试、触顶 `failed` 留 `last_error`——合并回滚绝不留下"已合并"假评论。
+- **证据与分级只读受信源（MISON-45）**：上面两条可信输入（CI 证据、分级清单）读的
+  都是 PR 所属 `repo` 行指向的 host，所以「这条 repo 行是谁建的」必须先于「它答什么」。
+  `POST /runs/{id}/pr` 在项目零绑定时会按 agent 自带 URL 自动建 repo 行——host 不受白名单
+  约束、无凭据、从未核验，若直接当 oracle，实现方拿自己的 token 就能在假 host 上按 GitLab
+  API 形状自报「pipeline=success + 只碰非关键文件」，凑出整条自合并记录。口径（对齐
+  MISON-35 入站验签与 ADR-014「不信任内部网络」）：**受信任的是管理员的配置动作，不是
+  记录存在本身**。落点 `repo.evidence_trusted`（迁移 0020，默认 TRUE——管理员预置行不变；
+  服务层自建行显式落 false）：
+  - 未受信 repo：证据回读直接拒（`repo_untrusted`，拿不到 `verified_by=ci`）、分级不调
+    该 host 直接落 `unknown`（fail closed）、合并门对 agent 再复核一次（409
+    `repo_untrusted`，即便快照被旁路写成 standard 也拦）；人终审不受该标记限制。
+  - 转正只认管理员动作，且三件缺一不可：`POST /repos/{id}/verify` token 校验通过、该
+    行已绑定托管凭据（`auth_secret_id` 非空——代码里没有任何写它的入口，只能由部署侧
+    配置，所以自建行必须管理员先配凭据；否则对匿名可达的公共仓库一次 Ping 成功就把
+    agent 挑好的 host 签发出了证据源）、调用者过 `gate.trust_config`（user 且 workspace
+    owner/admin）才写 TRUE；agent 或普通成员调 verify 只完成 webhook 配置、不授信
+    （verify 动词本身的 agent 可达收口在 MISON-48，本条不依赖它成立）。未授信时响应带
+    `trust_blocker`（`token_unverified` / `actor_not_admin_user` / `no_credentials`）与
+    对应 `trust_note`，按"缺哪一半"如实说——不给调用者提示它做不到的动作；转正与
+    blocker 都写进 `repo.verify` 审计载荷。P1a 生产只装配
+    GitLab/Gitee 适配器，`codeup/coding/generic_http` 的自建行 verify 必 422、因此恒
+    未受信——方向 fail closed，与「首批托管 GitLab+Gitee」一致。
+  - 幂等重放接住转正：unknown 是临时态，管理员 verify 后同 head 重登即重算分级（复用
+    MISON-39 的重放重算机制），无须重推提交。更严的部署可把「默认受信」收成「显式受信」：
+    别跑无 WHERE 的全表 UPDATE，先 `SELECT count(*) FROM repo WHERE workspace_id = $1`
+    数清影响行数，再按 workspace/分批把 `evidence_trusted` 落 false，然后逐库 verify；
+    存量行里 `auth_secret_id IS NULL` 的那批优先复查（多半就是漏洞窗口期自建的行）。
 - 人类终审口（review/done/human-override）不经这套门：人仍是最高判定，人工评审打回仍是
   user-only；验收门的自动返修派发走上面 `GateRejectAuthorized` 的服务端专用口。
 
@@ -244,19 +282,23 @@ crypto/中间件）、数据库迁移 DDL（migrations/）、run 状态机与验
   清单先于 git 动作落盘（失败留下的是有清单的半成品，GC 认得），回收成功后清清单并顺带删空的
   workspace 分区目录。回收只认带清单的目录；无清单目录一律保留并计入 `kept_unmarked`。
 - 路径在本 daemon 的布局里不等于目录是本 daemon 建的：准备阶段清理（`RemoveCreatedUnit`，隔离单元
-  失败路径）只在目录为空或带本 run 清单时递归删除；隔离布局接管既有目录同样要求「空目录或本 run
-  清单」——既有非空无主目录（旧版本崩溃留下的现场）显式失败、不写清单、不动内容。
+  失败路径，以及 `prepareWorkdir` 的 `MkdirAll`/首次写清单自身失败——那种目录还没有清单，
+  否则只能永远停在 `kept_unmarked`）只在目录为空或带本 run 清单时递归删除；隔离布局接管既有目录
+  同样要求「空目录或本 run 清单」——既有非空无主目录（旧版本崩溃留下的现场）显式失败、不写清单、
+  不动内容。
 - 终态即回收：`run.done` / `run.failed` 被服务端确认（ack）后，daemon 回收该 run 的
   worktree 注册（`git worktree remove --force`，失败退回删目录 + `git worktree prune`）、
   `superade/run/<runID>` 临时分支（先摘 worktree 再删分支）、目录与清单；证据（转录/用量/
   head_sha/测试退出码）此前已入服务端库，口径 = 证据仍在、工作副本可删。`run.done` 被拒
   （证据门未过 → blocked）或投递失败时**保留现场**——blocked 续跑复用同一副本（MISON-11）。
 - 孤儿巡检：daemon 启动即跑一轮、之后按 `GCInterval`（默认 30m，`--gc-interval` /
-  `SUPERADE_GC_INTERVAL`）巡检；占用中副本续租（`lease_until`，3×巡检间隔），租约过期且
+  `SUPERADE_GC_INTERVAL`）巡检；占用中副本续租（`lease_until`，3×巡检间隔）——续租单调，
+  只把租约往后推、不把既有更长租约改短，租约过期且
   距最近活动（清单创建时间与目录 mtime 较大者）超过保留窗口（默认 24h，`--gc-retention` /
   `SUPERADE_GC_RETENTION`）才回收。非终态退出（blocked / 断线 / 超时）保留的现场由 daemon 把
   租约推到「此刻 + 保留窗口」——窗口从进入保留状态起算，而不是从副本创建起算，所以
-  `--wall-timeout` 大于 `--gc-retention` 时 blocked 现场也不会在答复续跑前被收掉。
+  `--wall-timeout` 大于 `--gc-retention` 时 blocked 现场也不会在答复续跑前被收掉；
+  这一窗口不会被同时撞上的 active 续租覆写回 3×巡检间隔（MISON-54）。
 - 安全边界：根校验拒绝空值、文件系统根、用户主目录、根本身是 git 检出，且守卫跑在 symlink
   解析之后的路径上（指向 `$HOME` / 仓库根的 symlink 不能绕过）；symlink 不跟随、解析后越界的
   路径拒绝；分支删除只认清单里与 run 标识一致的 `superade/run/<runID>`。`git worktree prune`
@@ -267,6 +309,30 @@ crypto/中间件）、数据库迁移 DDL（migrations/）、run 状态机与验
 - 默认工作目录根固定为 `<TMPDIR>/superade-daemon`（不再每次进程随机 MkdirTemp），
   崩溃残留才能被下次启动的同一根收掉。
 
+## daemon 上报 PR 与状态回流（MISON-43）
+
+- `pr.created` 从"协议预留即 nack"接通为正式上行（`internal/service/pr_daemon.go`）：daemon 在
+  run 收尾前 push `superade/run/<runID>` 分支，再按工作区交接文件 `.superade/pr.json`
+  （4KiB 上限、拒 symlink、字段白名单、坏文件可见跳过）上报 PR 的**来历与身份**
+  （provider/repo/number/url/head_sha），与 REST `POST /runs/{id}/pr` 走同一个登记核心
+  `registerPRCoreTx`，`pr_ref.source` 区分建档通道。帧里没有任何状态字段——严格解码拒绝未知键，
+  daemon 或 harness 自报 `merged`/CI 结论在解码层即 `bad_payload`，自述永远不是证据。
+- 受理门：属主 + `WindingDown` 占用 + `lease.epoch` 围栏 + `(run_id, seq)` 幂等锚；重放整帧幂等
+  返回原 PR（不重造行、不重发评审请求），review/终态后迟到的新 PR 帧 nack `run_terminal`。
+  伪造 head 不受新通道影响：`run.done` 证据校验照旧以托管读回为准，head 对不上即 blocked。
+- 状态回流以**服务端 VCS 读回为唯一事实**（`internal/service/prsync.go`）：webhook 的
+  merge_request/pull_request/pipeline 事件只是提示，入 `pr_sync_job` 队列（同仓 pending 去重）
+  由 `RunPRSyncLoop` 按退避消费，或 `POST /api/v1/prs/{id}/sync` 按需拉（CLI `superade pr sync`）。
+  读回更新 head（漂移即重注册 + 旧 gate 请求作废转 stale）、托管 merged/closed、
+  merge_status 冲突与恢复、当前 tip 的流水线结论（`ci_state`）。GitLab `merge_status` 实际是
+  五值词表（`checking`/`cannot_be_merged_recheck` 是推送后重算的瞬时态），投影处归一到
+  `pr_ref` 白名单、service 写库前再过滤一道——词表外的值跳过不写，不撞 CHECK 回滚整轮回流（评审 P1）。
+  **托管侧合并不会把 run 推成
+  终态**——外部信号不越过状态机，收口仍需评审环节人工/验收门放行。
+- 验收门接线补上"落库即触发"的另一半：critical/unknown 级 PR 在 daemon 上报时 run 还在占用态
+  （`gate.review` 要求 review 态），登记置 `gate_request_due`，run 进 `review` 即自动发起第二路
+  评审请求；被业务规则拒绝则保留旗标并落 `gate_request_deferred` 事件留痕。
+
 ## 数据库
 
 - PostgreSQL 17；DDL 在 `migrations/NNNN_*.up.sql`（附 `.down.sql`）。已编号：`0001_init`、
@@ -274,7 +340,7 @@ crypto/中间件）、数据库迁移 DDL（migrations/）、run 状态机与验
   `0006_inbound_callback`、`0007_budget`、`0008_issue_context`、`0009_model_cost`、
   `0010_dashboard_indexes`（纯索引）、`0012_notification_inbox`、`0013_claim_record`、
   `0014_skill_content`、`0015_feishu_inbound`、`0016_feishu_outbound`、
-  `0017_acceptance_gate`、`0018_verifier_binding`。编号不回改已发布的；
+  `0017_acceptance_gate`、`0018_verifier_binding`、`0019_pr_report_backflow`、`0020_repo_evidence_trust`。编号不回改已发布的；
   新迁移按 MISON-5 分工表预留号（0011 归 MISON-27），并行 issue 不自挑编号。
   新增迁移要同时把 `*.up.sql` 追加进 `sqlc.yaml` 的 schema 列表（纯索引的可省），并跑 `sqlc vet && sqlc diff`。
 - 查询由 `sqlc` 从 `db/queries/*.sql` 生成到 `internal/store/sqlc`；修改后跑 `make sqlc` 并提交生成物。

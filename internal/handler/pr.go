@@ -100,7 +100,7 @@ func (h *Handler) mergePR(w http.ResponseWriter, r *http.Request, _ context.Cont
 	}
 	httpx.WriteJSON(w, http.StatusOK, map[string]any{
 		"pr":  toPR(pr),
-		"run": h.runView(r.Context(), run),
+		"run": h.runView(r.Context(), sub, run),
 	})
 }
 
@@ -128,4 +128,26 @@ func (h *Handler) getWorkspaceUnit(w http.ResponseWriter, r *http.Request, _ con
 		return
 	}
 	httpx.WriteJSON(w, http.StatusOK, toUnit(u))
+}
+
+// syncPR 处理 POST /api/v1/prs/{id}/sync（MISON-43 状态回流的手动刷新口）。
+// 每次调用都向托管平台读回 tip/状态/流水线并落快照——为了不让"刷新"变成 VCS
+// 读风暴，这里按 PR 限流（10/s 桶、20 突发）；入站事件泵走的队列路径不受此限。
+func (h *Handler) syncPR(w http.ResponseWriter, r *http.Request, _ context.Context, p *identity.Principal) {
+	key := "pr-sync|" + r.PathValue("id")
+	if h.syncLimiter != nil && !h.syncLimiter.Allow(key) {
+		httpx.WriteError(w, http.StatusTooManyRequests, httpx.CodeRateLimited,
+			"PR 读回过于频繁，稍后重试（事件泵会自动回流最新状态）", nil)
+		return
+	}
+	res, err := h.domain.SyncPRStatus(r.Context(), p.Subject(), r.PathValue("id"))
+	if err != nil {
+		h.mapDomainError(r.Context(), w, err)
+		return
+	}
+	httpx.WriteJSON(w, http.StatusOK, map[string]any{
+		"pr":      toPR(res.PR),
+		"changed": res.Changed,
+		"note":    res.Note,
+	})
 }

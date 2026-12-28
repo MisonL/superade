@@ -128,6 +128,13 @@ func (v DefaultVerifier) verifyWithVCS(ctx context.Context, q *sqlc.Queries, run
 		}
 		return Verdict{}, err
 	}
+	// MISON-45：CI 证据只认受信源。agent 在 PR 登记时自建的 repo 行（host 由 agent
+	// 自带 URL 决定、无凭据、未经管理员核验）不得产出 verified_by=ci——假 host 可以
+	// 按 GitLab API 形状自报 pipeline=success。管理员 verify 转正前一律按未核验拒绝。
+	if !repo.EvidenceTrusted {
+		return Verdict{ReasonCode: "repo_untrusted",
+			Detail: "PR 指向的仓库未经管理员受信（agent 自建 repo 行），不能作为 CI 证据源；verify 转正后再提交证据"}, nil
+	}
 	ref, err := v.vcsRef(ctx, q, repo)
 	if err != nil {
 		return Verdict{}, err
@@ -453,6 +460,12 @@ func (s *Service) transitionRunTx(
 	if err := guardRun(ctx, q, wsID, sub, run); err != nil {
 		return transitionOutcome{}, err
 	}
+	// MISON-47：REST/daemon 状态机入口统一核归属——agent 只能迁移自己名下的 run。
+	// 服务端协作路径（inquire/pass-on/门返工/取消下达）走 applyRunTransition 直连，
+	// 各自的授权门自证；这里挡的是"以 agent 身份驱动他人 run"（推状态、伪造证据、报 failed）。
+	if err := requireAgentOwnsRun(sub, run); err != nil {
+		return transitionOutcome{}, err
+	}
 	return s.applyRunTransition(ctx, tx, q, wsID, sub, run, in)
 }
 
@@ -505,7 +518,7 @@ func (s *Service) applyRunTransition(
 			if err := fenceEpochOnly(ctx, q, run, in.LeaseEpoch); err != nil {
 				return transitionOutcome{}, err
 			}
-		} else if err := s.fence(ctx, tx, run, in.LeaseEpoch); err != nil {
+		} else if err := s.fence(ctx, tx, sub, run, in.LeaseEpoch, in.RuntimeID); err != nil {
 			return transitionOutcome{}, err
 		}
 	}
@@ -625,7 +638,23 @@ func (s *Service) applyRunTransition(
 		params.CancelRequestedAt = &now
 	}
 	if in.RuntimeID != "" {
-		params.RuntimeID = optStr(in.RuntimeID)
+		// MISON-47：agent 主体的 runtime_id 只是"当前绑定的回执"，不接受改绑——
+		// WS 数据面传的本来就是行内值，REST 请求体想借迁移把 run 重绑到别的 runtime
+		// 一律拒。比对口径与 fence 的 runtime 维度同源（评审返修 F3）：有租约行时比
+		// 租约上记的持有者，否则比 run 行。user/system 保留运维语义，但改绑会把租约行
+		// 一并刷新（见步骤 5），两行不再漂移。
+		claimed := in.RuntimeID
+		holder := run.RuntimeID
+		if l, lerr := q.GetLease(ctx, run.ID); lerr == nil && l.RuntimeID != nil {
+			holder = l.RuntimeID
+		}
+		if sub.ActorType == string(domain.ActorAgent) && holder != nil &&
+			*holder != "" && claimed != *holder {
+			return transitionOutcome{}, errForbidden("runtime_mismatch",
+				"agent 迁移不能重绑 run 的 runtime，只能回执当前绑定").
+				withDetails("lease_runtime", *holder, "claimed_runtime", claimed)
+		}
+		params.RuntimeID = optStr(claimed)
 	}
 
 	updated, err := q.TransitionRunState(ctx, params)
@@ -671,22 +700,41 @@ func (s *Service) applyRunTransition(
 			return transitionOutcome{}, newError(httpStatusInternal, "get_pr", perr.Error())
 		}
 	}
+	// MISON-43：进 review 的事务里兑现 pr.created 落库时记下的关键路径评审请求
+	// （第二路评审绑定"带证据的产出"——证据门刚过就自动接线，不等实现方手工发起）。
+	if to == domain.RunReview {
+		if gerr := s.fireDueGateRequestsTx(ctx, tx, q, wsID, sub, updated); gerr != nil {
+			return transitionOutcome{}, gerr
+		}
+	}
 
 	// 5) 租约收尾：认领建租约，离开占用态释放（cancelling 仍等 daemon ack，不提前放）
 	if to == domain.RunClaimed {
 		if _, err := s.acquireLease(ctx, tx, wsID, updated, in.RuntimeID); err != nil {
 			return transitionOutcome{}, err
 		}
-	} else if domain.Occupied(from) && !domain.Occupied(to) && to != domain.RunCancelling {
-		if err := s.releaseLease(ctx, tx, run.ID, updated); err != nil {
-			return transitionOutcome{}, err
+	} else {
+		// MISON-47（评审返修 F3）：user/system 携带 runtime 的迁移（改绑）把租约行的
+		// 持有者一并刷新，run/lease 两行保持同源——fence 与改绑判定的比对口径不再漂移，
+		// daemon 按原 runtime 上报不会被误围栏到 TTL 过期。无租约行时 :exec 空落。
+		if in.RuntimeID != "" && sub.ActorType != string(domain.ActorAgent) {
+			if err := q.UpdateLeaseRuntime(ctx, sqlc.UpdateLeaseRuntimeParams{
+				RunID: run.ID, RuntimeID: optStr(in.RuntimeID),
+			}); err != nil {
+				return transitionOutcome{}, newError(httpStatusInternal, "update_lease_runtime", err.Error())
+			}
 		}
-	} else if to == domain.RunCancelled {
-		// cancelling → cancelled 的 ack 落终态：cancelling 不在 Occupied 集合里
-		// （上一条分支覆盖不到），但取消执行完必须把租约收掉，不给后来者留有效代次
-		// 可以续用的窗口（MISON-41）。
-		if err := s.releaseLease(ctx, tx, run.ID, updated); err != nil {
-			return transitionOutcome{}, err
+		if domain.Occupied(from) && !domain.Occupied(to) && to != domain.RunCancelling {
+			if err := s.releaseLease(ctx, tx, run.ID, updated); err != nil {
+				return transitionOutcome{}, err
+			}
+		} else if to == domain.RunCancelled {
+			// cancelling → cancelled 的 ack 落终态：cancelling 不在 Occupied 集合里
+			// （上一条分支覆盖不到），但取消执行完必须把租约收掉，不给后来者留有效代次
+			// 可以续用的窗口（MISON-41）。
+			if err := s.releaseLease(ctx, tx, run.ID, updated); err != nil {
+				return transitionOutcome{}, err
+			}
 		}
 	}
 	// 6) 工作副本回收（MISON-11）：按目标态把 active unit 标 merged/abandoned/dirty。
