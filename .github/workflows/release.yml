@@ -13,10 +13,13 @@ jobs:
   release:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 0 # VERSION 来自 git describe，需要完整 tag 历史
-      - uses: actions/setup-go@v7
+          # VERSION 由下文的 GITHUB_REF_NAME 显式传入（覆盖 Makefile 的 git describe
+          # 回退），COMMIT 只用 rev-parse HEAD，浅检出也拿得到——完整历史并非必需；
+          # 先保留（checkout 钉 SHA 后行为固定），去掉与否待首个 tag 实跑核验（MISON-44）。
+          fetch-depth: 0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
       - name: Verify tag has a CHANGELOG section
@@ -44,7 +47,7 @@ jobs:
           "/tmp/superade_${ver}_linux_amd64/superade" version -json | grep -q "\"version\": \"${ver}\""
           cd dist && sha256sum -c "superade_${ver}_checksums.txt"
       - name: Create draft GitHub Release with artifacts
-        uses: softprops/action-gh-release@v3
+        uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3.1.1
         with:
           draft: true
           body_path: release-notes.md
